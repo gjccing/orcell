@@ -1,6 +1,6 @@
 # Orcell
 
-XML-defined workflows made of independent **Code Cells** and **LLM Cells**. Early-development TypeScript CLI, v0.0.3.
+XML-defined workflows made of independent **Code Cells** and **LLM Cells**. Early-development TypeScript CLI, v0.0.4.
 
 ## Requirements
 
@@ -72,7 +72,7 @@ XML `lang` must be the full name: `lang="javascript"` or `lang="typescript"`. Ab
 - `src/loaders/ts.ts` — TypeScript transpilation to ESM.
 - `src/loaders/environment.ts` — shared lazy Node.js environment/cache and npm dependencies.
 
-Both languages use the same process worker. No Docker and no other language runtimes in v0.0.3.
+Both languages use the same process worker. No Docker and no other language runtimes in v0.0.4.
 
 `<workflow>` may set `lang` and `version` for expressions. They use the same definitions as `<code>`: `javascript` or `typescript`, and an optional Node.js `major.minor.patch`. Omit `lang` for JavaScript. Omit `version` to use the Node that is running Orcell. A run prepares that environment before any cell. Code cells keep their own `lang` and `version`.
 
