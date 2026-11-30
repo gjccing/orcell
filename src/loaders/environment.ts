@@ -69,13 +69,13 @@ export function selectLoader(lang: string): CodeLanguageLoader {
   }
 }
 
-export function environmentDefinition(cell: CodeCell): EnvironmentDefinition {
+export function environmentDefinition(cell: CodeCell, subject = `Cell '${cell.name}'`): EnvironmentDefinition {
   const loader = selectLoader(cell.lang);
   const version = cell.version?.trim() || null;
   // For both JavaScript and TypeScript, @version means the Node.js runtime version.
   // The TypeScript compiler is selected by the TS loader, independent of @version.
   if (version && !/^\d+\.\d+\.\d+$/.test(version)) {
-    throw new Error(`Cell '${cell.name}' has an invalid Node.js version '${version}' (expected major.minor.patch)`);
+    throw new Error(`${subject} has an invalid Node.js version '${version}' (expected major.minor.patch)`);
   }
   return {
     lang: loader.lang,
@@ -86,6 +86,17 @@ export function environmentDefinition(cell: CodeCell): EnvironmentDefinition {
     architecture: process.arch,
     dependencies: normalizeDependencies(cell.dependencies),
   };
+}
+
+/** Expression runtime from `<workflow lang version>`. No dependencies; code cells keep their own attributes. */
+export function expressionEnvironmentDefinition(lang: string, version?: string): EnvironmentDefinition {
+  return environmentDefinition({
+    kind: "code",
+    name: "workflow",
+    lang,
+    source: "",
+    version,
+  }, "Workflow");
 }
 
 function runNpm(cwd: string, nodeExec: string): Promise<void> {
@@ -120,7 +131,10 @@ async function fileExists(path: string): Promise<boolean> {
 /** On-demand, configuration-keyed environment shared by compatible cells in a workflow directory. */
 export class EnvironmentLoader {
   async prepare(cell: CodeCell): Promise<PreparedEnvironment> {
-    const definition = environmentDefinition(cell);
+    return this.prepareDefinition(environmentDefinition(cell));
+  }
+
+  async prepareDefinition(definition: EnvironmentDefinition): Promise<PreparedEnvironment> {
     const execPath = await nodeExecutable(definition.version);
     // JS and TS use the same Node/npm environment; transpilation is cell-specific.
     // Cache by the actual execution environment, not the cell source language.

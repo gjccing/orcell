@@ -152,6 +152,33 @@
         <xs:documentation>推理強度，例如 low、medium 或 high，只送給 AI Gateway。訂閱 CLI 使用該工具自己的預設值。</xs:documentation>
       </xs:annotation>
     </xs:attribute>
+    <xs:attribute name="retry" type="xs:positiveInteger" use="optional">
+      <xs:annotation>
+        <xs:documentation>回覆不是符合 schema 的 JSON，或呼叫失敗時，最多再呼叫幾次。省略則不重試。缺少 API 金鑰或尚未登入不會重試。</xs:documentation>
+      </xs:annotation>
+    </xs:attribute>
+  </xs:complexType>
+
+  <xs:simpleType name="expressionLine">
+    <xs:restriction base="xs:string">
+      <xs:minLength value="1"/>
+      <xs:pattern value="\s*\S[^\r\n]*\s*"/>
+    </xs:restriction>
+  </xs:simpleType>
+
+  <xs:complexType name="gotoStep">
+    <xs:annotation>
+      <xs:documentation>元素內容是一行 expression，可用 CDATA。前後空白會去掉。結果為 truthy 時，執行轉到 target。</xs:documentation>
+    </xs:annotation>
+    <xs:simpleContent>
+      <xs:extension base="expressionLine">
+        <xs:attribute name="target" type="nonEmptyToken" use="required">
+          <xs:annotation>
+            <xs:documentation>要繼續執行的 code 或 llm cell 名稱。</xs:documentation>
+          </xs:annotation>
+        </xs:attribute>
+      </xs:extension>
+    </xs:simpleContent>
   </xs:complexType>
 
   <xs:complexType name="descriptionBlock">
@@ -167,9 +194,20 @@
       <xs:choice minOccurs="0" maxOccurs="unbounded">
         <xs:element name="code" type="codeCell"/>
         <xs:element name="llm" type="llmCell"/>
+        <xs:element name="goto" type="gotoStep"/>
         <xs:element name="description" type="descriptionBlock"/>
         <xs:group ref="commentMarkers"/>
       </xs:choice>
+      <xs:attribute name="lang" type="codeLanguage" use="optional">
+        <xs:annotation>
+          <xs:documentation>Expression 的語言，與 code 的 lang 相同：javascript 或 typescript。省略時為 javascript。不改變 code cell 自己的 lang。</xs:documentation>
+        </xs:annotation>
+      </xs:attribute>
+      <xs:attribute name="version" type="nonEmptyToken" use="optional">
+        <xs:annotation>
+          <xs:documentation>Expression 的 Node.js Runtime 版本，與 code 的 version 相同。XSD 不檢查版本格式或可用性，交由 Loader 判斷。省略時使用執行 Orcell 的 Node.js。不改變 code cell 自己的 version。</xs:documentation>
+        </xs:annotation>
+      </xs:attribute>
     </xs:complexType>
 
     <xs:key name="cellNames">
@@ -193,6 +231,10 @@
     <xs:keyref name="endHasStart" refer="commentStartIds">
       <xs:selector xpath=".//comment-end"/>
       <xs:field xpath="@id"/>
+    </xs:keyref>
+    <xs:keyref name="gotoTarget" refer="cellNames">
+      <xs:selector xpath="goto"/>
+      <xs:field xpath="@target"/>
     </xs:keyref>
   </xs:element>
 </xs:schema>

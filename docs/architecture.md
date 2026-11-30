@@ -32,6 +32,7 @@ CLI
 - The environment is cached, but the process is **not**. Every cell invocation launches a new Node child process; module singletons are not reused.
 - `package-lock.json` records the versions actually installed. Cache creation isn't yet concurrency-safe against simultaneous separate CLI processes preparing the same environment.
 - `version` specifies the Node.js runtime for **both** JavaScript and TypeScript cells. The loader requires `major.minor.patch`. The Node running Orcell is used when the attribute is omitted or names that same release; any other release is downloaded from nodejs.org into `.workflow/runtimes/node/<version>/` and used for that cell and its `npm install`. The TypeScript compiler is fixed by the TypeScript loader.
+- `<workflow lang version>` selects the expression environment with those same rules. It has no dependencies. Omitted `lang` means JavaScript. Code cells do not inherit these attributes. A prompt line that is not a direct `{{ }}` lookup runs there as one JavaScript or TypeScript expression, with a read-only `wf`.
 
 ## Workflow Context
 
@@ -44,7 +45,7 @@ CLI
 
 ## MVP limitations
 
-- Cells run once, in document order. There is no workflow loop, so one `<llm>` cell is one model call.
+- `<goto target>` evaluates its element text as one expression line. CDATA can hold `<`, and surrounding whitespace is removed. A truthy result continues at that code or LLM cell; a falsy result continues with the next element. A backward goto repeats until its condition becomes falsy. There is no workflow loop. One `<llm>` visit calls the model once. `retry` is an optional positive integer of extra calls after a rejected schema reply or a failed call; omitted means no retry.
 - Only `lang="javascript"` and `lang="typescript"` are accepted (no `js` or `ts` aliases). Python and multi-runtime support are not present.
 - Per-cell dependency install uses npm and needs access to the npm registry (unless packages are cached). Install scripts run with the invoking user's permissions.
 - No TypeScript full type-check of cell source, no automatic transpilation of imported TS files.

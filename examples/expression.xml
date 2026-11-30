@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<workflow lang="javascript">
+  <description static="true">A direct lookup and a single-line expression are filled in before the model call.</description>
+  <code name="count" lang="javascript"><![CDATA[
+export default function (wf) {
+  wf.setState("n", 2);
+  return 2;
+}
+  ]]></code>
+  <llm name="report" model="cursor">
+    <prompt>Repeat this line exactly and add nothing else: stored={{ wf.getState("n") }} next={{ wf.getState("n") + 1 }}</prompt>
+  </llm>
+</workflow>

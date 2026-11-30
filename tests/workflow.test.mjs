@@ -4,7 +4,7 @@ import { chmod, mkdir, mkdtemp, readFile, writeFile, readdir } from 'node:fs/pro
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { normalizeDependencies, environmentDefinition, selectLoader } from '../dist/loaders/environment.js';
+import { EnvironmentLoader, normalizeDependencies, environmentDefinition, expressionEnvironmentDefinition, selectLoader } from '../dist/loaders/environment.js';
 import { parseLlmModel } from '../dist/runners/llm-model.js';
 import { tokenUsageFromClaude, tokenUsageFromCodexStdout, tokenUsageFromCursor, tokenUsageFromGateway } from '../dist/runners/token-usage.js';
 import { symlink } from 'node:fs/promises';
@@ -59,6 +59,144 @@ test('XSD accepts nonempty version strings; Node.js loader validates them', asyn
   assert.throws(() => environmentDefinition({ ...cell, version: 'latest' }), /invalid Node\.js version/);
   assert.throws(() => environmentDefinition({ ...cell, version: '5.9' }), /invalid Node\.js version/);
   assert.throws(() => environmentDefinition({ ...cell, version: 'v5.9.3' }), /invalid Node\.js version/);
+});
+
+test('workflow lang and version select the expression environment', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'orcell-workflow-env-'));
+  const accepted = join(dir, 'accepted.xml');
+  const rejected = join(dir, 'rejected.xml');
+  await writeFile(accepted, `<workflow lang="typescript" version="20.11.1"><code name="x" lang="javascript">export default () => 1</code></workflow>`);
+  await writeFile(rejected, `<workflow lang="ts"><code name="x" lang="javascript">export default () => 1</code></workflow>`);
+  assert.equal(invoke('validate', accepted).status, 0);
+  assert.notEqual(invoke('validate', rejected).status, 0);
+  const selected = expressionEnvironmentDefinition('typescript', '20.11.1');
+  const code = environmentDefinition({ kind: 'code', name: 'x', lang: 'typescript', source: '', version: '20.11.1' });
+  assert.equal(selected.lang, 'typescript');
+  assert.equal(selected.runtime, 'node@20.11.1');
+  assert.deepEqual(selected.dependencies, {});
+  assert.equal(selected.compiler, code.compiler);
+  assert.equal(expressionEnvironmentDefinition('javascript').runtime, `node@${process.versions.node}`);
+  assert.throws(() => expressionEnvironmentDefinition('javascript', 'latest'), /Workflow has an invalid Node\.js version/);
+
+  const version = '99.0.1';
+  const binDir = join(dir, '.workflow', 'runtimes', 'node', version, 'bin');
+  await mkdir(binDir, { recursive: true });
+  const nodePath = join(binDir, 'node');
+  await writeFile(nodePath, `#!/bin/sh\nexit 1\n`);
+  await chmod(nodePath, 0o755);
+  const workflow = join(dir, 'selected.xml');
+  await writeFile(workflow, `<workflow lang="javascript" version="${version}"><code name="x" lang="javascript">export default () => 4</code></workflow>`);
+  const run = invoke('run', workflow, dir);
+  assert.equal(run.status, 0, `stderr: ${run.stderr}`);
+  assert.equal(run.stdout, '4\n');
+  const logs = (await readdir(join(dir, '.workflow'))).filter((file) => file.endsWith('.log'));
+  const content = await readFile(join(dir, '.workflow', logs[0]), 'utf8');
+  assert.match(content, /"lang":"javascript"/);
+  assert.match(content, /"runtime":"node@99\.0\.1"/);
+  const invalid = join(dir, 'invalid.xml');
+  await writeFile(invalid, `<workflow version="latest"><code name="x" lang="javascript">export default () => "ran"</code></workflow>`);
+  const failed = invoke('run', invalid, dir);
+  assert.notEqual(failed.status, 0);
+  assert.match(failed.stderr, /Workflow has an invalid Node\.js version 'latest'/);
+  assert.doesNotMatch(failed.stdout, /ran/);
+});
+
+test('a single-line expression runs in the workflow environment', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'orcell-expr-'));
+  const version = '99.0.2';
+  const binDir = join(dir, '.workflow', 'runtimes', 'node', version, 'bin');
+  await mkdir(binDir, { recursive: true });
+  const nodePath = join(binDir, 'node');
+  const marker = join(dir, 'node.log');
+  await writeFile(nodePath, `#!/bin/sh\necho invoked >> "${marker}"\nexec "${process.execPath}" "$@"\n`);
+  await chmod(nodePath, 0o755);
+  const script = `
+import { EnvironmentLoader, expressionEnvironmentDefinition } from ${JSON.stringify(resolve('dist/loaders/environment.js'))};
+import { WorkflowContext } from ${JSON.stringify(resolve('dist/core/context.js'))};
+import { interpolatePrompt } from ${JSON.stringify(resolve('dist/core/expressions.js'))};
+const loader = new EnvironmentLoader();
+const js = await loader.prepareDefinition(expressionEnvironmentDefinition('javascript', ${JSON.stringify(version)}));
+const ts = await loader.prepareDefinition(expressionEnvironmentDefinition('typescript'));
+const wf = new WorkflowContext();
+wf.setState('n', 9);
+wf.recordReturn('fetch', { job: 'engineer' });
+const out = {
+  lookup: await interpolatePrompt('{{ wf.getState("n") }}', wf, js),
+  sum: await interpolatePrompt('sum {{ wf.getState("n") + 1 }}', wf, js),
+  label: await interpolatePrompt('{{ fetch.return.job }}', wf, js),
+  typed: await interpolatePrompt('{{ (wf.getState("n") as number) + 1 }}', wf, ts),
+};
+try {
+  await interpolatePrompt('{{ (\\n1 + 1) }}', wf, js);
+  out.multiline = 'ran';
+} catch (error) {
+  out.multiline = error.message;
+}
+try {
+  await interpolatePrompt('{{ ( }}', wf, js);
+  out.syntax = 'ran';
+} catch (error) {
+  out.syntax = error.message;
+}
+try {
+  await interpolatePrompt('{{ (wf.getState("n") as }}', wf, ts);
+  out.transpile = 'ran';
+} catch (error) {
+  out.transpile = error.message;
+}
+console.log(JSON.stringify(out));
+`;
+  const run = spawnSync(process.execPath, ['--input-type=module', '-e', script], { cwd: dir, encoding: 'utf8', timeout: 20000 });
+  assert.equal(run.status, 0, `stderr: ${run.stderr}\nstdout: ${run.stdout}`);
+  const out = JSON.parse(run.stdout);
+  assert.equal(out.lookup, '9');
+  assert.equal(out.sum, 'sum 10');
+  assert.equal(out.label, 'engineer');
+  assert.equal(out.typed, '10');
+  assert.match(out.multiline, /single line/);
+  assert.match(out.syntax, /Expression failed \(exit=1/);
+  assert.match(run.stderr, /SyntaxError/);
+  assert.match(out.transpile, /Expression failed to transpile/);
+  assert.match(await readFile(marker, 'utf8'), /invoked/);
+});
+
+test('goto jumps when its condition is truthy', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'orcell-goto-'));
+  const skip = join(dir, 'skip.xml');
+  await writeFile(skip, `<workflow>
+    <code name="a" lang="javascript">export default () => 1</code>
+    <goto target="c">true</goto>
+    <code name="b" lang="javascript">export default () => { throw new Error("skipped") }</code>
+    <code name="c" lang="javascript"><![CDATA[export default (wf) => wf.getReturn("a") + 1]]></code>
+  </workflow>`);
+  const skipped = invoke('run', skip, dir);
+  assert.equal(skipped.status, 0, `stderr: ${skipped.stderr}`);
+  assert.equal(skipped.stdout, '2\n');
+
+  const stay = join(dir, 'stay.xml');
+  await writeFile(stay, `<workflow>
+    <code name="a" lang="javascript">export default () => 1</code>
+    <goto target="c">false</goto>
+    <code name="b" lang="javascript">export default () => { console.log("kept"); return 5; }</code>
+    <code name="c" lang="javascript">export default () => 9</code>
+  </workflow>`);
+  const stayed = invoke('run', stay, dir);
+  assert.equal(stayed.status, 0, `stderr: ${stayed.stderr}`);
+  assert.match(stayed.stdout, /kept/);
+  assert.match(stayed.stdout, /9\n$/);
+
+  const repeat = join(dir, 'repeat.xml');
+  await writeFile(repeat, `<workflow>
+    <code name="inc" lang="javascript"><![CDATA[export default (wf) => { const n = wf.getState("n") ?? 0; wf.setState("n", n + 1); return n + 1; }]]></code>
+    <goto target="inc"><![CDATA[(wf.getState('n') ?? 0) < 3]]></goto>
+  </workflow>`);
+  const repeated = invoke('run', repeat, dir);
+  assert.equal(repeated.status, 0, `stderr: ${repeated.stderr}`);
+  assert.equal(repeated.stdout, '3\n');
+
+  const missing = join(dir, 'missing.xml');
+  await writeFile(missing, `<workflow><code name="a" lang="javascript">export default () => 1</code><goto target="missing">true</goto></workflow>`);
+  assert.notEqual(invoke('validate', missing).status, 0);
 });
 
 test('an explicit Node.js version is the process that runs the cell', async () => {
@@ -160,7 +298,7 @@ const args = process.argv.slice(2);
 appendFileSync(process.env.ORCELL_FAKE_LOG, bin + ' ' + args.map((arg) => JSON.stringify(arg)).join(' ') + '\\n');
 const auth = process.env.ORCELL_FAKE_AUTH;
 const mode = process.env.ORCELL_FAKE_MODE;
-const signedIn = mode === 'ready' || (mode === 'login' && existsSync(auth));
+const signedIn = mode === 'ready' || mode === 'json-retry' || mode === 'json-embedded' || (mode === 'login' && existsSync(auth));
 if (bin === 'agent' && args[0] === 'status') {
   process.stdout.write(JSON.stringify({ isAuthenticated: signedIn }));
   process.exit(signedIn ? 0 : 1);
@@ -172,7 +310,10 @@ if ((bin === 'agent' && args[0] === 'login') || (bin === 'claude' && args[1] ===
   process.exit(0);
 }
 if (bin === 'agent' && args.includes('--print')) {
-  const text = args.at(-1).includes('schema') ? '{"decision":"yes"}' : 'cursor-ok';
+  const prompt = args.at(-1);
+  let text = prompt.includes('schema') ? '{"decision":"yes"}' : 'cursor-ok';
+  if (mode === 'json-retry') text = prompt.includes('previous reply was rejected') ? '{"decision":"yes"}' : 'Still thinking.';
+  if (mode === 'json-embedded') text = 'I will return JSON. {"decision":"yes"}';
   process.stdout.write(JSON.stringify({ type: 'result', is_error: false, result: text, usage: { inputTokens: 11, outputTokens: 7, cacheReadTokens: 3, cacheWriteTokens: 0 } }));
   process.exit(0);
 }
@@ -248,6 +389,38 @@ test('claude and codex model names are forwarded and JSON output is validated', 
   assert.equal(codexUsage.inputTokens, 9);
   assert.equal(codexUsage.reasoningTokens, 2);
   assert.equal(codexUsage.totalTokens, 19);
+});
+
+test('an LLM schema reply retries only when retry is set', async () => {
+  const schema = '<output>{"type":"object","properties":{"decision":{"type":"string"}},"required":["decision"],"additionalProperties":false}</output>';
+  const retry = await fakeCliDir('json-retry');
+  const retryFile = join(retry.dir, 'retry.xml');
+  await writeFile(retryFile, `<workflow><llm name="ask" model="cursor" retry="2"><prompt>judge</prompt>${schema}</llm></workflow>`);
+  const retried = spawnSync(process.execPath, [cli, 'run', retryFile], { encoding: 'utf8', timeout: 20000, cwd: retry.dir, env: cliEnv(retry) });
+  assert.equal(retried.status, 0, `stderr: ${retried.stderr}`);
+  assert.match(retried.stderr, /retry 1/);
+  assert.match(retried.stdout, /"decision": "yes"/);
+  assert.equal((await usageEvents(retry.dir)).length, 2);
+
+  const plainFile = join(retry.dir, 'plain.xml');
+  await writeFile(plainFile, `<workflow><llm name="ask" model="cursor"><prompt>judge</prompt>${schema}</llm></workflow>`);
+  const plain = spawnSync(process.execPath, [cli, 'run', plainFile], { encoding: 'utf8', timeout: 20000, cwd: retry.dir, env: cliEnv(retry) });
+  assert.notEqual(plain.status, 0);
+  assert.match(plain.stderr, /invalid JSON/);
+  assert.doesNotMatch(plain.stderr, /retry 1/);
+
+  const rejected = join(retry.dir, 'rejected.xml');
+  await writeFile(rejected, `<workflow><llm name="ask" model="cursor" retry="0"><prompt>judge</prompt>${schema}</llm></workflow>`);
+  const invalid = spawnSync(process.execPath, [cli, 'validate', rejected], { encoding: 'utf8', timeout: 20000, cwd: retry.dir, env: cliEnv(retry) });
+  assert.notEqual(invalid.status, 0);
+
+  const embedded = await fakeCliDir('json-embedded');
+  const embeddedFile = join(embedded.dir, 'embedded.xml');
+  await writeFile(embeddedFile, `<workflow><llm name="ask" model="cursor"><prompt>judge</prompt>${schema}</llm></workflow>`);
+  const once = spawnSync(process.execPath, [cli, 'run', embeddedFile], { encoding: 'utf8', timeout: 20000, cwd: embedded.dir, env: cliEnv(embedded) });
+  assert.equal(once.status, 0, `stderr: ${once.stderr}`);
+  assert.doesNotMatch(once.stderr, /retry/);
+  assert.equal((await usageEvents(embedded.dir)).length, 1);
 });
 
 test('a signed-out subscription CLI fails outside a terminal', async () => {

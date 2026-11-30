@@ -17,6 +17,24 @@ export interface LlmCell {
   maxOutputTokens?: number;
   temperature?: number;
   reasoningEffort?: string;
+  /** Extra model calls after a rejected reply or a failed call. Omitted means none. */
+  retry?: number;
 }
 
 export type ExecutableCell = CodeCell | LlmCell;
+
+export interface GotoStep {
+  kind: "goto";
+  condition: string;
+  target: string;
+}
+
+export type WorkflowStep = ExecutableCell | GotoStep;
+
+export interface Workflow {
+  /** Expression language. Omitted in XML means javascript. */
+  lang: "javascript" | "typescript";
+  /** Expression Node.js runtime. Omitted means the Node running Orcell. */
+  version?: string;
+  cells: WorkflowStep[];
+}

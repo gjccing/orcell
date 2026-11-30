@@ -38,7 +38,7 @@ After `npm install && npm run build`:
 ## Known gaps
 
 - Environment reuse is an exact match of Node.js version, platform, architecture, and dependency specs. Compatible ranges are later work.
-- No workflow loop. Each cell runs once, so one `<llm>` cell is one model call.
+- No workflow loop. `<goto>` can transfer execution to a named cell and repeats until its condition is falsy. One `<llm>` visit calls the model once unless `retry` sets how many extra calls to make after a rejected schema reply or a failed call.
 - Only JavaScript/TypeScript code runners exist.
 - No concurrent cache preparation lock, code process timeout, sandbox, imported local TS compilation, parallelism, or persistence across runs.
 

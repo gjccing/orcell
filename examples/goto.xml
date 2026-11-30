@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<workflow lang="typescript" version="22.23.5">
+  <description static="true">The expression environment is TypeScript on Node.js 22.23.5. The first run downloads that runtime. Code cells keep their own Node.</description>
+  <code name="inc" lang="javascript"><![CDATA[
+export default function (wf) {
+  const n = Number(wf.getState("n") ?? 0) + 1;
+  wf.setState("n", n);
+  console.log(`inc ${n}`);
+  return n;
+}
+  ]]></code>
+  <goto target="inc"><![CDATA[((wf.getState('n') as number | undefined) ?? 0) < 3]]></goto>
+  <code name="report" lang="javascript"><![CDATA[
+export default function (wf) {
+  return `counted ${wf.getState("n")}`;
+}
+  ]]></code>
+</workflow>

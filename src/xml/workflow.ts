@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { XmlCData, XmlDocument, XmlElement, XmlText, XsdValidator } from "libxml2-wasm";
-import type { CodeCell, ExecutableCell, LlmCell } from "../core/types.js";
+import type { CodeCell, GotoStep, LlmCell, Workflow, WorkflowStep } from "../core/types.js";
 
 const SCHEMA_PATH = fileURLToPath(new URL("../../schemas/workflow.xsd", import.meta.url));
 
@@ -30,11 +30,23 @@ function optional(element: XmlElement, name: string): string | undefined {
   return element.attr(name)?.value;
 }
 
-function cellsFrom(root: XmlElement): ExecutableCell[] {
-  const cells: ExecutableCell[] = [];
+function cellsFrom(root: XmlElement): WorkflowStep[] {
+  const cells: WorkflowStep[] = [];
   for (let node = root.firstChild; node; node = node.next) {
     if (!(node instanceof XmlElement)) continue;
     if (node.name === "description" || node.name === "comment-start" || node.name === "comment-end") continue;
+    if (node.name === "goto") {
+      const condition = textWithoutAnnotations(node).trim();
+      if (!condition) throw new Error("<goto> requires a condition");
+      if (/[\r\n]/.test(condition)) throw new Error("Goto condition must be a single line");
+      const step: GotoStep = {
+        kind: "goto",
+        condition,
+        target: required(node, "target"),
+      };
+      cells.push(step);
+      continue;
+    }
     if (node.name !== "code" && node.name !== "llm") {
       throw new Error(`Unsupported element <${node.name}> in <workflow>`);
     }
@@ -55,6 +67,7 @@ function cellsFrom(root: XmlElement): ExecutableCell[] {
       const output = child(node, "output");
       const maxOutputTokens = optional(node, "max-output-tokens");
       const temperature = optional(node, "temperature");
+      const retry = optional(node, "retry");
       const cell: LlmCell = {
         kind: "llm",
         name,
@@ -65,6 +78,7 @@ function cellsFrom(root: XmlElement): ExecutableCell[] {
         maxOutputTokens: maxOutputTokens !== undefined ? Number(maxOutputTokens) : undefined,
         temperature: temperature !== undefined ? Number(temperature) : undefined,
         reasoningEffort: optional(node, "reasoning-effort"),
+        retry: retry !== undefined ? Number(retry) : undefined,
       };
       cells.push(cell);
     }
@@ -102,11 +116,20 @@ export async function validateWorkflow(path: string): Promise<void> {
   document.dispose();
 }
 
-/** Validate, then project executable cells. Comment markers stay out of the source. */
-export async function loadWorkflow(path: string): Promise<ExecutableCell[]> {
+function workflowFrom(root: XmlElement): Workflow {
+  const lang = optional(root, "lang") ?? "javascript";
+  if (lang !== "javascript" && lang !== "typescript") {
+    throw new Error(`<workflow> has an invalid lang '${lang}'`);
+  }
+  const version = optional(root, "version")?.trim();
+  return { lang, version: version || undefined, cells: cellsFrom(root) };
+}
+
+/** Validate, then project the workflow. Comment markers stay out of cell source. */
+export async function loadWorkflow(path: string): Promise<Workflow> {
   const document = await openValidated(path);
   try {
-    return cellsFrom(document.root);
+    return workflowFrom(document.root);
   } finally {
     document.dispose();
   }
