@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<workflow lang="javascript">
+<workflow env="javascript">
   <description static="true">Each {{ }} is one expression line in the workflow language. It can read wf and cannot change state.</description>
-  <code name="count" lang="javascript"><![CDATA[
+  <code name="count"><![CDATA[
 export default function (wf) {
   wf.setState("n", 2);
   return 2;

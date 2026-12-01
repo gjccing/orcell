@@ -107,10 +107,7 @@ function cellsFrom(root: XmlElement, scopes: readonly string[] = []): WorkflowSt
       const cell: CodeCell = {
         kind: "code",
         name,
-        lang: required(node, "lang"),
         source: textWithoutAnnotations(node),
-        version: optional(node, "version"),
-        dependencies: optional(node, "dependencies"),
         ...(scopes.length > 0 ? { scopes: [...scopes] } : {}),
       };
       cells.push(cell);
@@ -186,15 +183,22 @@ export async function validateWorkflow(path: string): Promise<void> {
   }
 }
 
+/** `javascript`, `typescript`, or either followed by `@major.minor.patch`. */
+function workflowEnv(value: string | undefined): { lang: "javascript" | "typescript"; version?: string } {
+  const raw = value?.trim() || "javascript";
+  const at = raw.indexOf("@");
+  const lang = at === -1 ? raw : raw.slice(0, at);
+  const version = at === -1 ? undefined : raw.slice(at + 1).trim();
+  if (lang !== "javascript" && lang !== "typescript") throw new Error(`<workflow> has an invalid env '${raw}'`);
+  if (at !== -1 && !version) throw new Error("Workflow has an invalid Node.js version '' (expected major.minor.patch)");
+  return { lang, version };
+}
+
 function workflowFrom(root: XmlElement): Workflow {
-  const lang = optional(root, "lang") ?? "javascript";
-  if (lang !== "javascript" && lang !== "typescript") {
-    throw new Error(`<workflow> has an invalid lang '${lang}'`);
-  }
-  const version = optional(root, "version")?.trim();
+  const { lang, version } = workflowEnv(optional(root, "env"));
   const cells = cellsFrom(root);
   assertGotoTargets(cells);
-  return { lang, version: version || undefined, cells };
+  return { lang, version, dependencies: optional(root, "dependencies"), cells };
 }
 
 /** Validate, then project the workflow. Comment markers stay out of cell source. */

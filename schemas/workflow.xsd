@@ -6,10 +6,9 @@
     </xs:restriction>
   </xs:simpleType>
 
-  <xs:simpleType name="codeLanguage">
-    <xs:restriction base="xs:string">
-      <xs:enumeration value="javascript"/>
-      <xs:enumeration value="typescript"/>
+  <xs:simpleType name="workflowEnv">
+    <xs:restriction base="xs:token">
+      <xs:pattern value="(javascript|typescript)(@.+)?"/>
     </xs:restriction>
   </xs:simpleType>
 
@@ -65,17 +64,6 @@
     <xs:complexContent mixed="true">
       <xs:extension base="annotatedText">
         <xs:attribute name="name" type="nonEmptyToken" use="required"/>
-        <xs:attribute name="lang" type="codeLanguage" use="required"/>
-        <xs:attribute name="version" type="nonEmptyToken" use="optional">
-          <xs:annotation>
-            <xs:documentation>JavaScript 與 TypeScript 均指定 Node.js Runtime 版本。XSD 不檢查版本格式或可用性，交由 Loader 判斷。TypeScript Compiler 版本由 Loader 管理。</xs:documentation>
-          </xs:annotation>
-        </xs:attribute>
-        <xs:attribute name="dependencies" type="xs:string" use="optional">
-          <xs:annotation>
-            <xs:documentation>JSON 物件，鍵是套件名稱，值是版本選擇字串。</xs:documentation>
-          </xs:annotation>
-        </xs:attribute>
         <xs:attribute name="static" type="xs:boolean" default="false">
           <xs:annotation>
             <xs:documentation>供 AI planner 使用。true 代表不分析此 cell；不影響執行器是否執行。</xs:documentation>
@@ -261,14 +249,14 @@
         <xs:element name="scope" type="scopeBlock"/>
         <xs:group ref="commentMarkers"/>
       </xs:choice>
-      <xs:attribute name="lang" type="codeLanguage" use="optional">
+      <xs:attribute name="env" type="workflowEnv" use="optional">
         <xs:annotation>
-          <xs:documentation>Expression 的語言，與 code 的 lang 相同：javascript 或 typescript。省略時為 javascript。不改變 code cell 自己的 lang。</xs:documentation>
+          <xs:documentation>整個 workflow 的執行環境。javascript 或 typescript，可加 @major.minor.patch 指定 Node.js。省略時為 javascript，並使用執行 Orcell 的 Node.js。XSD 不檢查版本格式或可用性，交由 Loader 判斷。TypeScript Compiler 版本由 Loader 管理。每一個 code cell 和 expression 都用這個環境。</xs:documentation>
         </xs:annotation>
       </xs:attribute>
-      <xs:attribute name="version" type="nonEmptyToken" use="optional">
+      <xs:attribute name="dependencies" type="xs:string" use="optional">
         <xs:annotation>
-          <xs:documentation>Expression 的 Node.js Runtime 版本，與 code 的 version 相同。XSD 不檢查版本格式或可用性，交由 Loader 判斷。省略時使用執行 Orcell 的 Node.js。不改變 code cell 自己的 version。</xs:documentation>
+          <xs:documentation>整個 workflow 共用的 npm 套件。JSON 物件，鍵是套件名稱，值是版本選擇字串。</xs:documentation>
         </xs:annotation>
       </xs:attribute>
     </xs:complexType>

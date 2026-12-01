@@ -69,34 +69,24 @@ export function selectLoader(lang: string): CodeLanguageLoader {
   }
 }
 
-export function environmentDefinition(cell: CodeCell, subject = `Cell '${cell.name}'`): EnvironmentDefinition {
-  const loader = selectLoader(cell.lang);
-  const version = cell.version?.trim() || null;
-  // For both JavaScript and TypeScript, @version means the Node.js runtime version.
-  // The TypeScript compiler is selected by the TS loader, independent of @version.
-  if (version && !/^\d+\.\d+\.\d+$/.test(version)) {
-    throw new Error(`${subject} has an invalid Node.js version '${version}' (expected major.minor.patch)`);
+/** One environment for the workflow: its language, Node.js version, and dependencies. */
+export function environmentDefinition(lang: string, version?: string, dependencies?: string): EnvironmentDefinition {
+  const loader = selectLoader(lang);
+  const runtimeVersion = version?.trim() || null;
+  // For both JavaScript and TypeScript, version means the Node.js runtime.
+  // The TypeScript compiler is selected by the TS loader, independent of version.
+  if (runtimeVersion && !/^\d+\.\d+\.\d+$/.test(runtimeVersion)) {
+    throw new Error(`Workflow has an invalid Node.js version '${runtimeVersion}' (expected major.minor.patch)`);
   }
   return {
     lang: loader.lang,
-    version,
-    runtime: `node@${version ?? process.versions.node}`,
+    version: runtimeVersion,
+    runtime: `node@${runtimeVersion ?? process.versions.node}`,
     compiler: loader.compiler,
     platform: process.platform,
     architecture: process.arch,
-    dependencies: normalizeDependencies(cell.dependencies),
+    dependencies: normalizeDependencies(dependencies),
   };
-}
-
-/** Expression runtime from `<workflow lang version>`. No dependencies; code cells keep their own attributes. */
-export function expressionEnvironmentDefinition(lang: string, version?: string): EnvironmentDefinition {
-  return environmentDefinition({
-    kind: "code",
-    name: "workflow",
-    lang,
-    source: "",
-    version,
-  }, "Workflow");
 }
 
 function runNpm(cwd: string, nodeExec: string): Promise<void> {
@@ -128,17 +118,13 @@ async function fileExists(path: string): Promise<boolean> {
   catch { return false; }
 }
 
-/** On-demand, configuration-keyed environment shared by compatible cells in a workflow directory. */
+/** One configuration-keyed environment per workflow, reused when the runtime and dependencies match. */
 export class EnvironmentLoader {
-  async prepare(cell: CodeCell): Promise<PreparedEnvironment> {
-    return this.prepareDefinition(environmentDefinition(cell));
-  }
-
   async prepareDefinition(definition: EnvironmentDefinition): Promise<PreparedEnvironment> {
     const execPath = await nodeExecutable(definition.version);
-    // JS and TS use the same Node/npm environment; transpilation is cell-specific.
-    // Cache by the actual execution environment, not the cell source language.
-    // TODO: share one environment across cells with compatible Node version and dependency ranges.
+    // JS and TS use the same Node/npm environment; transpilation is language-specific.
+    // Cache by the execution environment, not the workflow language.
+    // TODO: treat compatible Node versions and dependency ranges as one environment.
     // Today the key is an exact match. See README.md.
     const canonical = canonicalJson({
       runtime: definition.runtime,
@@ -185,7 +171,7 @@ export async function compileCell(cell: CodeCell, environment: PreparedEnvironme
   if (await fileExists(filePath)) return filePath;
   await mkdir(dirname(filePath), { recursive: true });
 
-  const loader = selectLoader(cell.lang);
+  const loader = selectLoader(environment.definition.lang);
   const compiled = loader.compile(cell.source, cell.name);
   await writeFile(filePath, compiled);
   return filePath;

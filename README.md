@@ -33,12 +33,11 @@ CLI usage errors return exit code 2; validation/execution errors return 1; succe
 ## Examples
 
 - [`examples/hello.xml`](examples/hello.xml): two TypeScript cells exchanging state and return values. The run prints `Fetched 2 jobs` and a JSON count of 2.
-- [`examples/versions.xml`](examples/versions.xml): one JavaScript cell on Node.js 22.9.0 and one TypeScript cell on Node.js 22.23.5. The first run downloads 22.23.5.
-- [`examples/dependencies.xml`](examples/dependencies.xml): two JavaScript cells with matching npm dependencies; a shared cached environment gets prepared lazily on first use.
+- [`examples/dependencies.xml`](examples/dependencies.xml): two JavaScript cells share the workflow's npm dependencies. The environment is prepared on first use.
 - [`examples/llm.xml`](examples/llm.xml): Vercel AI Gateway LLM cell with templating and JSON Schema output validation.
 - [`examples/cursor.xml`](examples/cursor.xml): the same judgment, calling the Cursor Agent subscription CLI.
 - [`examples/codex.xml`](examples/codex.xml): the same judgment, calling the Codex subscription CLI.
-- [`examples/goto.xml`](examples/goto.xml): a TypeScript expression on Node.js 22.23.5 decides a `<goto>`. The first run downloads that runtime.
+- [`examples/goto.xml`](examples/goto.xml): a TypeScript `<goto>` returns to `inc` until the count reaches 3.
 - [`examples/exit.xml`](examples/exit.xml): a truthy `<exit>` ends the current scope and continues after it.
 - [`examples/input.xml`](examples/input.xml): an `<input>` runs before the other steps in its scope. A later cell reads it with `wf.input`.
 - [`examples/expression.xml`](examples/expression.xml): each `{{ }}` in a Cursor Agent prompt is one expression line.
@@ -60,7 +59,7 @@ orcell run examples/goto.xml
 orcell run examples/expression.xml
 ```
 
-`examples/jobs.xml` reads `--resume`, `--max-jobs`, and `--limit-score` from the arguments after the workflow file. `<input>` binds those flags. `--max-jobs` and `--limit-score` are optional and default to 8 and 80. The resume may be a PDF or a text file. Pass an absolute path: the cell that reads it runs with the environment cache as its working directory. It reads that many cards from https://gethnjobs.com/. A truncated card is filled from the Hacker News post linked on that card. Nested scopes, relative return paths, `<exit>`, and `<goto target>` carry each card through the loop. `wf.getReturns("/next-job").length` is how many cards have been visited. The resume, job, and score cells set `reasoning-effort="low"` and `retry="2"`. A subscription CLI keeps its own reasoning setting.
+`examples/jobs.xml` reads `--resume`, `--max-jobs`, and `--limit-score` from the arguments after the workflow file. `<input>` binds those flags. `--max-jobs` and `--limit-score` are optional and default to 8 and 80. The resume may be a PDF or a text file. Pass an absolute path: the cell that reads it runs with the environment cache as its working directory. It reads that many cards from https://gethnjobs.com/. A truncated card is filled from the Hacker News post linked on that card. Nested scopes, relative return paths, `<exit>`, and `<goto target>` carry each card through the loop. `wf.getReturns("/next-job").length` is how many cards have been visited. The resume, job, and score cells set `retry="2"`.
 
 ```bash
 orcell run examples/jobs.xml --resume /path/to/resume.pdf
@@ -69,15 +68,15 @@ orcell run examples/jobs.xml --resume /path/to/resume.pdf --max-jobs 8 --limit-s
 
 ## JavaScript / TypeScript loader layout
 
-XML `lang` must be the full name: `lang="javascript"` or `lang="typescript"`. Abbreviations (`js`, `ts`) are not accepted.
+`<workflow env>` is `javascript` or `typescript`, optionally followed by `@` and a Node.js version: `env="typescript@22.23.5"`. Abbreviations (`js`, `ts`) are not accepted. Omit `env` for JavaScript on the Node that is running Orcell. Every code cell and every expression uses that environment.
 
 - `src/loaders/js.ts` — JavaScript source loader (no compilation).
 - `src/loaders/ts.ts` — TypeScript transpilation to ESM.
-- `src/loaders/environment.ts` — shared lazy Node.js environment/cache and npm dependencies.
+- `src/loaders/environment.ts` — the workflow's Node.js environment and npm dependencies.
 
 Both languages use the same process worker. A code cell is an ES module and exports `default function (wf)`. No Docker and no other language runtimes in v0.0.5.
 
-`<workflow>` may set `lang` and `version` for expressions. They use the same definitions as `<code>`: `javascript` or `typescript`, and an optional Node.js `major.minor.patch`. Omit `lang` for JavaScript. Omit `version` to use the Node that is running Orcell. A run prepares that environment before any cell. Code cells keep their own `lang` and `version`.
+The version after `@` is `major.minor.patch`. The XSD checks the language and that a version, when present, is nonempty; the loader requires `major.minor.patch`. Omit the version, or name the release that is already running Orcell, and that process is used. Any other release is downloaded from nodejs.org into `.workflow/runtimes/node/<version>/` on first use. The TypeScript compiler version is selected internally by the TypeScript loader and is not part of `env`. `dependencies` is a separate JSON object of npm package names to versions. A run prepares this environment before any step. A `<code>` cell does not set `env` or `dependencies`.
 
 `wf.arg(n)` returns the command-line argument at index `n`. Index 0 is the first argument after the workflow filename, and a missing index is undefined. A negative index or an index that is not an integer throws. `wf.args()` returns every argument in order. A code cell calls both on `wf`. A `<goto>` condition, an `<exit>` condition, an `<input>` expression, and each `{{ }}` in a prompt call the same methods.
 
@@ -91,8 +90,6 @@ Inside an LLM prompt, each `{{ }}` is one expression line in that environment, t
 
 `<exit stop="scope"><![CDATA[wf.getState("./stop") === true]]></exit>` uses that same expression line. `stop="scope"` ends the scope that contains the `<exit>`, including any nested scope still inside it, and execution continues with the next step after that scope. `stop="all"` ends the run from any scope. Omit `stop` to end the current scope. A falsy result continues with the next element. A condition that returns undefined fails the run. An `<exit>` on the workflow ends the run either way.
 
-`code.version` is an optional **Node.js runtime version for both JavaScript and TypeScript cells** (for example, `22.14.0`). The XSD only checks that the value is nonempty; the loader requires `major.minor.patch`. Omit it, or set the release that is already running Orcell, and that process is used. Any other release is downloaded from nodejs.org into `.workflow/runtimes/node/<version>/` on first use. The TypeScript compiler version is selected internally by the TypeScript loader and cannot be specified by `code.version`.
-
 ## Runtime files
 
 A workflow run stores environment and logs in the directory where `orcell` is executed, under `.workflow/`:
@@ -100,7 +97,7 @@ A workflow run stores environment and logs in the directory where `orcell` is ex
 ```text
 .workflow/
 ├── 2026-...-....log
-├── runtimes/node/<version>/   # official Node.js build when code.version differs
+├── runtimes/node/<version>/   # official Node.js build when env names another release
 └── environments/
     └── <environment-sha256>/
         ├── package.json
@@ -110,7 +107,7 @@ A workflow run stores environment and logs in the directory where `orcell` is ex
         └── cells/<code-sha256>.mjs
 ```
 
-An environment is reused only when the Node.js version, platform, architecture, and normalized dependency specs match exactly. JavaScript and TypeScript cells can share that environment; TypeScript transpilation has its own code cache key. Each code cell and each expression still uses a fresh OS process, with that environment directory as its working directory. A relative file path inside a cell is resolved there.
+A workflow has one environment. It is reused when the Node.js version, platform, architecture, and normalized dependency specs match exactly. JavaScript and TypeScript workflows can share that cache; TypeScript transpilation has its own code cache key. Each code cell and each expression still uses a fresh OS process, with that environment directory as its working directory. A relative file path inside a cell is resolved there.
 
 By default, Code Cells run with the invoking user's permissions. Only run trusted XML workflows and package dependencies.
 
@@ -126,6 +123,6 @@ Detailed architecture and IPC: [docs/architecture.md](docs/architecture.md).
 
 ## Later
 
-1. Share one environment among code cells whose Node.js `version` and `dependencies` are compatible ranges, not only exact matches.
+1. Treat compatible Node.js version and dependency ranges as one environment. A workflow already has a single environment.
 2. Bound a run: a timeout for code cells, and a lock so two processes cannot prepare the same environment at once. v0.1.0 then freezes the XSD, the two commands, `wf`, log events, and the environment rules.
 3. Show each step's scope path in the run log, and record its duration in milliseconds.

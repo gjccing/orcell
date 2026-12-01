@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<workflow>
-  <code name="fetch" lang="typescript"><![CDATA[
+<workflow env="typescript">
+  <code name="fetch"><![CDATA[
 export default function () {
   return { job: { title: "Frontend Engineer", remote: "Worldwide" } };
 }

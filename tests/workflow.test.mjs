@@ -4,7 +4,7 @@ import { chmod, mkdir, mkdtemp, readFile, writeFile, readdir } from 'node:fs/pro
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { EnvironmentLoader, normalizeDependencies, environmentDefinition, expressionEnvironmentDefinition, selectLoader } from '../dist/loaders/environment.js';
+import { EnvironmentLoader, normalizeDependencies, environmentDefinition, selectLoader } from '../dist/loaders/environment.js';
 import { loadWorkflow } from '../dist/xml/workflow.js';
 import { parseLlmModel } from '../dist/runners/llm-model.js';
 import { tokenUsageFromClaude, tokenUsageFromCodexStdout, tokenUsageFromCursor, tokenUsageFromGateway } from '../dist/runners/token-usage.js';
@@ -25,11 +25,10 @@ test('normalizes dependency order and validates map syntax', () => {
 });
 
 test('only full language names are accepted by the loader', () => {
-  const base = { kind: 'code', name: 'sample', source: 'export default () => 1' };
-  assert.equal(environmentDefinition({ ...base, lang: 'javascript' }).lang, 'javascript');
-  assert.equal(environmentDefinition({ ...base, lang: 'typescript' }).lang, 'typescript');
-  assert.throws(() => environmentDefinition({ ...base, lang: 'js' }), /Unsupported language/);
-  assert.throws(() => environmentDefinition({ ...base, lang: 'ts' }), /Unsupported language/);
+  assert.equal(environmentDefinition('javascript').lang, 'javascript');
+  assert.equal(environmentDefinition('typescript').lang, 'typescript');
+  assert.throws(() => environmentDefinition('js'), /Unsupported language/);
+  assert.throws(() => environmentDefinition('ts'), /Unsupported language/);
 });
 
 test('scope requires a name and flattens its cells', async () => {
@@ -38,7 +37,7 @@ test('scope requires a name and flattens its cells', async () => {
   await writeFile(named, `<workflow>
     <scope name="resume">
       <description static="true">The cell returns 7.</description>
-      <code name="read" lang="javascript">export default () => 7</code>
+      <code name="read">export default () => 7</code>
     </scope>
   </workflow>`);
   const run = invoke('run', named, dir);
@@ -48,16 +47,16 @@ test('scope requires a name and flattens its cells', async () => {
   const addressed = join(dir, 'addressed.xml');
   await writeFile(addressed, `<workflow>
     <scope name="box">
-      <code name="a" lang="javascript">export default () => 3</code>
+      <code name="a">export default () => 3</code>
     </scope>
-    <code name="b" lang="javascript"><![CDATA[export default (wf) => [wf.getReturn("/box/a"), wf.getReturn("a") ?? "missing", wf.getReturn("./a") ?? "missing"].join(",")]]></code>
+    <code name="b"><![CDATA[export default (wf) => [wf.getReturn("/box/a"), wf.getReturn("a") ?? "missing", wf.getReturn("./a") ?? "missing"].join(",")]]></code>
   </workflow>`);
   const addressedRun = invoke('run', addressed, dir);
   assert.equal(addressedRun.status, 0, addressedRun.stderr);
   assert.equal(addressedRun.stdout, '3,missing,missing\n');
 
   const missing = join(dir, 'missing.xml');
-  await writeFile(missing, `<workflow><scope><code name="read" lang="javascript">export default () => 7</code></scope></workflow>`);
+  await writeFile(missing, `<workflow><scope><code name="read">export default () => 7</code></scope></workflow>`);
   assert.notEqual(invoke('validate', missing, dir).status, 0);
 
   const duplicate = join(dir, 'duplicate.xml');
@@ -78,18 +77,18 @@ test('scope requires a name and flattens its cells', async () => {
 
   const nested = join(dir, 'nested.xml');
   await writeFile(nested, `<workflow>
-    <code name="root" lang="javascript"><![CDATA[export default (wf) => { wf.setState("n", 1); return 1; }]]></code>
+    <code name="root"><![CDATA[export default (wf) => { wf.setState("n", 1); return 1; }]]></code>
     <scope name="outer">
-      <code name="write" lang="javascript"><![CDATA[export default (wf) => { wf.setState("n", 2); return wf.getState("n"); }]]></code>
+      <code name="write"><![CDATA[export default (wf) => { wf.setState("n", 2); return wf.getState("n"); }]]></code>
       <scope name="inner">
-        <code name="deeper" lang="javascript"><![CDATA[export default (wf) => { const seen = wf.getState("n"); wf.setState("n", 3); return seen; }]]></code>
+        <code name="deeper"><![CDATA[export default (wf) => { const seen = wf.getState("n"); wf.setState("n", 3); return seen; }]]></code>
       </scope>
-      <code name="again" lang="javascript"><![CDATA[export default (wf) => wf.getState("n")]]></code>
+      <code name="again"><![CDATA[export default (wf) => wf.getState("n")]]></code>
     </scope>
     <scope name="side">
-      <code name="peek" lang="javascript"><![CDATA[export default (wf) => wf.getState("n")]]></code>
+      <code name="peek"><![CDATA[export default (wf) => wf.getState("n")]]></code>
     </scope>
-    <code name="after" lang="javascript"><![CDATA[export default (wf) => [wf.getState("n"), wf.getReturn("/outer/write"), wf.getReturn("outer/inner/deeper"), wf.getReturn("./outer/again"), wf.getReturn("/side/peek"), wf.getReturn("/inner/deeper") ?? "missing"].join(",")]]></code>
+    <code name="after"><![CDATA[export default (wf) => [wf.getState("n"), wf.getReturn("/outer/write"), wf.getReturn("outer/inner/deeper"), wf.getReturn("./outer/again"), wf.getReturn("/side/peek"), wf.getReturn("/inner/deeper") ?? "missing"].join(",")]]></code>
   </workflow>`);
   const nestedRun = invoke('run', nested, dir);
   assert.equal(nestedRun.status, 0, nestedRun.stderr);
@@ -97,14 +96,14 @@ test('scope requires a name and flattens its cells', async () => {
 
   const returns = join(dir, 'returns.xml');
   await writeFile(returns, `<workflow>
-    <code name="top" lang="javascript">export default () => "from-root"</code>
+    <code name="top">export default () => "from-root"</code>
     <scope name="outer">
-      <code name="mid" lang="javascript"><![CDATA[export default (wf) => wf.getReturn("../top")]]></code>
+      <code name="mid"><![CDATA[export default (wf) => wf.getReturn("../top")]]></code>
       <scope name="inner">
-        <code name="deep" lang="javascript"><![CDATA[export default (wf) => [wf.getReturn("../../top"), wf.getReturn("../mid"), wf.getReturn("/outer/mid"), wf.getReturn("./nope") ?? "missing"].join("+")]]></code>
+        <code name="deep"><![CDATA[export default (wf) => [wf.getReturn("../../top"), wf.getReturn("../mid"), wf.getReturn("/outer/mid"), wf.getReturn("./nope") ?? "missing"].join("+")]]></code>
       </scope>
     </scope>
-    <code name="back" lang="javascript"><![CDATA[export default (wf) => [wf.getReturn("/outer/inner/deep"), wf.getReturn("deep") ?? "missing", wf.getReturn("/inner/deep") ?? "missing"].join(",")]]></code>
+    <code name="back"><![CDATA[export default (wf) => [wf.getReturn("/outer/inner/deep"), wf.getReturn("deep") ?? "missing", wf.getReturn("/inner/deep") ?? "missing"].join(",")]]></code>
   </workflow>`);
   const returnsRun = invoke('run', returns, dir);
   assert.equal(returnsRun.status, 0, returnsRun.stderr);
@@ -112,36 +111,36 @@ test('scope requires a name and flattens its cells', async () => {
 
   const paths = join(dir, 'paths.xml');
   await writeFile(paths, `<workflow>
-    <code name="root" lang="javascript"><![CDATA[export default (wf) => { wf.setState("n", 1); return wf.getState("/n"); }]]></code>
+    <code name="root"><![CDATA[export default (wf) => { wf.setState("n", 1); return wf.getState("/n"); }]]></code>
     <scope name="outer">
-      <code name="write" lang="javascript"><![CDATA[export default (wf) => { wf.setState("./n", 2); return [wf.getState("./n"), wf.getState("../n"), wf.getState("/n"), wf.getState("n")].join(","); }]]></code>
+      <code name="write"><![CDATA[export default (wf) => { wf.setState("./n", 2); return [wf.getState("./n"), wf.getState("../n"), wf.getState("/n"), wf.getState("n")].join(","); }]]></code>
       <scope name="inner">
-        <code name="deeper" lang="javascript"><![CDATA[export default (wf) => { wf.setState("n", 3); return [wf.getState("./n"), wf.getState("../n"), wf.getState("../../n"), wf.getState("/n"), wf.getState("n")].join(","); }]]></code>
+        <code name="deeper"><![CDATA[export default (wf) => { wf.setState("n", 3); return [wf.getState("./n"), wf.getState("../n"), wf.getState("../../n"), wf.getState("/n"), wf.getState("n")].join(","); }]]></code>
       </scope>
     </scope>
-    <code name="after" lang="javascript"><![CDATA[export default (wf) => [wf.getState("n"), wf.getReturn("/outer/write"), wf.getReturn("/outer/inner/deeper")].join("|")]]></code>
+    <code name="after"><![CDATA[export default (wf) => [wf.getState("n"), wf.getReturn("/outer/write"), wf.getReturn("/outer/inner/deeper")].join("|")]]></code>
   </workflow>`);
   const pathsRun = invoke('run', paths, dir);
   assert.equal(pathsRun.status, 0, pathsRun.stderr);
   assert.equal(pathsRun.stdout, '1|2,1,1,2|3,2,1,1,3\n');
 
   const writeParent = join(dir, 'write-parent.xml');
-  await writeFile(writeParent, `<workflow><scope name="box"><code name="bad" lang="javascript"><![CDATA[export default (wf) => { wf.setState("../n", 9); return 1; }]]></code></scope></workflow>`);
+  await writeFile(writeParent, `<workflow><scope name="box"><code name="bad"><![CDATA[export default (wf) => { wf.setState("../n", 9); return 1; }]]></code></scope></workflow>`);
   const writeParentRun = invoke('run', writeParent, dir);
   assert.notEqual(writeParentRun.status, 0);
   assert.match(writeParentRun.stderr, /outside this scope/);
 
   const readChild = join(dir, 'read-child.xml');
   await writeFile(readChild, `<workflow>
-    <scope name="box"><code name="child" lang="javascript"><![CDATA[export default (wf) => { wf.setState("secret", 5); return 5; }]]></code></scope>
-    <code name="parent" lang="javascript"><![CDATA[export default (wf) => wf.getState("/box/secret")]]></code>
+    <scope name="box"><code name="child"><![CDATA[export default (wf) => { wf.setState("secret", 5); return 5; }]]></code></scope>
+    <code name="parent"><![CDATA[export default (wf) => wf.getState("/box/secret")]]></code>
   </workflow>`);
   const readChildRun = invoke('run', readChild, dir);
   assert.notEqual(readChildRun.status, 0);
   assert.match(readChildRun.stderr, /outside this scope/);
 
   const slashName = join(dir, 'slash-name.xml');
-  await writeFile(slashName, `<workflow><code name="a/b" lang="javascript">export default () => 1</code></workflow>`);
+  await writeFile(slashName, `<workflow><code name="a/b">export default () => 1</code></workflow>`);
   assert.notEqual(invoke('validate', slashName, dir).status, 0);
   const dotName = join(dir, 'dot-name.xml');
   await writeFile(dotName, `<workflow><scope name=".."/></workflow>`);
@@ -158,66 +157,69 @@ test('validate accepts a valid XML and rejects invalid schema', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'orcell-test-'));
   const good = join(dir, 'good.xml');
   const bad = join(dir, 'bad.xml');
-  await writeFile(good, `<workflow><code name="x" lang="javascript">export default () => 7</code></workflow>`);
-  await writeFile(bad, `<workflow><code lang="javascript">export default () => 7</code></workflow>`);
+  await writeFile(good, `<workflow><code name="x">export default () => 7</code></workflow>`);
+  await writeFile(bad, `<workflow><code>export default () => 7</code></workflow>`);
   assert.equal(invoke('validate', good).status, 0);
   assert.notEqual(invoke('validate', bad).status, 0);
   const abbreviated = join(dir, 'abbreviated.xml');
-  await writeFile(abbreviated, `<workflow><code name="x" lang="ts">export default () => 7</code></workflow>`);
+  await writeFile(abbreviated, `<workflow env="ts"><code name="x">export default () => 7</code></workflow>`);
   assert.notEqual(invoke('validate', abbreviated).status, 0);
+  const onCode = join(dir, 'on-code.xml');
+  await writeFile(onCode, `<workflow><code name="x" lang="javascript">export default () => 7</code></workflow>`);
+  assert.notEqual(invoke('validate', onCode).status, 0);
 });
 
 test('XSD accepts nonempty version strings; Node.js loader validates them', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'orcell-version-'));
   const source = 'export default () => 7';
-  const cell = { kind: 'code', name: 'x', lang: 'typescript', source };
   for (const value of [process.versions.node, '5.9', 'latest', 'v5.9.3']) {
     const file = join(dir, `version-${value}.xml`);
-    await writeFile(file, `<workflow><code name="x" lang="typescript" version="${value}">${source}</code></workflow>`);
+    await writeFile(file, `<workflow env="javascript@${value}"><code name="x">${source}</code></workflow>`);
     assert.equal(invoke('validate', file).status, 0, `XSD should not reject version: ${value}`);
   }
-  assert.equal(environmentDefinition({ ...cell, version: process.versions.node }).runtime, `node@${process.versions.node}`);
-  assert.equal(environmentDefinition({ ...cell }).runtime, `node@${process.versions.node}`);
-  assert.equal(environmentDefinition({ ...cell, version: '20.11.1' }).runtime, 'node@20.11.1');
-  assert.throws(() => environmentDefinition({ ...cell, version: 'latest' }), /invalid Node\.js version/);
-  assert.throws(() => environmentDefinition({ ...cell, version: '5.9' }), /invalid Node\.js version/);
-  assert.throws(() => environmentDefinition({ ...cell, version: 'v5.9.3' }), /invalid Node\.js version/);
+  assert.equal(environmentDefinition('typescript', process.versions.node).runtime, `node@${process.versions.node}`);
+  assert.equal(environmentDefinition('typescript').runtime, `node@${process.versions.node}`);
+  assert.equal(environmentDefinition('typescript', '20.11.1').runtime, 'node@20.11.1');
+  assert.throws(() => environmentDefinition('typescript', 'latest'), /invalid Node\.js version/);
+  assert.throws(() => environmentDefinition('typescript', '5.9'), /invalid Node\.js version/);
+  assert.throws(() => environmentDefinition('typescript', 'v5.9.3'), /invalid Node\.js version/);
 });
 
 test('workflow lang and version select the expression environment', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'orcell-workflow-env-'));
   const accepted = join(dir, 'accepted.xml');
   const rejected = join(dir, 'rejected.xml');
-  await writeFile(accepted, `<workflow lang="typescript" version="20.11.1"><code name="x" lang="javascript">export default () => 1</code></workflow>`);
-  await writeFile(rejected, `<workflow lang="ts"><code name="x" lang="javascript">export default () => 1</code></workflow>`);
+  await writeFile(accepted, `<workflow env="typescript@20.11.1"><code name="x">export default () => 1</code></workflow>`);
+  await writeFile(rejected, `<workflow env="ts"><code name="x">export default () => 1</code></workflow>`);
   assert.equal(invoke('validate', accepted).status, 0);
   assert.notEqual(invoke('validate', rejected).status, 0);
-  const selected = expressionEnvironmentDefinition('typescript', '20.11.1');
-  const code = environmentDefinition({ kind: 'code', name: 'x', lang: 'typescript', source: '', version: '20.11.1' });
+  const selected = environmentDefinition('typescript', '20.11.1', '{"lodash-es":"4.17.21"}');
   assert.equal(selected.lang, 'typescript');
   assert.equal(selected.runtime, 'node@20.11.1');
-  assert.deepEqual(selected.dependencies, {});
-  assert.equal(selected.compiler, code.compiler);
-  assert.equal(expressionEnvironmentDefinition('javascript').runtime, `node@${process.versions.node}`);
-  assert.throws(() => expressionEnvironmentDefinition('javascript', 'latest'), /Workflow has an invalid Node\.js version/);
+  assert.deepEqual(selected.dependencies, { 'lodash-es': '4.17.21' });
+  assert.match(selected.compiler, /^typescript@/);
+  assert.equal(environmentDefinition('javascript').runtime, `node@${process.versions.node}`);
+  assert.throws(() => environmentDefinition('javascript', 'latest'), /Workflow has an invalid Node\.js version/);
 
   const version = '99.0.1';
   const binDir = join(dir, '.workflow', 'runtimes', 'node', version, 'bin');
   await mkdir(binDir, { recursive: true });
   const nodePath = join(binDir, 'node');
-  await writeFile(nodePath, `#!/bin/sh\nexit 1\n`);
+  const marker = join(dir, 'node.log');
+  await writeFile(nodePath, `#!/bin/sh\necho invoked >> "${marker}"\nexec "${process.execPath}" "$@"\n`);
   await chmod(nodePath, 0o755);
   const workflow = join(dir, 'selected.xml');
-  await writeFile(workflow, `<workflow lang="javascript" version="${version}"><code name="x" lang="javascript">export default () => 4</code></workflow>`);
+  await writeFile(workflow, `<workflow env="javascript@${version}"><code name="x">export default () => 4</code></workflow>`);
   const run = invoke('run', workflow, dir);
   assert.equal(run.status, 0, `stderr: ${run.stderr}`);
   assert.equal(run.stdout, '4\n');
+  assert.match(await readFile(marker, 'utf8'), /invoked/);
   const logs = (await readdir(join(dir, '.workflow'))).filter((file) => file.endsWith('.log'));
   const content = await readFile(join(dir, '.workflow', logs[0]), 'utf8');
   assert.match(content, /"lang":"javascript"/);
   assert.match(content, /"runtime":"node@99\.0\.1"/);
   const invalid = join(dir, 'invalid.xml');
-  await writeFile(invalid, `<workflow version="latest"><code name="x" lang="javascript">export default () => "ran"</code></workflow>`);
+  await writeFile(invalid, `<workflow env="javascript@latest"><code name="x">export default () => "ran"</code></workflow>`);
   const failed = invoke('run', invalid, dir);
   assert.notEqual(failed.status, 0);
   assert.match(failed.stderr, /Workflow has an invalid Node\.js version 'latest'/);
@@ -234,12 +236,12 @@ test('a single-line expression runs in the workflow environment', async () => {
   await writeFile(nodePath, `#!/bin/sh\necho invoked >> "${marker}"\nexec "${process.execPath}" "$@"\n`);
   await chmod(nodePath, 0o755);
   const script = `
-import { EnvironmentLoader, expressionEnvironmentDefinition } from ${JSON.stringify(resolve('dist/loaders/environment.js'))};
+import { EnvironmentLoader, environmentDefinition } from ${JSON.stringify(resolve('dist/loaders/environment.js'))};
 import { WorkflowContext } from ${JSON.stringify(resolve('dist/core/context.js'))};
 import { interpolatePrompt } from ${JSON.stringify(resolve('dist/core/expressions.js'))};
 const loader = new EnvironmentLoader();
-const js = await loader.prepareDefinition(expressionEnvironmentDefinition('javascript', ${JSON.stringify(version)}));
-const ts = await loader.prepareDefinition(expressionEnvironmentDefinition('typescript'));
+const js = await loader.prepareDefinition(environmentDefinition('javascript', ${JSON.stringify(version)}));
+const ts = await loader.prepareDefinition(environmentDefinition('typescript'));
 const wf = new WorkflowContext(['hello', 'world']);
 wf.setState('n', 9);
 wf.setState('n', 4, ['box']);
@@ -310,9 +312,9 @@ test('wf.arg reads command-line arguments after the workflow file', async () => 
   const dir = await mkdtemp(join(tmpdir(), 'orcell-arg-'));
   const file = join(dir, 'args.xml');
   await writeFile(file, `<workflow>
-    <code name="show" lang="javascript"><![CDATA[export default (wf) => wf.args().join(",")]]></code>
+    <code name="show"><![CDATA[export default (wf) => wf.args().join(",")]]></code>
     <exit><![CDATA[wf.arg(0) === "stop"]]></exit>
-    <code name="kept" lang="javascript"><![CDATA[export default (wf) => wf.args().join(",") + "-kept"]]></code>
+    <code name="kept"><![CDATA[export default (wf) => wf.args().join(",") + "-kept"]]></code>
   </workflow>`);
   const run = spawnSync(process.execPath, [cli, 'run', file, 'hello', 'world'], { encoding: 'utf8', timeout: 20000, cwd: dir });
   assert.equal(run.status, 0, run.stderr);
@@ -327,13 +329,13 @@ test('wf.arg reads command-line arguments after the workflow file', async () => 
   assert.equal(empty.stdout, '-kept\n');
 
   const missing = join(dir, 'missing.xml');
-  await writeFile(missing, `<workflow><code name="a" lang="javascript"><![CDATA[export default (wf) => wf.arg(0) ?? "missing"]]></code></workflow>`);
+  await writeFile(missing, `<workflow><code name="a"><![CDATA[export default (wf) => wf.arg(0) ?? "missing"]]></code></workflow>`);
   const missingRun = spawnSync(process.execPath, [cli, 'run', missing], { encoding: 'utf8', timeout: 20000, cwd: dir });
   assert.equal(missingRun.status, 0, missingRun.stderr);
   assert.equal(missingRun.stdout, 'missing\n');
 
   const invalid = join(dir, 'invalid.xml');
-  await writeFile(invalid, `<workflow><code name="a" lang="javascript">export default (wf) => wf.arg(-1)</code></workflow>`);
+  await writeFile(invalid, `<workflow><code name="a">export default (wf) => wf.arg(-1)</code></workflow>`);
   const invalidRun = spawnSync(process.execPath, [cli, 'run', invalid], { encoding: 'utf8', timeout: 20000, cwd: dir });
   assert.notEqual(invalidRun.status, 0);
   assert.match(invalidRun.stderr, /Argument index is invalid/);
@@ -347,17 +349,17 @@ test('input runs before the other steps in its scope', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'orcell-input-tag-'));
   const file = join(dir, 'order.xml');
   await writeFile(file, `<workflow>
-    <code name="root-cell" lang="javascript"><![CDATA[export default (wf) => wf.input("first")]]></code>
+    <code name="root-cell"><![CDATA[export default (wf) => wf.input("first")]]></code>
     <input name="first">"root"</input>
     <scope name="box">
-      <code name="before-inner" lang="javascript"><![CDATA[export default (wf) => wf.input("third") ?? "not-yet"]]></code>
+      <code name="before-inner"><![CDATA[export default (wf) => wf.input("third") ?? "not-yet"]]></code>
       <input name="second">"box"</input>
-      <code name="box-cell" lang="javascript"><![CDATA[export default (wf) => wf.input("second")]]></code>
+      <code name="box-cell"><![CDATA[export default (wf) => wf.input("second")]]></code>
       <scope name="inner">
-        <code name="inner-cell" lang="javascript"><![CDATA[export default (wf) => wf.input("third").n]]></code>
+        <code name="inner-cell"><![CDATA[export default (wf) => wf.input("third").n]]></code>
         <input name="third"><![CDATA[({ n: 2, ok: false })]]></input>
       </scope>
-      <code name="after" lang="javascript"><![CDATA[export default (wf) => [wf.getReturn("/root-cell"), wf.getReturn("/box/before-inner"), wf.getReturn("/box/box-cell"), wf.getReturn("/box/inner/inner-cell"), wf.input("third").ok].join(",")]]></code>
+      <code name="after"><![CDATA[export default (wf) => [wf.getReturn("/root-cell"), wf.getReturn("/box/before-inner"), wf.getReturn("/box/box-cell"), wf.getReturn("/box/inner/inner-cell"), wf.input("third").ok].join(",")]]></code>
     </scope>
   </workflow>`);
   const loaded = await loadWorkflow(file);
@@ -378,7 +380,7 @@ test('input runs before the other steps in its scope', async () => {
   const fromArg = join(dir, 'arg.xml');
   await writeFile(fromArg, `<workflow>
     <input name="path">wf.arg(0)</input>
-    <code name="show" lang="javascript"><![CDATA[export default (wf) => wf.input("path") ?? "missing"]]></code>
+    <code name="show"><![CDATA[export default (wf) => wf.input("path") ?? "missing"]]></code>
   </workflow>`);
   const withArg = spawnSync(process.execPath, [cli, 'run', fromArg, 'resume.pdf'], { encoding: 'utf8', timeout: 20000, cwd: dir });
   assert.equal(withArg.status, 0, withArg.stderr);
@@ -400,10 +402,10 @@ test('goto jumps when its condition is truthy', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'orcell-goto-'));
   const skip = join(dir, 'skip.xml');
   await writeFile(skip, `<workflow>
-    <code name="a" lang="javascript">export default () => 1</code>
+    <code name="a">export default () => 1</code>
     <goto target="c">true</goto>
-    <code name="b" lang="javascript">export default () => { throw new Error("skipped") }</code>
-    <code name="c" lang="javascript"><![CDATA[export default (wf) => wf.getReturn("a") + 1]]></code>
+    <code name="b">export default () => { throw new Error("skipped") }</code>
+    <code name="c"><![CDATA[export default (wf) => wf.getReturn("a") + 1]]></code>
   </workflow>`);
   const skipped = invoke('run', skip, dir);
   assert.equal(skipped.status, 0, `stderr: ${skipped.stderr}`);
@@ -411,10 +413,10 @@ test('goto jumps when its condition is truthy', async () => {
 
   const stay = join(dir, 'stay.xml');
   await writeFile(stay, `<workflow>
-    <code name="a" lang="javascript">export default () => 1</code>
+    <code name="a">export default () => 1</code>
     <goto target="c">false</goto>
-    <code name="b" lang="javascript">export default () => { console.log("kept"); return 5; }</code>
-    <code name="c" lang="javascript">export default () => 9</code>
+    <code name="b">export default () => { console.log("kept"); return 5; }</code>
+    <code name="c">export default () => 9</code>
   </workflow>`);
   const stayed = invoke('run', stay, dir);
   assert.equal(stayed.status, 0, `stderr: ${stayed.stderr}`);
@@ -423,7 +425,7 @@ test('goto jumps when its condition is truthy', async () => {
 
   const repeat = join(dir, 'repeat.xml');
   await writeFile(repeat, `<workflow>
-    <code name="inc" lang="javascript"><![CDATA[export default (wf) => { const n = wf.getState("n") ?? 0; wf.setState("n", n + 1); return n + 1; }]]></code>
+    <code name="inc"><![CDATA[export default (wf) => { const n = wf.getState("n") ?? 0; wf.setState("n", n + 1); return n + 1; }]]></code>
     <goto target="inc"><![CDATA[(wf.getState('n') ?? 0) < 3]]></goto>
   </workflow>`);
   const repeated = invoke('run', repeat, dir);
@@ -431,22 +433,22 @@ test('goto jumps when its condition is truthy', async () => {
   assert.equal(repeated.stdout, '3\n');
 
   const missing = join(dir, 'missing.xml');
-  await writeFile(missing, `<workflow><code name="a" lang="javascript">export default () => 1</code><goto target="/missing">true</goto></workflow>`);
+  await writeFile(missing, `<workflow><code name="a">export default () => 1</code><goto target="/missing">true</goto></workflow>`);
   assert.notEqual(invoke('validate', missing).status, 0);
 
   const scoped = join(dir, 'scoped.xml');
   await writeFile(scoped, `<workflow>
-    <code name="before" lang="javascript">export default () => 1</code>
+    <code name="before">export default () => 1</code>
     <goto target="/box/inside">true</goto>
-    <code name="skip" lang="javascript">export default () => { throw new Error("skipped") }</code>
-    <scope name="box"><code name="inside" lang="javascript">export default () => 7</code></scope>
+    <code name="skip">export default () => { throw new Error("skipped") }</code>
+    <scope name="box"><code name="inside">export default () => 7</code></scope>
   </workflow>`);
   const scopedRun = invoke('run', scoped, dir);
   assert.equal(scopedRun.status, 0, scopedRun.stderr);
   assert.equal(scopedRun.stdout, '7\n');
 
   const bare = join(dir, 'bare.xml');
-  await writeFile(bare, `<workflow><scope name="box"><code name="inside" lang="javascript">export default () => 7</code></scope><goto target="inside">true</goto></workflow>`);
+  await writeFile(bare, `<workflow><scope name="box"><code name="inside">export default () => 7</code></scope><goto target="inside">true</goto></workflow>`);
   assert.notEqual(invoke('validate', bare, dir).status, 0);
 });
 
@@ -455,11 +457,11 @@ test('exit ends the scope that contains it', async () => {
   const leave = join(dir, 'leave.xml');
   await writeFile(leave, `<workflow>
     <scope name="box">
-      <code name="keep" lang="javascript">export default () => "kept"</code>
+      <code name="keep">export default () => "kept"</code>
       <exit><![CDATA[wf.getReturn("./keep") === "kept"]]></exit>
-      <code name="skip" lang="javascript">export default () => { throw new Error("skipped") }</code>
+      <code name="skip">export default () => { throw new Error("skipped") }</code>
     </scope>
-    <code name="after" lang="javascript"><![CDATA[export default (wf) => [wf.getReturn("/box/keep"), wf.getReturn("/box/skip") ?? "missing"].join(",")]]></code>
+    <code name="after"><![CDATA[export default (wf) => [wf.getReturn("/box/keep"), wf.getReturn("/box/skip") ?? "missing"].join(",")]]></code>
   </workflow>`);
   const left = invoke('run', leave, dir);
   assert.equal(left.status, 0, left.stderr);
@@ -469,7 +471,7 @@ test('exit ends the scope that contains it', async () => {
   await writeFile(stay, `<workflow>
     <scope name="box">
       <exit>false</exit>
-      <code name="kept" lang="javascript">export default () => 8</code>
+      <code name="kept">export default () => 8</code>
     </scope>
   </workflow>`);
   const stayed = invoke('run', stay, dir);
@@ -480,11 +482,11 @@ test('exit ends the scope that contains it', async () => {
   await writeFile(nested, `<workflow>
     <scope name="outer">
       <scope name="inner">
-        <code name="a" lang="javascript">export default () => "in"</code>
+        <code name="a">export default () => "in"</code>
         <exit>true</exit>
-        <code name="b" lang="javascript">export default () => { throw new Error("skipped") }</code>
+        <code name="b">export default () => { throw new Error("skipped") }</code>
       </scope>
-      <code name="c" lang="javascript"><![CDATA[export default (wf) => wf.getReturn("/outer/inner/a") + "-out"]]></code>
+      <code name="c"><![CDATA[export default (wf) => wf.getReturn("/outer/inner/a") + "-out"]]></code>
     </scope>
   </workflow>`);
   const nestedRun = invoke('run', nested, dir);
@@ -493,9 +495,9 @@ test('exit ends the scope that contains it', async () => {
 
   const root = join(dir, 'root.xml');
   await writeFile(root, `<workflow>
-    <code name="a" lang="javascript">export default () => 4</code>
+    <code name="a">export default () => 4</code>
     <exit>true</exit>
-    <code name="b" lang="javascript">export default () => { throw new Error("skipped") }</code>
+    <code name="b">export default () => { throw new Error("skipped") }</code>
   </workflow>`);
   const rootRun = invoke('run', root, dir);
   assert.equal(rootRun.status, 0, rootRun.stderr);
@@ -504,11 +506,11 @@ test('exit ends the scope that contains it', async () => {
   const workflow = join(dir, 'workflow.xml');
   await writeFile(workflow, `<workflow>
     <scope name="box">
-      <code name="keep" lang="javascript">export default () => "kept"</code>
+      <code name="keep">export default () => "kept"</code>
       <exit stop="all">true</exit>
-      <code name="skip" lang="javascript">export default () => { throw new Error("inner") }</code>
+      <code name="skip">export default () => { throw new Error("inner") }</code>
     </scope>
-    <code name="after" lang="javascript">export default () => { throw new Error("after") }</code>
+    <code name="after">export default () => { throw new Error("after") }</code>
   </workflow>`);
   const stopped = invoke('run', workflow, dir);
   assert.equal(stopped.status, 0, stopped.stderr);
@@ -530,7 +532,7 @@ exec "${process.execPath}" -e 'require("node:fs").writeSync(3, JSON.stringify({ 
 `);
   await chmod(nodePath, 0o755);
   const workflow = join(dir, 'versioned.xml');
-  await writeFile(workflow, `<workflow><code name="x" lang="javascript" version="${version}">export default () => 1</code></workflow>`);
+  await writeFile(workflow, `<workflow env="javascript@${version}"><code name="x">export default () => 1</code></workflow>`);
   const run = invoke('run', workflow, dir);
   assert.equal(run.status, 0, `stderr: ${run.stderr}`);
   assert.match(run.stdout, /node@99\.0\.1/);
@@ -540,10 +542,10 @@ test('run executes cells sequentially, commits state, and reuses environment', a
   const dir = await mkdtemp(join(tmpdir(), 'orcell-test-'));
   const workflow = join(dir, 'example.xml');
   await writeFile(workflow, `<workflow>
-    <code name="first" lang="javascript"><![CDATA[
+    <code name="first"><![CDATA[
       export default (wf) => { wf.setState('n', 9); console.log('first'); return 8; };
     ]]></code>
-    <code name="second" lang="javascript"><![CDATA[
+    <code name="second"><![CDATA[
       export default (wf) => ({ state: wf.getState('n'), previous: wf.getReturn('first') });
     ]]></code>
   </workflow>`);
@@ -576,22 +578,27 @@ test('comment markers are excluded from executable source', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'orcell-test-'));
   const workflow = join(dir, 'annotated.xml');
   await writeFile(workflow, `<workflow>
-    <code name="x" lang="javascript"><comment-start id="a"/><![CDATA[export default () => 2;]]><comment-end id="a">not code {{</comment-end></code>
+    <code name="x"><comment-start id="a"/><![CDATA[export default () => 2;]]><comment-end id="a">not code {{</comment-end></code>
   </workflow>`);
   const run = invoke('run', workflow, dir);
   assert.equal(run.status, 0, `stderr: ${run.stderr}`);
   assert.match(run.stdout, /^2\n$/);
 });
 
-test('JS and TS cells share a compatible Node environment', async () => {
+test('a workflow uses one environment, and JavaScript and TypeScript share that cache', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'orcell-test-'));
-  const workflow = join(dir, 'mixed.xml');
-  await writeFile(workflow, `<workflow>
-    <code name="js" lang="javascript"><![CDATA[export default (wf) => {wf.setState('a', 4); return 4;}]]></code>
-    <code name="ts" lang="typescript"><![CDATA[export default (wf: any): number => wf.getState('a') + 1;]]></code>
+  const typed = join(dir, 'typed.xml');
+  await writeFile(typed, `<workflow env="typescript">
+    <code name="a"><![CDATA[export default (wf: any): number => { wf.setState('a', 4); return 4; }]]></code>
+    <code name="b"><![CDATA[export default (wf: any): number => wf.getState('a') + 1;]]></code>
   </workflow>`);
-  const run = invoke('run', workflow, dir);
-  assert.equal(run.status, 0, `stderr: ${run.stderr}`);
+  const typedRun = invoke('run', typed, dir);
+  assert.equal(typedRun.status, 0, `stderr: ${typedRun.stderr}`);
+  assert.equal(typedRun.stdout.trim(), '5');
+  const plain = join(dir, 'plain.xml');
+  await writeFile(plain, `<workflow><code name="a"><![CDATA[export default () => 1]]></code></workflow>`);
+  const plainRun = invoke('run', plain, dir);
+  assert.equal(plainRun.status, 0, `stderr: ${plainRun.stderr}`);
   const dirs = await readdir(join(dir, '.workflow', 'environments'));
   assert.equal(dirs.length, 1);
 });

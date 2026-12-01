@@ -2,7 +2,7 @@
 <workflow>
   <description static="true">The input is written after the cell and still runs first. The printed result is the label.</description>
   <scope name="box">
-    <code name="show" lang="javascript"><![CDATA[
+    <code name="show"><![CDATA[
 export default function (wf) {
   return wf.input("label");
 }

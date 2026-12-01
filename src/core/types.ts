@@ -1,10 +1,7 @@
 export interface CodeCell {
   kind: "code";
   name: string;
-  lang: string;
   source: string;
-  version?: string;
-  dependencies?: string;
   /** Enclosing scopes from the outermost. Absent at the root scope `wf`. Returns are `/outer/inner/name`. */
   scopes?: string[];
 }
@@ -57,9 +54,11 @@ export interface InputStep {
 export type WorkflowStep = ExecutableCell | GotoStep | ExitStep | InputStep;
 
 export interface Workflow {
-  /** Expression language. Omitted in XML means javascript. */
+  /** Language from `<workflow env>`. Omitted in XML means javascript. */
   lang: "javascript" | "typescript";
-  /** Expression Node.js runtime. Omitted means the Node running Orcell. */
+  /** Node.js runtime from `<workflow env="lang@version">`. Omitted means the Node running Orcell. */
   version?: string;
+  /** JSON object of npm package names to versions, shared by the workflow. */
+  dependencies?: string;
   cells: WorkflowStep[];
 }

@@ -26,13 +26,14 @@ CLI
 
 ## Isolation and caching
 
+- `<workflow env dependencies>` selects the one environment for every code cell and expression. `env` is `javascript` or `typescript`, optionally `language@major.minor.patch`. Omitted `env` means JavaScript on the Node running Orcell. `dependencies` is a JSON object of package names to versions, and omitted means none. A `<code>` cell does not set these.
 - Environment cache key is SHA-256 of canonicalized Node runtime version, operating system, architecture, and normalized dependency specifications. JS and TS may share a Node environment; code compilation is cached separately by source, language, and compiler version.
-- The first cell to use an environment creates it lazily. Cells whose runtime, platform, architecture, and dependency specs match exactly reuse it without another `npm install`. Range compatibility is later work.
+- A run prepares that environment before any step. A later run whose runtime, platform, architecture, and dependency specs match exactly reuses it without another `npm install`. Range compatibility is later work.
 - Dependencies resolve through the environment-local `node_modules`; compiled cell modules live **inside** that environment so Node ESM resolution works.
 - The environment is cached, but the process is **not**. Every code cell and every expression launches a new Node child process whose working directory is that environment; module singletons are not reused. A relative file path inside a cell is resolved there. `.workflow` itself is created in the directory where `orcell` was started.
 - `package-lock.json` records the versions actually installed. Cache creation isn't yet concurrency-safe against simultaneous separate CLI processes preparing the same environment.
-- `version` specifies the Node.js runtime for **both** JavaScript and TypeScript cells. The loader requires `major.minor.patch`. The Node running Orcell is used when the attribute is omitted or names that same release; any other release is downloaded from nodejs.org into `.workflow/runtimes/node/<version>/` and used for that cell and its `npm install`. The TypeScript compiler is fixed by the TypeScript loader.
-- `<workflow lang version>` selects the expression environment with those same rules. It has no dependencies. Omitted `lang` means JavaScript. Code cells do not inherit these attributes. Each `{{ }}` in a prompt, and each `<goto>`, `<exit>`, and `<input>` expression, runs there as one JavaScript or TypeScript expression. Prompt, goto, exit, and input expressions can read `wf` and cannot change state. An `<input>` expression may return any value. A prompt expression that returns undefined fails the run.
+- The version in `env` is the Node.js runtime for the workflow. The loader requires `major.minor.patch`. The Node running Orcell is used when that version is omitted or names the same release; any other release is downloaded from nodejs.org into `.workflow/runtimes/node/<version>/` and used for the workflow and its `npm install`. The TypeScript compiler is fixed by the TypeScript loader.
+- Each `{{ }}` in a prompt, and each `<goto>`, `<exit>`, and `<input>` expression, runs in that environment as one JavaScript or TypeScript expression. Prompt, goto, exit, and input expressions can read `wf` and cannot change state. An `<input>` expression may return any value. A prompt expression that returns undefined fails the run.
 
 ## Workflow Context
 
@@ -46,8 +47,8 @@ CLI
 ## MVP limitations
 
 - `<goto target>` evaluates its element text as one expression line. CDATA can hold `<`, and surrounding whitespace is removed. `target` is resolved by the same path function as `wf.getReturn`, from the scope that contains the `<goto>`. Validation rejects a target that does not resolve to a code or LLM cell. A truthy result continues at that cell. A falsy result continues with the next element. A condition that returns undefined fails the run. A backward goto repeats until its condition becomes falsy. `<goto>` stays on the workflow. `<exit>` evaluates the same kind of line in the scope that contains it, and an undefined result fails the run the same way. `stop="scope"`, the default, skips the rest of that scope and continues after it. `stop="all"` ends the run. On the workflow, either value ends the run. The workflow and each scope run their own `<input>` steps first. One `<llm>` visit calls the model once. `retry` is an optional positive integer of extra calls after a rejected schema reply or a failed call; omitted means no retry. `retry="0"` fails validation. A missing API key, a signed-out CLI, or a login that does not finish stops that cell on the current attempt.
-- Only `lang="javascript"` and `lang="typescript"` are accepted (no `js` or `ts` aliases). Python and multi-runtime support are not present.
-- Per-cell dependency install uses npm and needs access to the npm registry (unless packages are cached). Install scripts run with the invoking user's permissions.
+- Only `env="javascript"` and `env="typescript"` are accepted, with an optional `@major.minor.patch` (no `js` or `ts` aliases). Python and multi-runtime support are not present.
+- Workflow dependency install uses npm and needs access to the npm registry (unless packages are cached). Install scripts run with the invoking user's permissions.
 - No TypeScript full type-check of cell source, no automatic transpilation of imported TS files.
 - No cross-run persistent State, scheduling, parallelism, run cancellation, or sandbox. A failed run is not started over. Code cells have no execution timeout. An LLM call, whether AI Gateway or a subscription CLI, stops after 120 seconds.
 - No transactional rollback of file/DB/network side effects.

@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import type { CodeCell } from "../core/types.js";
 import type { WorkflowContext } from "../core/context.js";
 import type { RunLogger } from "../core/logger.js";
-import { compileCell, EnvironmentLoader } from "../loaders/environment.js";
+import { compileCell, type PreparedEnvironment } from "../loaders/environment.js";
 
 interface CodeResult {
   value?: unknown;
@@ -12,15 +12,13 @@ interface CodeResult {
   operations?: { method: string; key: string; value?: unknown }[];
 }
 
-/** Execute one cell in an ephemeral process, reusing only its prepared environment. */
+/** Execute one cell in an ephemeral process. The workflow environment is already prepared. */
 export async function runCodeCell(
   cell: CodeCell,
   wf: WorkflowContext,
-  workflowPath: string,
-  loader: EnvironmentLoader,
+  environment: PreparedEnvironment,
   logger: RunLogger,
 ): Promise<unknown> {
-  const environment = await loader.prepare(cell);
   const modulePath = await compileCell(cell, environment);
   await logger.write("environment", { cell: cell.name, hash: environment.hash, path: environment.path });
   const worker = fileURLToPath(new URL("./code-worker.js", import.meta.url));

@@ -1,12 +1,12 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<workflow lang="javascript">
+<workflow env="javascript" dependencies='{"cheerio":"1.2.0","html-to-text":"10.0.1","lodash-es":"4.17.21","unpdf":"2.2.3"}'>
   <description static="true">Flags are --resume, and optional --max-jobs and --limit-score. The printed result is every kept job scored above that minimum.</description>
   <input name="flags"><![CDATA[((args) => { const take = (name) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : undefined }; return { resume: take("--resume"), limit: take("--max-jobs"), minimum: take("--limit-score") } })(wf.args())]]></input>
   <input name="resume">wf.input("flags").resume</input>
   <input name="limit"><![CDATA[Number(wf.input("flags").limit ?? 8)]]></input>
   <input name="minimum"><![CDATA[Number(wf.input("flags").minimum ?? 80)]]></input>
   <description static="true">Without --resume, this text is the run result and the workflow stops.</description>
-  <code name="usage" lang="javascript"><![CDATA[
+  <code name="usage"><![CDATA[
 export default function (wf) {
   if (wf.input("resume")) return wf.input("resume");
   return "orcell run examples/jobs.xml --resume ./resume.pdf [--max-jobs 8] [--limit-score 80]";
@@ -15,7 +15,7 @@ export default function (wf) {
   <exit stop="all"><![CDATA[!wf.input("resume")]]></exit>
   <scope name="resume">
     <description static="true">The return value is the resume on one line, at most 12,000 characters.</description>
-    <code name="read-resume" lang="javascript" dependencies='{"unpdf":"2.2.3"}'><![CDATA[
+    <code name="read-resume"><![CDATA[
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { extractText, getDocumentProxy } from "unpdf";
@@ -43,7 +43,7 @@ export default async function (wf) {
   </scope>
   <scope name="search">
     <description static="true">The return value is that many cards from https://gethnjobs.com/. A card ending in "..." uses the linked Hacker News post.</description>
-    <code name="list-job-cards" lang="javascript" dependencies='{"cheerio":"1.2.0","html-to-text":"10.0.1","lodash-es":"4.17.21"}'><![CDATA[
+    <code name="list-job-cards"><![CDATA[
 import * as cheerio from "cheerio";
 import { convert } from "html-to-text";
 import { compact, join } from "lodash-es";
@@ -92,7 +92,7 @@ export default async function (wf) {
     <description static="true">One visit reads one card. A failed fetch or a dropped posting ends this scope and continues at next-job.</description>
     <scope name="page">
       <description static="true">The return value is the current job's title, url, and text. fetched is false when that page cannot be read.</description>
-      <code name="read-job-page" lang="javascript" dependencies='{"html-to-text":"10.0.1"}'><![CDATA[
+      <code name="read-job-page"><![CDATA[
 import { convert } from "html-to-text";
 
 export default async function (wf) {
@@ -134,7 +134,7 @@ export default async function (wf) {
     </scope>
     <exit><![CDATA[wf.getReturn("./page/read-job-page").fetched !== true]]></exit>
     <description static="true">The url is stored on this scope. score can read it with ../url. report cannot read a child scope's state.</description>
-    <code name="remember-url" lang="javascript"><![CDATA[
+    <code name="remember-url"><![CDATA[
 export default function (wf) {
   wf.setState("./url", wf.getReturn("./page/read-job-page").url);
   return wf.getState("./url");
@@ -154,7 +154,7 @@ URL: {{ wf.getReturn("../page/read-job-page").url }}
     ]]></output>
       </llm>
       <description static="true">keep is true when the page is a job and at least one resume skill appears in the title, company, summary, or skills.</description>
-      <code name="match-skills" lang="javascript" dependencies='{"lodash-es":"4.17.21"}'><![CDATA[
+      <code name="match-skills"><![CDATA[
 import { filter, includes, isEmpty, join, map, some, toLower, trim } from "lodash-es";
 
 export default function (wf) {
@@ -185,7 +185,7 @@ Job:
     ]]></output>
       </llm>
       <description static="true">The return value is this job, its score, and the reason. Each visit is kept by getReturns.</description>
-      <code name="record-match" lang="javascript"><![CDATA[
+      <code name="record-match"><![CDATA[
 export default function (wf) {
   const page = wf.getReturn("../page/read-job-page");
   const jd = wf.getReturn("../posting/structure-job");
@@ -205,7 +205,7 @@ export default function (wf) {
     </scope>
   </scope>
   <description static="true">The return value is how many jobs have been visited, including this one.</description>
-  <code name="next-job" lang="javascript"><![CDATA[
+  <code name="next-job"><![CDATA[
 export default function (wf) {
   return wf.getReturns("./next-job").length + 1;
 }
@@ -214,7 +214,7 @@ export default function (wf) {
   <goto target="/job/page/read-job-page"><![CDATA[wf.getReturns("/next-job").length < wf.getReturn("/search/list-job-cards").length]]></goto>
   <scope name="report">
     <description static="true">The return value lists record-match results scored above the minimum. None produces "No job scored above 80." when the minimum is 80.</description>
-    <code name="jobs-above-80" lang="javascript" dependencies='{"lodash-es":"4.17.21"}'><![CDATA[
+    <code name="jobs-above-80"><![CDATA[
 import { filter, isEmpty, join, map } from "lodash-es";
 
 export default function (wf) {

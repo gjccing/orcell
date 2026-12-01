@@ -8,7 +8,7 @@ Orcell is a cell-based XML workflow engine, not a visual editor. Each workflow i
 
 - `run` validates the input against `schemas/workflow.xsd` before execution.
 - A run owns a distinct Workflow Context. Code cells interact through `wf.getState`, `wf.setState`, `wf.getReturn`, `wf.getReturns`, `wf.env`, `wf.arg`, `wf.args`, `wf.input`. `wf.arg(index)` reads one command-line argument after the workflow filename. Index 0 is the first, and a missing index is undefined. A negative index or an index that is not an integer throws. `wf.args()` returns every argument. `wf.input(name)` reads an `<input>` value. A missing name is undefined. `wf` is the root scope. State and return paths use `/`: a leading `/` starts at `wf`, `./` is the current scope, and `../` walks toward `wf`. A cell inside `<scope>` is addressed as `/scope/cell`, and a cell inside nested scopes as `/outer/inner/cell`. `wf.setState` writes the current scope. `wf.getState("key")` reads the nearest key on the current scope or an ancestor. An explicit path reads that scope's own key. A parent scope cannot read a child scope's state. `wf.getReturn` reads the latest visit of a cell whose path resolves. `wf.getReturns` reads every visit of that cell, in order. A cell with no visit is undefined from `getReturn` and an empty list from `getReturns`.
-- The workflow and each scope run their own `<input>` steps first, in document order. The other steps then run in document order. A `<goto>` on the workflow continues at a code or LLM cell when its condition is truthy, and a falsy condition continues with the next step. A backward `<goto>` repeats until its condition is falsy. A `<goto>`, `<exit>`, or prompt expression that returns undefined fails the run. Code cells are **fresh processes** whose working directory is the environment cache; environment dependencies may be **reused** on an exact match. A code cell exports `default function (wf)`.
+- The workflow and each scope run their own `<input>` steps first, in document order. The other steps then run in document order. A `<goto>` on the workflow continues at a code or LLM cell when its condition is truthy, and a falsy condition continues with the next step. A backward `<goto>` repeats until its condition is falsy. A `<goto>`, `<exit>`, or prompt expression that returns undefined fails the run. `<workflow env dependencies>` selects one environment for every code cell and expression. `env` is `javascript` or `typescript`, optionally `language@major.minor.patch`. A `<code>` cell does not set those. Code cells are **fresh processes** whose working directory is that environment; it is reused when the Node.js version, platform, architecture, and dependency specs match exactly. A code cell exports `default function (wf)`.
 - `stdout` and `stderr` remain user-facing streams. Function return and pending state changes travel separately on fd 3. `run` then writes the last cell return: a string as text, any other value as JSON.
 - Failed code execution must not commit its pending Context changes. Do not assume file/DB side effects can be rolled back.
 - `<description>`, `<comment-start>`, and `<comment-end>` do not execute. `<scope name>` may contain `<code>`, `<llm>`, `<description>`, `<input>`, `<exit>`, and `<scope>`. `<goto>` stays on the workflow. A truthy `<exit stop="scope">` ends the scope that contains it and continues after that scope. `stop="all"` ends the run. Omit `stop` to end the current scope. An `<exit>` on the workflow ends the run. `static` is metadata. `code`, `llm`, `scope`, and `input` names are unique in the workflow and are a single path segment.
@@ -31,13 +31,13 @@ After `npm install && npm run build`:
 1. `orcell validate examples/hello.xml` exits 0.
 2. Invalid XML or invalid XSD attribute exits nonzero without executing code.
 3. `orcell run examples/hello.xml` prints a count of 2.
-4. `orcell run examples/dependencies.xml` installs dependencies once per exact environment (npm network required first time).
+4. `orcell run examples/dependencies.xml` installs the workflow dependencies once (npm network required first time).
 5. A run creates `.workflow/<timestamp>-<id>.log` in the current working directory and reuses `.workflow/environments/<hash>/` on subsequent executions.
 6. `npm test` passes.
 
 ## Known gaps
 
-- Environment reuse is an exact match of Node.js version, platform, architecture, and dependency specs. Compatible ranges are later work.
+- Environment reuse is an exact match of the workflow's Node.js version, platform, architecture, and dependency specs. Compatible ranges are later work.
 - Only JavaScript/TypeScript code runners exist.
 - No concurrent cache preparation lock, code process timeout, sandbox, imported local TS compilation, parallelism, or persistence across runs.
 - Run logs use an ISO timestamp and omit the scope path on code and LLM steps. A later log should show the scope structure and record each step's duration in milliseconds.
