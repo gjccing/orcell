@@ -172,7 +172,7 @@ function assertGotoTargets(cells: readonly WorkflowStep[]): void {
   }
 }
 
-/** Validate well-formedness and the v0.0.5 XSD contract. */
+/** Validate well-formedness and the v0.1.0 XSD contract. */
 export async function validateWorkflow(path: string): Promise<void> {
   const document = await openValidated(path);
   try {

@@ -17,6 +17,26 @@ function scopePath(step: WorkflowStep): readonly string[] {
   return step.scopes ?? [];
 }
 
+/** `/` at the workflow, `/outer/inner` inside nested scopes. */
+function loggedScope(scopes: readonly string[] | undefined): string {
+  return scopes && scopes.length ? `/${scopes.join("/")}` : "/";
+}
+
+/** One step. `cell-end` records the elapsed milliseconds, including when the step fails. */
+async function runStep(
+  logger: RunLogger,
+  details: Record<string, unknown>,
+  body: () => Promise<void>,
+): Promise<void> {
+  const started = Date.now();
+  await logger.write("cell-start", details);
+  try {
+    await body();
+  } finally {
+    await logger.write("cell-end", { ...details, duration: Date.now() - started });
+  }
+}
+
 function insideScope(step: WorkflowStep, boundary: readonly string[]): boolean {
   if (boundary.length === 0) return true;
   const path = scopePath(step);
@@ -57,51 +77,54 @@ export async function runWorkflow(path: string, commandArgs: readonly string[] =
     });
     for (let index = 0; index < workflow.cells.length;) {
       const cell = workflow.cells[index];
+      let next = index + 1;
       if (cell.kind === "exit") {
-        const scope = cell.scopes.length ? `/${cell.scopes.join("/")}` : "/";
+        const scope = loggedScope(cell.scopes);
         const boundary = cell.stop === "all" ? [] : cell.scopes;
-        await logger.write("cell-start", { kind: "exit", scope, stop: cell.stop });
-        const value = await evaluateExpressionLine(cell.condition, wf, environment, cell.scopes);
-        if (value === undefined) throw new Error(`Exit condition returned undefined: ${cell.condition}`);
-        const leave = Boolean(value);
-        await logger.write("exit", { scope, stop: cell.stop, leave, value });
-        await logger.write("cell-end", { kind: "exit", scope, stop: cell.stop });
-        index = leave ? indexAfterScope(workflow.cells, index, boundary) : index + 1;
+        await runStep(logger, { kind: "exit", scope, stop: cell.stop }, async () => {
+          const value = await evaluateExpressionLine(cell.condition, wf, environment, cell.scopes);
+          if (value === undefined) throw new Error(`Exit condition returned undefined: ${cell.condition}`);
+          const leave = Boolean(value);
+          await logger.write("exit", { scope, stop: cell.stop, leave, value });
+          if (leave) next = indexAfterScope(workflow.cells, index, boundary);
+        });
+        index = next;
         continue;
       }
       if (cell.kind === "goto") {
-        await logger.write("cell-start", { kind: "goto", target: cell.target });
-        const value = await evaluateExpressionLine(cell.condition, wf, environment, cell.scopes);
-        if (value === undefined) throw new Error(`Goto condition returned undefined: ${cell.condition}`);
-        const jump = Boolean(value);
-        await logger.write("goto", { target: cell.target, jump, value });
-        await logger.write("cell-end", { kind: "goto", target: cell.target });
-        if (jump) {
-          const next = targets.get(resolveReturnPath(cell.target, cell.scopes));
-          if (next === undefined) throw new Error(`Goto target '${cell.target}' was not found`);
-          index = next;
-          continue;
-        }
-        index += 1;
+        const scope = loggedScope(cell.scopes);
+        await runStep(logger, { kind: "goto", scope, target: cell.target }, async () => {
+          const value = await evaluateExpressionLine(cell.condition, wf, environment, cell.scopes);
+          if (value === undefined) throw new Error(`Goto condition returned undefined: ${cell.condition}`);
+          const jump = Boolean(value);
+          await logger.write("goto", { scope, target: cell.target, jump, value });
+          if (!jump) return;
+          const target = targets.get(resolveReturnPath(cell.target, cell.scopes));
+          if (target === undefined) throw new Error(`Goto target '${cell.target}' was not found`);
+          next = target;
+        });
+        index = next;
         continue;
       }
       if (cell.kind === "input") {
-        await logger.write("cell-start", { kind: "input", name: cell.name });
-        const value = await evaluateExpressionLine(cell.expression, wf, environment, cell.scopes);
-        wf.recordInput(cell.name, value);
-        await logger.write("input", { name: cell.name, value });
-        await logger.write("cell-end", { kind: "input", name: cell.name });
-        index += 1;
+        const scope = loggedScope(cell.scopes);
+        await runStep(logger, { kind: "input", scope, name: cell.name }, async () => {
+          const value = await evaluateExpressionLine(cell.expression, wf, environment, cell.scopes);
+          wf.recordInput(cell.name, value);
+          await logger.write("input", { scope, name: cell.name, value });
+        });
+        index = next;
         continue;
       }
-      await logger.write("cell-start", { cell: cell.name, kind: cell.kind });
-      result = cell.kind === "code"
-        ? await runCodeCell(cell, wf, environment, logger)
-        : await runLlmCell(cell, wf, logger, environment);
-      wf.recordReturn(returnName(cell), result);
-      if (cell.kind === "llm") await logger.write("return", { cell: cell.name, value: result });
-      await logger.write("cell-end", { cell: cell.name });
-      index += 1;
+      const scope = loggedScope(cell.scopes);
+      await runStep(logger, { cell: cell.name, kind: cell.kind, scope }, async () => {
+        result = cell.kind === "code"
+          ? await runCodeCell(cell, wf, environment, logger)
+          : await runLlmCell(cell, wf, logger, environment);
+        wf.recordReturn(returnName(cell), result);
+        if (cell.kind === "llm") await logger.write("return", { cell: cell.name, scope, value: result });
+      });
+      index = next;
     }
     await logger.write("run-end", { result });
     return result;

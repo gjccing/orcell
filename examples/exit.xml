@@ -6,7 +6,7 @@
     <exit>true</exit>
     <code name="skip">export default () => { throw new Error("skipped") }</code>
   </scope>
-  <code name="after"><![CDATA[
+  <code name="show-result"><![CDATA[
 export default function (wf) {
   return [wf.getReturn("/box/keep"), wf.getReturn("/box/skip") ?? "missing"].join(",");
 }

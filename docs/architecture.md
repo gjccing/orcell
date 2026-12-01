@@ -1,4 +1,4 @@
-# Orcell v0.0.5 architecture
+# Orcell v0.1.0 architecture
 
 ## Scope
 
@@ -28,10 +28,10 @@ CLI
 
 - `<workflow env dependencies>` selects the one environment for every code cell and expression. `env` is `javascript` or `typescript`, optionally `language@major.minor.patch`. Omitted `env` means JavaScript on the Node running Orcell. `dependencies` is a JSON object of package names to versions, and omitted means none. A `<code>` cell does not set these.
 - Environment cache key is SHA-256 of canonicalized Node runtime version, operating system, architecture, and normalized dependency specifications. JS and TS may share a Node environment; code compilation is cached separately by source, language, and compiler version.
-- A run prepares that environment before any step. A later run whose runtime, platform, architecture, and dependency specs match exactly reuses it without another `npm install`. Range compatibility is later work.
+- A run prepares that environment before any step. A later run whose runtime, platform, architecture, and dependency specs match exactly reuses it without another `npm install`.
 - Dependencies resolve through the environment-local `node_modules`; compiled cell modules live **inside** that environment so Node ESM resolution works.
 - The environment is cached, but the process is **not**. Every code cell and every expression launches a new Node child process whose working directory is that environment; module singletons are not reused. A relative file path inside a cell is resolved there. `.workflow` itself is created in the directory where `orcell` was started.
-- `package-lock.json` records the versions actually installed. Cache creation isn't yet concurrency-safe against simultaneous separate CLI processes preparing the same environment.
+- `package-lock.json` records the versions actually installed.
 - The version in `env` is the Node.js runtime for the workflow. The loader requires `major.minor.patch`. The Node running Orcell is used when that version is omitted or names the same release; any other release is downloaded from nodejs.org into `.workflow/runtimes/node/<version>/` and used for the workflow and its `npm install`. The TypeScript compiler is fixed by the TypeScript loader.
 - Each `{{ }}` in a prompt, and each `<goto>`, `<exit>`, and `<input>` expression, runs in that environment as one JavaScript or TypeScript expression. Prompt, goto, exit, and input expressions can read `wf` and cannot change state. An `<input>` expression may return any value. A prompt expression that returns undefined fails the run.
 
@@ -50,9 +50,10 @@ CLI
 - Only `env="javascript"` and `env="typescript"` are accepted, with an optional `@major.minor.patch` (no `js` or `ts` aliases). Python and multi-runtime support are not present.
 - Workflow dependency install uses npm and needs access to the npm registry (unless packages are cached). Install scripts run with the invoking user's permissions.
 - No TypeScript full type-check of cell source, no automatic transpilation of imported TS files.
-- No cross-run persistent State, scheduling, parallelism, run cancellation, or sandbox. A failed run is not started over. Code cells have no execution timeout. An LLM call, whether AI Gateway or a subscription CLI, stops after 120 seconds.
+- No cross-run persistent State, scheduling, parallelism, run cancellation, or sandbox. A failed run is not started over. A code cell stops after 120 seconds: the process is killed and its pending context changes are not committed. An LLM call, whether AI Gateway or a subscription CLI, stops after 120 seconds.
+- Each step writes `cell-start` and `cell-end`. Both include `scope`: `/` at the workflow, and `/outer/inner` inside nested scopes. `cell-end` includes `duration`, the elapsed milliseconds. `at` remains an ISO timestamp. v0.1.0 freezes the XSD, the two commands, `wf`, these log events, and the environment rules.
 - No transactional rollback of file/DB/network side effects.
-- `<description>` and comment markers are non-executable; `static` is planner metadata only. `<scope name>` may contain `<code>`, `<llm>`, `<description>`, `<input>`, `<exit>`, and `<scope>`. Entering a scope runs its `<input>` steps first, in document order. The other steps still run in document order until a truthy `<exit>` ends that scope. State written in a scope stays in that scope.
+- `<description>` and comment markers are non-executable; `static` is planner metadata only. `<comment-start id>` and `<comment-end id>` may appear anywhere an element can, and inside text content. They are excluded from code, prompts, schemas, and expression lines. They cannot be placed inside a start tag. `<scope name>` may contain `<code>`, `<llm>`, `<description>`, `<input>`, `<exit>`, `<scope>`, and comment markers. Entering a scope runs its `<input>` steps first, in document order. The other steps still run in document order until a truthy `<exit>` ends that scope. State written in a scope stays in that scope.
 - An LLM cell calls Cursor Agent, Claude Code, or Codex when `model` is `cursor`, `claude`, or `codex` (optionally `cursor/name` and the same for the other two). Those cells leave `key`, `temperature`, `max-output-tokens`, and `reasoning-effort` unused. The Cursor Agent workspace is the directory where `orcell` was started. If that CLI is not signed in, a terminal run starts its login and continues afterward. Any other `provider/model` calls Vercel AI Gateway. `key` names the environment variable for the API key; a `env:` prefix is removed, and an omitted `key` reads `AI_GATEWAY_API_KEY`. `temperature` is from 0 through 2. A cell with `<output>` accepts JSON in prose or a markdown fence, then checks it against the schema. A finished call writes a `usage` event with `attempt`, input, output, and total tokens, plus cached or reasoning tokens when the backend reports them.
 - Logs contain Context values and output. Do not commit `.workflow/`.
 - Local relative JS/TS module imports from the original XML directory are not remapped in this MVP; package imports from the environment's `node_modules` work through standard Node resolution.

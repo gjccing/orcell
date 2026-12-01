@@ -1,12 +1,12 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <workflow>
-  <description static="true">The input is written after the cell and still runs first. The printed result is the label.</description>
+  <description static="true">The input runs first. The printed result is the label.</description>
   <scope name="box">
+    <input name="label"><![CDATA["kept"]]></input>
     <code name="show"><![CDATA[
 export default function (wf) {
   return wf.input("label");
 }
     ]]></code>
-    <input name="label"><![CDATA["kept"]]></input>
   </scope>
 </workflow>

@@ -124,8 +124,7 @@ export class EnvironmentLoader {
     const execPath = await nodeExecutable(definition.version);
     // JS and TS use the same Node/npm environment; transpilation is language-specific.
     // Cache by the execution environment, not the workflow language.
-    // TODO: treat compatible Node versions and dependency ranges as one environment.
-    // Today the key is an exact match. See README.md.
+    // The key is an exact match of runtime, platform, architecture, and dependency specs.
     const canonical = canonicalJson({
       runtime: definition.runtime,
       platform: definition.platform,

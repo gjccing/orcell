@@ -574,6 +574,27 @@ test('language-specific loaders compile JS and TS separately', () => {
   assert.doesNotMatch(compiled, /: number/);
 });
 
+test('comment markers can sit beside elements and inside their text', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'orcell-comments-'));
+  const workflow = join(dir, 'comments.xml');
+  await writeFile(workflow, `<workflow>
+    <comment-start id="root"/>
+    <input name="label"><comment-start id="in"/>"kept"<comment-end id="in">not expression</comment-end></input>
+    <comment-end id="root">before scope</comment-end>
+    <scope name="box">
+      <comment-start id="box"/>
+      <code name="show"><![CDATA[export default (wf) => wf.input("label")]]></code>
+      <exit><comment-start id="stop"/>false<comment-end id="stop">continue</comment-end></exit>
+      <comment-end id="box">inside scope</comment-end>
+    </scope>
+    <code name="after">export default () => 1</code>
+    <goto target="/after"><comment-start id="go"/>false<comment-end id="go">stay</comment-end></goto>
+  </workflow>`);
+  const run = invoke('run', workflow, dir);
+  assert.equal(run.status, 0, `stderr: ${run.stderr}`);
+  assert.equal(run.stdout, '1\n');
+});
+
 test('comment markers are excluded from executable source', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'orcell-test-'));
   const workflow = join(dir, 'annotated.xml');
@@ -798,6 +819,68 @@ test('token usage is normalized for every LLM backend', () => {
   });
   assert.equal(tokenUsageFromClaude({ modelUsage: { 'claude-sonnet': { inputTokens: 3, outputTokens: 1, cacheReadInputTokens: 2, cacheCreationInputTokens: 0 } } }).totalTokens, 6);
   assert.equal(tokenUsageFromCodexStdout('{"type":"token_count","info":{"total_token_usage":{"input_tokens":9,"cached_input_tokens":4,"output_tokens":6,"total_tokens":19}}}\n').totalTokens, 19);
+});
+
+test('a step log records its scope and duration', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'orcell-log-'));
+  const workflow = join(dir, 'scoped.xml');
+  await writeFile(workflow, `<workflow>
+    <input name="label">"kept"</input>
+    <scope name="box">
+      <code name="read">export default (wf) => wf.input("label")</code>
+      <exit>false</exit>
+    </scope>
+    <goto target="/after">false</goto>
+    <code name="after">export default () => 1</code>
+  </workflow>`);
+  const run = invoke('run', workflow, dir);
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stdout, '1\n');
+  const names = (await readdir(join(dir, '.workflow'))).filter((name) => name.endsWith('.log'));
+  const events = (await readFile(join(dir, '.workflow', names[0]), 'utf8')).trim().split('\n').map((line) => JSON.parse(line));
+  const start = (kind, name) => events.find((event) => event.event === 'cell-start' && event.kind === kind && (name === undefined || event.name === name || event.cell === name));
+  const end = (kind, name) => events.find((event) => event.event === 'cell-end' && event.kind === kind && (name === undefined || event.name === name || event.cell === name));
+  assert.equal(start('input', 'label').scope, '/');
+  assert.equal(typeof end('input', 'label').duration, 'number');
+  assert.equal(start('code', 'read').scope, '/box');
+  assert.equal(end('code', 'read').scope, '/box');
+  assert.equal(typeof end('code', 'read').duration, 'number');
+  assert.equal(start('exit').scope, '/box');
+  assert.equal(typeof end('exit').duration, 'number');
+  assert.equal(start('goto').scope, '/');
+  assert.equal(typeof end('goto').duration, 'number');
+  assert.equal(start('code', 'after').scope, '/');
+  assert.equal(end('code', 'after').cell, 'after');
+});
+
+test('a code cell stops at its timeout without committing state', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'orcell-timeout-'));
+  const script = `
+import { EnvironmentLoader, environmentDefinition } from ${JSON.stringify(resolve('dist/loaders/environment.js'))};
+import { WorkflowContext } from ${JSON.stringify(resolve('dist/core/context.js'))};
+import { RunLogger } from ${JSON.stringify(resolve('dist/core/logger.js'))};
+import { runCodeCell } from ${JSON.stringify(resolve('dist/runners/code.js'))};
+const environment = await new EnvironmentLoader().prepareDefinition(environmentDefinition('javascript'));
+const wf = new WorkflowContext([]);
+const logger = new RunLogger();
+let message = '';
+try {
+  await runCodeCell({
+    kind: 'code',
+    name: 'hang',
+    scopes: ['box'],
+    source: 'export default function (wf) { wf.setState("n", 1); return new Promise(() => { setInterval(() => {}, 1000); }); }',
+  }, wf, environment, logger, 200);
+} catch (error) {
+  message = error.message;
+}
+console.log(JSON.stringify({ message, state: wf.getState('n', ['box']) ?? null }));
+`;
+  const run = spawnSync(process.execPath, ['--input-type=module', '-e', script], { cwd: dir, encoding: 'utf8', timeout: 20000 });
+  assert.equal(run.status, 0, `stderr: ${run.stderr}\nstdout: ${run.stdout}`);
+  const out = JSON.parse(run.stdout);
+  assert.equal(out.message, 'Cell \'hang\' timed out after 200ms');
+  assert.equal(out.state, null);
 });
 
 test('an AI Gateway model still requires its API key', async () => {

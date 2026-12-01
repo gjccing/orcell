@@ -1,6 +1,6 @@
 # Orcell
 
-XML-defined workflows made of independent **Code Cells** and **LLM Cells**. Early-development TypeScript CLI, v0.0.5.
+XML-defined workflows made of independent **Code Cells** and **LLM Cells**. TypeScript CLI, v0.1.0.
 
 ## Requirements
 
@@ -59,7 +59,7 @@ orcell run examples/goto.xml
 orcell run examples/expression.xml
 ```
 
-`examples/jobs.xml` reads `--resume`, `--max-jobs`, and `--limit-score` from the arguments after the workflow file. `<input>` binds those flags. `--max-jobs` and `--limit-score` are optional and default to 8 and 80. The resume may be a PDF or a text file. Pass an absolute path: the cell that reads it runs with the environment cache as its working directory. It reads that many cards from https://gethnjobs.com/. A truncated card is filled from the Hacker News post linked on that card. Nested scopes, relative return paths, `<exit>`, and `<goto target>` carry each card through the loop. `wf.getReturns("/next-job").length` is how many cards have been visited. The resume, job, and score cells set `retry="2"`.
+`examples/jobs.xml` reads `--resume`, `--max-jobs`, and `--limit-score` from the arguments after the workflow file. `<input>` binds those flags. `--max-jobs` and `--limit-score` are optional and default to 8 and 80. The resume may be a PDF or a text file. Pass an absolute path: the cell that reads it runs with the environment cache as its working directory. Code reads https://gethnjobs.com/, and an LLM extracts that many cards from the page text. Nested scopes, relative return paths, `<exit>`, and `<goto target>` carry each card through the loop. `wf.getReturns("/count-visited-jobs").length` is how many cards have been visited. The resume, job, and score cells set `retry="2"`.
 
 ```bash
 orcell run examples/jobs.xml --resume /path/to/resume.pdf
@@ -74,7 +74,7 @@ orcell run examples/jobs.xml --resume /path/to/resume.pdf --max-jobs 8 --limit-s
 - `src/loaders/ts.ts` — TypeScript transpilation to ESM.
 - `src/loaders/environment.ts` — the workflow's Node.js environment and npm dependencies.
 
-Both languages use the same process worker. A code cell is an ES module and exports `default function (wf)`. No Docker and no other language runtimes in v0.0.5.
+Both languages use the same process worker. A code cell is an ES module and exports `default function (wf)`. A code cell stops after 120 seconds. The process is killed, and its pending context changes are not committed. No Docker and no other language runtimes in v0.1.0.
 
 The version after `@` is `major.minor.patch`. The XSD checks the language and that a version, when present, is nonempty; the loader requires `major.minor.patch`. Omit the version, or name the release that is already running Orcell, and that process is used. Any other release is downloaded from nodejs.org into `.workflow/runtimes/node/<version>/` on first use. The TypeScript compiler version is selected internally by the TypeScript loader and is not part of `env`. `dependencies` is a separate JSON object of npm package names to versions. A run prepares this environment before any step. A `<code>` cell does not set `env` or `dependencies`.
 
@@ -121,8 +121,8 @@ npm run build
 
 Detailed architecture and IPC: [docs/architecture.md](docs/architecture.md).
 
-## Later
+## v0.1.0
 
-1. Treat compatible Node.js version and dependency ranges as one environment. A workflow already has a single environment.
-2. Bound a run: a timeout for code cells, and a lock so two processes cannot prepare the same environment at once. v0.1.0 then freezes the XSD, the two commands, `wf`, log events, and the environment rules.
-3. Show each step's scope path in the run log, and record its duration in milliseconds.
+v0.1.0 freezes the XSD, the two commands, `wf`, log events, and the environment rules.
+
+Each step writes `cell-start` and `cell-end`. Both include `scope`: `/` at the workflow, and `/outer/inner` inside nested scopes. `cell-end` includes `duration`, the elapsed milliseconds. `at` remains an ISO timestamp.

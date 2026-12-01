@@ -12,12 +12,15 @@ interface CodeResult {
   operations?: { method: string; key: string; value?: unknown }[];
 }
 
+const CODE_TIMEOUT_MS = 120_000;
+
 /** Execute one cell in an ephemeral process. The workflow environment is already prepared. */
 export async function runCodeCell(
   cell: CodeCell,
   wf: WorkflowContext,
   environment: PreparedEnvironment,
   logger: RunLogger,
+  timeoutMs = CODE_TIMEOUT_MS,
 ): Promise<unknown> {
   const modulePath = await compileCell(cell, environment);
   await logger.write("environment", { cell: cell.name, hash: environment.hash, path: environment.path });
@@ -34,11 +37,17 @@ export async function runCodeCell(
     });
     let control = "";
     let done = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const finish = (error?: Error, value?: CodeResult): void => {
       if (done) return;
       done = true;
+      if (timer) clearTimeout(timer);
       if (error) reject(error); else resolvePromise(value ?? {});
     };
+    timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      finish(new Error(`Cell '${cell.name}' timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
     child.stdout.on("data", (chunk: Buffer) => {
       process.stdout.write(chunk);
       void logger.write("stdout", { cell: cell.name, text: chunk.toString("utf8") });

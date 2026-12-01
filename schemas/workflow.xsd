@@ -151,26 +151,16 @@
     </xs:attribute>
   </xs:complexType>
 
-  <xs:simpleType name="expressionLine">
-    <xs:restriction base="xs:string">
-      <xs:minLength value="1"/>
-      <xs:pattern value="\s*\S[^\r\n]*\s*"/>
-    </xs:restriction>
-  </xs:simpleType>
-
-  <xs:complexType name="gotoStep">
+  <xs:complexType name="gotoStep" mixed="true">
     <xs:annotation>
-      <xs:documentation>元素內容是一行 expression，可用 CDATA。前後空白會去掉。結果為 truthy 時，執行轉到 target。</xs:documentation>
+      <xs:documentation>元素內容是一行 expression，可用 CDATA。前後空白會去掉。comment-start 與 comment-end 可插在文字中，不計入 expression。結果為 truthy 時，執行轉到 target。</xs:documentation>
     </xs:annotation>
-    <xs:simpleContent>
-      <xs:extension base="expressionLine">
-        <xs:attribute name="target" type="nonEmptyToken" use="required">
-          <xs:annotation>
-            <xs:documentation>要繼續執行的 code 或 llm。路徑與 wf.getReturn 相同，由共用的路徑規則解析。/ 開頭從 wf 算，否則相對這個 goto 所在的 scope。</xs:documentation>
-          </xs:annotation>
-        </xs:attribute>
-      </xs:extension>
-    </xs:simpleContent>
+    <xs:group ref="commentMarkers" minOccurs="0" maxOccurs="unbounded"/>
+    <xs:attribute name="target" type="nonEmptyToken" use="required">
+      <xs:annotation>
+        <xs:documentation>要繼續執行的 code 或 llm。路徑與 wf.getReturn 相同，由共用的路徑規則解析。/ 開頭從 wf 算，否則相對這個 goto 所在的 scope。</xs:documentation>
+      </xs:annotation>
+    </xs:attribute>
   </xs:complexType>
 
   <xs:simpleType name="exitStop">
@@ -180,34 +170,28 @@
     </xs:restriction>
   </xs:simpleType>
 
-  <xs:complexType name="exitStep">
+  <xs:complexType name="exitStep" mixed="true">
     <xs:annotation>
-      <xs:documentation>元素內容是一行 expression，可用 CDATA。前後空白會去掉。結果為 truthy 時，依 stop 結束目前這個 scope，或結束整個 workflow。</xs:documentation>
+      <xs:documentation>元素內容是一行 expression，可用 CDATA。前後空白會去掉。comment-start 與 comment-end 可插在文字中，不計入 expression。結果為 truthy 時，依 stop 結束目前這個 scope，或結束整個 workflow。</xs:documentation>
     </xs:annotation>
-    <xs:simpleContent>
-      <xs:extension base="expressionLine">
-        <xs:attribute name="stop" type="exitStop" default="scope">
-          <xs:annotation>
-            <xs:documentation>scope 結束包住這個 exit 的那一層，並從該層後面繼續。all 結束整個 run，後面的步驟都不再執行。省略時為 scope。寫在 workflow 根上時，兩者都會結束 run。</xs:documentation>
-          </xs:annotation>
-        </xs:attribute>
-      </xs:extension>
-    </xs:simpleContent>
+    <xs:group ref="commentMarkers" minOccurs="0" maxOccurs="unbounded"/>
+    <xs:attribute name="stop" type="exitStop" default="scope">
+      <xs:annotation>
+        <xs:documentation>scope 結束包住這個 exit 的那一層，並從該層後面繼續。all 結束整個 run，後面的步驟都不再執行。省略時為 scope。寫在 workflow 根上時，兩者都會結束 run。</xs:documentation>
+      </xs:annotation>
+    </xs:attribute>
   </xs:complexType>
 
-  <xs:complexType name="inputStep">
+  <xs:complexType name="inputStep" mixed="true">
     <xs:annotation>
-      <xs:documentation>元素內容是一行 expression，可用 CDATA。前後空白會去掉。結果可以是任意值。進入這一層 scope 時，同層的 input 會先依文件順序執行，之後用 wf.input("name") 讀取。</xs:documentation>
+      <xs:documentation>元素內容是一行 expression，可用 CDATA。前後空白會去掉。comment-start 與 comment-end 可插在文字中，不計入 expression。結果可以是任意值。進入這一層 scope 時，同層的 input 會先依文件順序執行，之後用 wf.input("name") 讀取。</xs:documentation>
     </xs:annotation>
-    <xs:simpleContent>
-      <xs:extension base="expressionLine">
-        <xs:attribute name="name" type="nonEmptyToken" use="required">
-          <xs:annotation>
-            <xs:documentation>這個 input 的名稱。必填，且在同一份 workflow 裡不可重複。不能是 . 或 ..，也不能包含 /。</xs:documentation>
-          </xs:annotation>
-        </xs:attribute>
-      </xs:extension>
-    </xs:simpleContent>
+    <xs:group ref="commentMarkers" minOccurs="0" maxOccurs="unbounded"/>
+    <xs:attribute name="name" type="nonEmptyToken" use="required">
+      <xs:annotation>
+        <xs:documentation>這個 input 的名稱。必填，且在同一份 workflow 裡不可重複。不能是 . 或 ..，也不能包含 /。</xs:documentation>
+      </xs:annotation>
+    </xs:attribute>
   </xs:complexType>
 
   <xs:complexType name="descriptionBlock">
@@ -229,6 +213,7 @@
       <xs:element name="input" type="inputStep"/>
       <xs:element name="exit" type="exitStep"/>
       <xs:element name="scope" type="scopeBlock"/>
+      <xs:group ref="commentMarkers"/>
     </xs:choice>
     <xs:attribute name="name" type="nonEmptyToken" use="required">
       <xs:annotation>
