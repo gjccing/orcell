@@ -1,7 +1,8 @@
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { XmlCData, XmlDocument, XmlElement, XmlText, XsdValidator } from "libxml2-wasm";
-import type { CodeCell, GotoStep, LlmCell, Workflow, WorkflowStep } from "../core/types.js";
+import { cellReturnPath, resolveReturnPath } from "../core/path.js";
+import type { CodeCell, ExitStep, GotoStep, InputStep, LlmCell, Workflow, WorkflowStep } from "../core/types.js";
 
 const SCHEMA_PATH = fileURLToPath(new URL("../../schemas/workflow.xsd", import.meta.url));
 
@@ -30,27 +31,78 @@ function optional(element: XmlElement, name: string): string | undefined {
   return element.attr(name)?.value;
 }
 
-function cellsFrom(root: XmlElement): WorkflowStep[] {
+function segmentName(element: XmlElement): string {
+  const value = required(element, "name");
+  if (value.includes("/") || value === "." || value === "..") {
+    throw new Error(`<${element.name} name="${value}"> is not a valid path segment`);
+  }
+  return value;
+}
+
+function assertPathNames(root: XmlElement): void {
+  const visit = (element: XmlElement): void => {
+    if ((element.name === "code" || element.name === "llm" || element.name === "scope" || element.name === "input") && element.attr("name")) {
+      segmentName(element);
+    }
+    for (let node = element.firstChild; node; node = node.next) {
+      if (node instanceof XmlElement) visit(node);
+    }
+  };
+  visit(root);
+}
+
+function singleLine(node: XmlElement, noun: string): string {
+  const text = textWithoutAnnotations(node).trim();
+  if (!text) throw new Error(`<${node.name}> requires a ${noun}`);
+  if (/[\r\n]/.test(text)) {
+    const label = node.name === "goto" ? "Goto" : node.name === "exit" ? "Exit" : "Input";
+    throw new Error(`${label} ${noun} must be a single line`);
+  }
+  return text;
+}
+
+function cellsFrom(root: XmlElement, scopes: readonly string[] = []): WorkflowStep[] {
+  const inputs: InputStep[] = [];
   const cells: WorkflowStep[] = [];
   for (let node = root.firstChild; node; node = node.next) {
     if (!(node instanceof XmlElement)) continue;
     if (node.name === "description" || node.name === "comment-start" || node.name === "comment-end") continue;
-    if (node.name === "goto") {
-      const condition = textWithoutAnnotations(node).trim();
-      if (!condition) throw new Error("<goto> requires a condition");
-      if (/[\r\n]/.test(condition)) throw new Error("Goto condition must be a single line");
-      const step: GotoStep = {
-        kind: "goto",
-        condition,
-        target: required(node, "target"),
+    if (node.name === "input") {
+      const step: InputStep = {
+        kind: "input",
+        name: segmentName(node),
+        expression: singleLine(node, "expression"),
+        scopes: [...scopes],
       };
-      cells.push(step);
+      inputs.push(step);
+      continue;
+    }
+    if (node.name === "scope") {
+      cells.push(...cellsFrom(node, [...scopes, segmentName(node)]));
+      continue;
+    }
+    if (node.name === "goto" || node.name === "exit") {
+      const condition = singleLine(node, "condition");
+      if (node.name === "goto") {
+        const step: GotoStep = {
+          kind: "goto",
+          condition,
+          target: required(node, "target"),
+          scopes: [...scopes],
+        };
+        cells.push(step);
+      } else {
+        const stop = optional(node, "stop")?.trim() || "scope";
+        if (stop !== "scope" && stop !== "all") throw new Error(`<exit> has an invalid stop '${stop}'`);
+        const step: ExitStep = { kind: "exit", condition, stop, scopes: [...scopes] };
+        cells.push(step);
+      }
       continue;
     }
     if (node.name !== "code" && node.name !== "llm") {
-      throw new Error(`Unsupported element <${node.name}> in <workflow>`);
+      throw new Error(`Unsupported element <${node.name}> in <${root.name}>`);
     }
-    const name = required(node, "name");
+    const name = segmentName(node);
     if (node.name === "code") {
       const cell: CodeCell = {
         kind: "code",
@@ -59,6 +111,7 @@ function cellsFrom(root: XmlElement): WorkflowStep[] {
         source: textWithoutAnnotations(node),
         version: optional(node, "version"),
         dependencies: optional(node, "dependencies"),
+        ...(scopes.length > 0 ? { scopes: [...scopes] } : {}),
       };
       cells.push(cell);
     } else {
@@ -79,11 +132,12 @@ function cellsFrom(root: XmlElement): WorkflowStep[] {
         temperature: temperature !== undefined ? Number(temperature) : undefined,
         reasoningEffort: optional(node, "reasoning-effort"),
         retry: retry !== undefined ? Number(retry) : undefined,
+        ...(scopes.length > 0 ? { scopes: [...scopes] } : {}),
       };
       cells.push(cell);
     }
   }
-  return cells;
+  return [...inputs, ...cells];
 }
 
 async function openValidated(path: string): Promise<XmlDocument> {
@@ -110,10 +164,26 @@ async function openValidated(path: string): Promise<XmlDocument> {
   }
 }
 
-/** Validate well-formedness and the v0.0.4 XSD contract. */
+function assertGotoTargets(cells: readonly WorkflowStep[]): void {
+  const addresses = new Set(
+    cells.flatMap((cell) => cell.kind === "code" || cell.kind === "llm" ? [cellReturnPath(cell.scopes, cell.name)] : []),
+  );
+  for (const cell of cells) {
+    if (cell.kind !== "goto") continue;
+    const address = resolveReturnPath(cell.target, cell.scopes);
+    if (!addresses.has(address)) throw new Error(`Goto target '${cell.target}' was not found`);
+  }
+}
+
+/** Validate well-formedness and the v0.0.5 XSD contract. */
 export async function validateWorkflow(path: string): Promise<void> {
   const document = await openValidated(path);
-  document.dispose();
+  try {
+    assertPathNames(document.root);
+    assertGotoTargets(cellsFrom(document.root));
+  } finally {
+    document.dispose();
+  }
 }
 
 function workflowFrom(root: XmlElement): Workflow {
@@ -122,7 +192,9 @@ function workflowFrom(root: XmlElement): Workflow {
     throw new Error(`<workflow> has an invalid lang '${lang}'`);
   }
   const version = optional(root, "version")?.trim();
-  return { lang, version: version || undefined, cells: cellsFrom(root) };
+  const cells = cellsFrom(root);
+  assertGotoTargets(cells);
+  return { lang, version: version || undefined, cells };
 }
 
 /** Validate, then project the workflow. Comment markers stay out of cell source. */

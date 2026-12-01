@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <workflow lang="javascript">
-  <description static="true">A direct lookup and a single-line expression are filled in before the model call.</description>
+  <description static="true">Each {{ }} is one expression line in the workflow language. It can read wf and cannot change state.</description>
   <code name="count" lang="javascript"><![CDATA[
 export default function (wf) {
   wf.setState("n", 2);

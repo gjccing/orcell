@@ -107,7 +107,7 @@ async function reportRetry(cell: LlmCell, logger: RunLogger, attempt: number, er
 }
 
 export async function runLlmCell(cell: LlmCell, wf: WorkflowContext, logger: RunLogger, environment: PreparedEnvironment): Promise<unknown> {
-  const prompt = await interpolatePrompt(cell.prompt, wf, environment);
+  const prompt = await interpolatePrompt(cell.prompt, wf, environment, cell.scopes ?? []);
   const target = parseLlmModel(cell.model);
   const attempts = (cell.retry ?? 0) + 1;
   let note = "";

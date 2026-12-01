@@ -28,7 +28,12 @@ async function modulePath(environment: PreparedEnvironment, source: string, comp
 }
 
 /** Run one expression line on the workflow's Node binary. `wf` can read context and cannot change it. */
-export async function evaluateExpressionLine(expr: string, wf: WorkflowContext, environment: PreparedEnvironment): Promise<unknown> {
+export async function evaluateExpressionLine(
+  expr: string,
+  wf: WorkflowContext,
+  environment: PreparedEnvironment,
+  scopes: readonly string[] = [],
+): Promise<unknown> {
   const lang = environment.definition.lang;
   const source = sourceFor(lang, expr);
   let compiled: string;
@@ -71,6 +76,6 @@ export async function evaluateExpressionLine(expr: string, wf: WorkflowContext, 
       }
     });
     child.stdin.on("error", (error) => finish(error));
-    child.stdin.end(JSON.stringify(wf.snapshot()));
+    child.stdin.end(JSON.stringify(wf.snapshot(scopes)));
   });
 }

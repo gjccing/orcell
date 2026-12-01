@@ -57,10 +57,10 @@ export async function runCodeCell(
       catch { finish(new Error(`Cell '${cell.name}' did not return a valid control payload`)); }
     });
     child.stdin.on("error", (error) => finish(error));
-    child.stdin.end(JSON.stringify(wf.snapshot()));
+    child.stdin.end(JSON.stringify(wf.snapshot(cell.scopes ?? [])));
   });
   // No partial state updates when worker fails. This doesn't roll back external side effects.
-  wf.commit(result.changes ?? {});
+  wf.commit(result.changes ?? {}, cell.scopes ?? []);
   for (const op of result.operations ?? []) await logger.write("context", { cell: cell.name, ...op });
   await logger.write("return", { cell: cell.name, value: result.value });
   return result.value;

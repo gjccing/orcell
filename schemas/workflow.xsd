@@ -110,7 +110,11 @@
   <xs:complexType name="llmCell">
     <xs:sequence>
       <xs:group ref="commentMarkers" minOccurs="0" maxOccurs="unbounded"/>
-      <xs:element name="prompt" type="annotatedText"/>
+      <xs:element name="prompt" type="annotatedText">
+        <xs:annotation>
+          <xs:documentation>內容可使用 CDATA。{{ }} 是一行 expression，與 goto 相同，所以比較符號可以寫在 CDATA 裡。</xs:documentation>
+        </xs:annotation>
+      </xs:element>
       <xs:group ref="commentMarkers" minOccurs="0" maxOccurs="unbounded"/>
       <xs:sequence minOccurs="0">
         <xs:element name="output" type="annotatedText">
@@ -174,7 +178,44 @@
       <xs:extension base="expressionLine">
         <xs:attribute name="target" type="nonEmptyToken" use="required">
           <xs:annotation>
-            <xs:documentation>要繼續執行的 code 或 llm cell 名稱。</xs:documentation>
+            <xs:documentation>要繼續執行的 code 或 llm。路徑與 wf.getReturn 相同，由共用的路徑規則解析。/ 開頭從 wf 算，否則相對這個 goto 所在的 scope。</xs:documentation>
+          </xs:annotation>
+        </xs:attribute>
+      </xs:extension>
+    </xs:simpleContent>
+  </xs:complexType>
+
+  <xs:simpleType name="exitStop">
+    <xs:restriction base="xs:token">
+      <xs:enumeration value="scope"/>
+      <xs:enumeration value="all"/>
+    </xs:restriction>
+  </xs:simpleType>
+
+  <xs:complexType name="exitStep">
+    <xs:annotation>
+      <xs:documentation>元素內容是一行 expression，可用 CDATA。前後空白會去掉。結果為 truthy 時，依 stop 結束目前這個 scope，或結束整個 workflow。</xs:documentation>
+    </xs:annotation>
+    <xs:simpleContent>
+      <xs:extension base="expressionLine">
+        <xs:attribute name="stop" type="exitStop" default="scope">
+          <xs:annotation>
+            <xs:documentation>scope 結束包住這個 exit 的那一層，並從該層後面繼續。all 結束整個 run，後面的步驟都不再執行。省略時為 scope。寫在 workflow 根上時，兩者都會結束 run。</xs:documentation>
+          </xs:annotation>
+        </xs:attribute>
+      </xs:extension>
+    </xs:simpleContent>
+  </xs:complexType>
+
+  <xs:complexType name="inputStep">
+    <xs:annotation>
+      <xs:documentation>元素內容是一行 expression，可用 CDATA。前後空白會去掉。結果可以是任意值。進入這一層 scope 時，同層的 input 會先依文件順序執行，之後用 wf.input("name") 讀取。</xs:documentation>
+    </xs:annotation>
+    <xs:simpleContent>
+      <xs:extension base="expressionLine">
+        <xs:attribute name="name" type="nonEmptyToken" use="required">
+          <xs:annotation>
+            <xs:documentation>這個 input 的名稱。必填，且在同一份 workflow 裡不可重複。不能是 . 或 ..，也不能包含 /。</xs:documentation>
           </xs:annotation>
         </xs:attribute>
       </xs:extension>
@@ -189,13 +230,35 @@
     </xs:complexContent>
   </xs:complexType>
 
+  <xs:complexType name="scopeBlock">
+    <xs:annotation>
+      <xs:documentation>wf 是根 scope。這是它的子 scope，裡面可以再包 scope，也可以放 input 和 exit。進入這一層時，同層 input 先執行，其餘 cell 仍照文件順序執行，直到 exit 的條件成立並結束這一層。名稱不能是 . 或 ..，也不能包含 /。wf.setState 寫進目前這層。state 與 return 都用 / 路徑：/ 開頭從 wf 算，./ 是目前這層，../ 往父層。父 scope 沒有路徑可以讀到子 scope 的 state。return 只要路徑解析得到，任一層都能讀，例如 /outer/inner/cell。</xs:documentation>
+    </xs:annotation>
+    <xs:choice minOccurs="0" maxOccurs="unbounded">
+      <xs:element name="code" type="codeCell"/>
+      <xs:element name="llm" type="llmCell"/>
+      <xs:element name="description" type="descriptionBlock"/>
+      <xs:element name="input" type="inputStep"/>
+      <xs:element name="exit" type="exitStep"/>
+      <xs:element name="scope" type="scopeBlock"/>
+    </xs:choice>
+    <xs:attribute name="name" type="nonEmptyToken" use="required">
+      <xs:annotation>
+        <xs:documentation>這層 scope 的名稱。必填，且在同一份 workflow 裡不可重複。</xs:documentation>
+      </xs:annotation>
+    </xs:attribute>
+  </xs:complexType>
+
   <xs:element name="workflow">
     <xs:complexType>
       <xs:choice minOccurs="0" maxOccurs="unbounded">
         <xs:element name="code" type="codeCell"/>
         <xs:element name="llm" type="llmCell"/>
         <xs:element name="goto" type="gotoStep"/>
+        <xs:element name="exit" type="exitStep"/>
+        <xs:element name="input" type="inputStep"/>
         <xs:element name="description" type="descriptionBlock"/>
+        <xs:element name="scope" type="scopeBlock"/>
         <xs:group ref="commentMarkers"/>
       </xs:choice>
       <xs:attribute name="lang" type="codeLanguage" use="optional">
@@ -210,8 +273,16 @@
       </xs:attribute>
     </xs:complexType>
 
+    <xs:key name="inputNames">
+      <xs:selector xpath=".//input"/>
+      <xs:field xpath="@name"/>
+    </xs:key>
     <xs:key name="cellNames">
-      <xs:selector xpath="code|llm"/>
+      <xs:selector xpath=".//code|.//llm"/>
+      <xs:field xpath="@name"/>
+    </xs:key>
+    <xs:key name="scopeNames">
+      <xs:selector xpath=".//scope"/>
       <xs:field xpath="@name"/>
     </xs:key>
     <xs:key name="commentStartIds">
@@ -231,10 +302,6 @@
     <xs:keyref name="endHasStart" refer="commentStartIds">
       <xs:selector xpath=".//comment-end"/>
       <xs:field xpath="@id"/>
-    </xs:keyref>
-    <xs:keyref name="gotoTarget" refer="cellNames">
-      <xs:selector xpath="goto"/>
-      <xs:field xpath="@target"/>
     </xs:keyref>
   </xs:element>
 </xs:schema>

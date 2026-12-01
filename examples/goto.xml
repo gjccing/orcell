@@ -9,7 +9,7 @@ export default function (wf) {
   return n;
 }
   ]]></code>
-  <goto target="inc"><![CDATA[((wf.getState('n') as number | undefined) ?? 0) < 3]]></goto>
+  <goto target="/inc"><![CDATA[((wf.getState('n') as number | undefined) ?? 0) < 3]]></goto>
   <code name="report" lang="javascript"><![CDATA[
 export default function (wf) {
   return `counted ${wf.getState("n")}`;

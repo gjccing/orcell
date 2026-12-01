@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<workflow>
+  <description static="true">A truthy exit ends box. The following cell still runs.</description>
+  <scope name="box">
+    <code name="keep" lang="javascript">export default () => "kept"</code>
+    <exit>true</exit>
+    <code name="skip" lang="javascript">export default () => { throw new Error("skipped") }</code>
+  </scope>
+  <code name="after" lang="javascript"><![CDATA[
+export default function (wf) {
+  return [wf.getReturn("/box/keep"), wf.getReturn("/box/skip") ?? "missing"].join(",");
+}
+  ]]></code>
+</workflow>

@@ -1,21 +1,29 @@
 import { readFileSync, writeSync } from "node:fs";
 import { pathToFileURL } from "node:url";
+import { argumentAt, readInput } from "../core/context.js";
+import { readReturn, readReturns, readState } from "../core/path.js";
 
 interface WorkerInput {
-  state: Record<string, unknown>;
+  scopes: string[];
+  states: Record<string, unknown>[];
   returns: Record<string, unknown[]>;
+  args?: string[];
+  inputs?: Record<string, unknown>;
 }
 
 async function main(): Promise<void> {
   const filename = process.argv[2];
   if (!filename) throw new Error("Missing expression module path");
   const input = JSON.parse(readFileSync(0, "utf8")) as WorkerInput;
-  const state: Record<string, unknown> = { ...input.state };
+  const states = input.states.map((scope) => ({ ...scope }));
   const wf = {
-    getState: (key: string) => state[key],
-    getReturn: (name: string) => input.returns[name]?.at(-1),
-    getReturns: (name: string) => [...(input.returns[name] ?? [])],
+    getState: (path: string) => readState(states, input.scopes, path),
+    getReturn: (path: string) => readReturn(input.returns, input.scopes, path),
+    getReturns: (path: string) => readReturns(input.returns, input.scopes, path),
     env: (key: string) => process.env[key],
+    arg: (index: number) => argumentAt(input.args ?? [], index),
+    args: () => [...(input.args ?? [])],
+    input: (name: string) => readInput(input.inputs ?? {}, name),
   };
   const mod: unknown = await import(pathToFileURL(filename).href);
   const entry = (mod as { default?: unknown }).default;

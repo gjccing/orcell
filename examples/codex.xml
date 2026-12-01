@@ -6,7 +6,7 @@ export default function () {
 }
   ]]></code>
   <llm name="judge" model="codex">
-    <prompt>Return a JSON object with decision and reason. Job: {{ fetch.return.job }}</prompt>
+    <prompt>Return a JSON object with decision and reason. Job: {{ wf.getReturn("fetch").job }}</prompt>
     <output><![CDATA[
 {"type":"object","properties":{"decision":{"type":"string"},"reason":{"type":"string"}},"required":["decision","reason"],"additionalProperties":false}
     ]]></output>

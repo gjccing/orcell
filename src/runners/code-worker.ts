@@ -1,32 +1,42 @@
 import { readFileSync, writeSync } from "node:fs";
 import { pathToFileURL } from "node:url";
+import { argumentAt, readInput } from "../core/context.js";
+import { readReturn, readReturns, readState, writableStateKey } from "../core/path.js";
 
 interface WorkerInput {
-  state: Record<string, unknown>;
+  scopes: string[];
+  states: Record<string, unknown>[];
   returns: Record<string, unknown[]>;
+  args?: string[];
+  inputs?: Record<string, unknown>;
 }
 
 async function main(): Promise<void> {
   const filename = process.argv[2];
   if (!filename) throw new Error("Missing cell module path");
   const input = JSON.parse(readFileSync(0, "utf8")) as WorkerInput;
-  const state: Record<string, unknown> = { ...input.state };
+  const states = input.states.map((scope) => ({ ...scope }));
+  const current = states.at(-1) ?? {};
   const changes: Record<string, unknown> = {};
   const operations: { method: string; key: string; value?: unknown }[] = [];
   const wf = {
-    getState: (key: string) => {
-      const value = state[key];
-      operations.push({ method: "getState", key, value });
+    getState: (path: string) => {
+      const value = readState(states, input.scopes, path);
+      operations.push({ method: "getState", key: path, value });
       return value;
     },
-    setState: (key: string, value: unknown) => {
-      state[key] = value;
+    setState: (path: string, value: unknown) => {
+      const key = writableStateKey(path, input.scopes);
+      current[key] = value;
       changes[key] = value;
-      operations.push({ method: "setState", key, value });
+      operations.push({ method: "setState", key: path, value });
     },
-    getReturn: (name: string) => input.returns[name]?.at(-1),
-    getReturns: (name: string) => [...(input.returns[name] ?? [])],
+    getReturn: (path: string) => readReturn(input.returns, input.scopes, path),
+    getReturns: (path: string) => readReturns(input.returns, input.scopes, path),
     env: (key: string) => process.env[key],
+    arg: (index: number) => argumentAt(input.args ?? [], index),
+    args: () => [...(input.args ?? [])],
+    input: (name: string) => readInput(input.inputs ?? {}, name),
   };
   const mod: unknown = await import(pathToFileURL(filename).href);
   const entry = (mod as { default?: unknown }).default;
