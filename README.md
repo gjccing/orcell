@@ -115,6 +115,7 @@ Detailed architecture and IPC: [docs/architecture.md](docs/architecture.md).
 
 ## Later
 
-1. Add a workflow loop. A `<goto>` can revisit a cell until its condition is falsy. A loop is still needed to judge one item at a time instead of placing every item in a single prompt.
-2. Share one environment among code cells whose Node.js `version` and `dependencies` are compatible ranges, not only exact matches.
-3. Bound a run: a timeout for code cells, and a lock so two processes cannot prepare the same environment at once. v0.1.0 then freezes the XSD, the two commands, `wf`, log events, and the environment rules.
+1. Add `<scope>` to group `<code>`, `<llm>`, and `<description>` into a block, like a `{ }` scope in JavaScript. Those elements stay in document order and belong to that block.
+2. Add a workflow loop. A `<goto>` can revisit a cell until its condition is falsy. A loop is still needed to judge one item at a time instead of placing every item in a single prompt.
+3. Share one environment among code cells whose Node.js `version` and `dependencies` are compatible ranges, not only exact matches.
+4. Bound a run: a timeout for code cells, and a lock so two processes cannot prepare the same environment at once. v0.1.0 then freezes the XSD, the two commands, `wf`, log events, and the environment rules.

@@ -1,7 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <workflow lang="javascript">
-  <description static="true">Read RESUME_PATH from the command environment. A PDF is extracted to text; other files are read as text. Take the first 8 job cards from https://gethnjobs.com/. A truncated card is filled from the Hacker News post linked on that card. Keep jobs whose match score is above 80. The resume, job, and score cells use model="cursor" and retry="2".</description>
-  <code name="load" lang="javascript" dependencies='{"unpdf":"2.2.3"}'><![CDATA[
+  <description static="true">RESUME_PATH is a PDF or a text file. The printed result is every job scored above 80.</description>
+  <description static="true">resumeText is the resume on one line, at most 12,000 characters. The cell returns the file path.</description>
+  <code name="read-resume" lang="javascript" dependencies='{"unpdf":"2.2.3"}'><![CDATA[
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { extractText, getDocumentProxy } from "unpdf";
@@ -11,21 +12,17 @@ export default async function (wf) {
   if (!resumePath) throw new Error("Set RESUME_PATH in the command environment");
   const file = resolve(resumePath);
   const raw = await readFile(file);
-  let text;
-  if (raw.subarray(0, 5).toString("utf8").startsWith("%PDF")) {
-    const pdf = await getDocumentProxy(new Uint8Array(raw));
-    const extracted = await extractText(pdf, { mergePages: true });
-    text = Array.isArray(extracted.text) ? extracted.text.join(" ") : extracted.text;
-  } else {
-    text = raw.toString("utf8");
-  }
-  text = text.replace(/\s+/g, " ").trim();
+  const extracted = raw.subarray(0, 5).toString("utf8").startsWith("%PDF")
+    ? (await extractText(await getDocumentProxy(new Uint8Array(raw)), { mergePages: true })).text
+    : raw.toString("utf8");
+  const text = (Array.isArray(extracted) ? extracted.join(" ") : extracted).replace(/\s+/g, " ").trim();
   if (!text) throw new Error(`Resume has no text: ${file}`);
   wf.setState("resumeText", text.slice(0, 12000));
   return file;
 }
   ]]></code>
-  <llm name="resume" model="cursor" retry="2">
+  <description static="true">The return value is name, title, skills, and summary. An unknown field is an empty string or an empty list.</description>
+  <llm name="structure-resume" model="cursor" retry="2">
     <prompt>Remove page numbers and other noise. Turn this resume into the schema. Keep skill names as written. Use an empty string or an empty list when a field is unknown.
 
 {{ wf.getState("resumeText") }}</prompt>
@@ -33,37 +30,11 @@ export default async function (wf) {
 {"type":"object","additionalProperties":false,"required":["name","title","skills","summary"],"properties":{"name":{"type":"string"},"title":{"type":"string"},"skills":{"type":"array","items":{"type":"string"}},"summary":{"type":"string"}}}
     ]]></output>
   </llm>
-  <code name="search" lang="javascript"><![CDATA[
-function htmlText(html) {
-  return html
-    .replace(/<p>/gi, "\n")
-    .replace(/<[^>]+>/g, " ")
-    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCodePoint(Number.parseInt(hex, 16)))
-    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(Number(dec)))
-    .replace(/&quot;/g, "\"")
-    .replace(/&apos;/g, "'")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&amp;/g, "&")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-function decode(value) {
-  return value
-    .replace(/<br\s*\/?>/gi, "\n")
-    .replace(/<\/p>/gi, "\n")
-    .replace(/<[^>]+>/g, " ")
-    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCodePoint(Number.parseInt(hex, 16)))
-    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(Number(dec)))
-    .replace(/&quot;/g, "\"")
-    .replace(/&apos;|&#39;/g, "'")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&amp;/g, "&")
-    .replace(/\s+/g, " ")
-    .trim();
-}
+  <description static="true">jobs holds the first 8 cards from https://gethnjobs.com/. A card ending in "..." uses the linked Hacker News post. index is 0 and matches is empty. The cell returns how many cards were kept.</description>
+  <code name="list-job-cards" lang="javascript" dependencies='{"cheerio":"1.2.0","html-to-text":"10.0.1","lodash-es":"4.17.21"}'><![CDATA[
+import * as cheerio from "cheerio";
+import { convert } from "html-to-text";
+import { compact, join } from "lodash-es";
 
 export default async function (wf) {
   const page = await fetch("https://gethnjobs.com/", {
@@ -71,28 +42,25 @@ export default async function (wf) {
     headers: { "user-agent": "orcell-example" },
   });
   if (!page.ok) throw new Error(`Get HN Jobs failed: HTTP ${page.status}`);
-  const html = await page.text();
+  const $ = cheerio.load(await page.text());
+  const plain = (html) => convert(html ?? "", { wordwrap: false }).replace(/\s+/g, " ").trim();
   const jobs = [];
-  for (const part of html.split('<article class="job-card">').slice(1)) {
-    const article = part.split("</article>")[0];
-    const company = decode((article.match(/<h2>([\s\S]*?)<\/h2>/) || [])[1] || "");
-    const role = decode((article.match(/<h2>[\s\S]*?<\/h2>\s*<p>([\s\S]*?)<\/p>/) || [])[1] || "");
-    const url = (article.match(/href="(https:\/\/news\.ycombinator\.com\/item\?id=\d+)"/) || [])[1];
-    let text = decode((article.match(/<p class="post-text">([\s\S]*?)<\/p>/) || [])[1] || "");
+  for (const card of $("article.job-card").toArray()) {
+    const article = $(card);
+    const company = plain(article.find("h2").first().html());
+    const role = plain(article.find("h2").first().next("p").html());
+    const url = article.find("a[href*='news.ycombinator.com/item?id=']").attr("href");
+    let text = plain(article.find("p.post-text").html());
     if (!url || !text) continue;
     if (text.endsWith("...")) {
       const id = new URL(url).searchParams.get("id");
       const comment = await fetch(`https://hacker-news.firebaseio.com/v0/item/${id}.json`, { signal: AbortSignal.timeout(20000) });
       if (comment.ok) {
-        const full = htmlText(String((await comment.json()).text ?? ""));
+        const full = plain(String((await comment.json()).text ?? ""));
         if (full) text = full;
       }
     }
-    jobs.push({
-      title: [company, role].filter(Boolean).join(" | "),
-      url,
-      text: text.slice(0, 6000),
-    });
+    jobs.push({ title: join(compact([company, role]), " | "), url, text: text.slice(0, 6000) });
     if (jobs.length === 8) break;
   }
   if (jobs.length === 0) throw new Error("Get HN Jobs returned no job cards");
@@ -104,54 +72,61 @@ export default async function (wf) {
   return jobs.length;
 }
   ]]></code>
-  <goto target="fetch"><![CDATA[(wf.getState("index") ?? 0) < (wf.getState("jobs") ?? []).length]]></goto>
-  <goto target="report">true</goto>
-  <code name="fetch" lang="javascript"><![CDATA[
+  <description static="true">While index is inside jobs, execution continues at read-job-page. Otherwise it continues at jobs-above-80.</description>
+  <goto target="read-job-page"><![CDATA[(wf.getState("index") ?? 0) < (wf.getState("jobs") ?? []).length]]></goto>
+  <goto target="jobs-above-80">true</goto>
+  <description static="true">pageTitle, pageUrl, and pageText are the current job. fetched is false when that page cannot be read.</description>
+  <code name="read-job-page" lang="javascript" dependencies='{"html-to-text":"10.0.1"}'><![CDATA[
+import { convert } from "html-to-text";
+
 export default async function (wf) {
   const jobs = wf.getState("jobs") ?? [];
   const index = wf.getState("index") ?? 0;
   const job = jobs[index];
   console.log(`fetch ${index + 1}/${jobs.length} ${job.url}`);
-  if (job.text) {
-    wf.setState("pageTitle", job.title);
-    wf.setState("pageUrl", job.url);
-    wf.setState("pageText", job.text);
-    wf.setState("fetched", true);
-    return job.url;
+  let text = job.text;
+  if (!text) {
+    try {
+      const response = await fetch(job.url, {
+        redirect: "follow",
+        signal: AbortSignal.timeout(20000),
+        headers: { "user-agent": "orcell-example" },
+      });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      text = convert(await response.text(), {
+        wordwrap: false,
+        selectors: [
+          { selector: "a", options: { ignoreHref: true } },
+          { selector: "img", format: "skip" },
+          { selector: "script", format: "skip" },
+          { selector: "style", format: "skip" },
+          { selector: "h1", options: { uppercase: false } },
+          { selector: "h2", options: { uppercase: false } },
+          { selector: "h3", options: { uppercase: false } },
+          { selector: "h4", options: { uppercase: false } },
+          { selector: "h5", options: { uppercase: false } },
+          { selector: "h6", options: { uppercase: false } },
+        ],
+      }).replace(/\s+/g, " ").trim().slice(0, 6000);
+      if (!text) throw new Error("page has no text");
+    } catch (error) {
+      console.log(`skip ${job.url}: ${error instanceof Error ? error.message : String(error)}`);
+      wf.setState("fetched", false);
+      return job.url;
+    }
   }
-  try {
-    const response = await fetch(job.url, {
-      redirect: "follow",
-      signal: AbortSignal.timeout(20000),
-      headers: { "user-agent": "orcell-example" },
-    });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const text = (await response.text())
-      .replace(/<script[\s\S]*?<\/script>/gi, " ")
-      .replace(/<style[\s\S]*?<\/style>/gi, " ")
-      .replace(/<[^>]+>/g, " ")
-      .replace(/&nbsp;/gi, " ")
-      .replace(/&amp;/gi, "&")
-      .replace(/&lt;/gi, "<")
-      .replace(/&gt;/gi, ">")
-      .replace(/\s+/g, " ")
-      .trim()
-      .slice(0, 6000);
-    if (!text) throw new Error("page has no text");
-    wf.setState("pageTitle", job.title);
-    wf.setState("pageUrl", job.url);
-    wf.setState("pageText", text);
-    wf.setState("fetched", true);
-  } catch (error) {
-    console.log(`skip ${job.url}: ${error instanceof Error ? error.message : String(error)}`);
-    wf.setState("fetched", false);
-  }
+  wf.setState("pageTitle", job.title);
+  wf.setState("pageUrl", job.url);
+  wf.setState("pageText", text);
+  wf.setState("fetched", true);
   return job.url;
 }
   ]]></code>
-  <goto target="jd"><![CDATA[wf.getState("fetched") === true]]></goto>
-  <goto target="advance">true</goto>
-  <llm name="jd" model="cursor" retry="2">
+  <description static="true">A fetched page continues at structure-job. A failed fetch continues at next-job.</description>
+  <goto target="structure-job"><![CDATA[wf.getState("fetched") === true]]></goto>
+  <goto target="next-job">true</goto>
+  <description static="true">The return value is isJob, title, company, skills, and summary. A page that is not a job has isJob set to false.</description>
+  <llm name="structure-job" model="cursor" retry="2">
     <prompt>Decide whether this page is a job description. If it is not, set isJob to false and use empty strings and an empty skill list. If it is, drop navigation and keep the role, company, skills, and a short summary.
 
 Title: {{ wf.getState("pageTitle") }}
@@ -162,39 +137,42 @@ URL: {{ wf.getState("pageUrl") }}
 {"type":"object","additionalProperties":false,"required":["isJob","title","company","skills","summary"],"properties":{"isJob":{"type":"boolean"},"title":{"type":"string"},"company":{"type":"string"},"skills":{"type":"array","items":{"type":"string"}},"summary":{"type":"string"}}}
     ]]></output>
   </llm>
-  <code name="gate" lang="javascript"><![CDATA[
+  <description static="true">keep is true when the page is a job and at least one resume skill appears in the title, company, summary, or skills.</description>
+  <code name="match-skills" lang="javascript" dependencies='{"lodash-es":"4.17.21"}'><![CDATA[
+import { filter, includes, isEmpty, join, map, some, toLower, trim } from "lodash-es";
+
 export default function (wf) {
-  const resume = wf.getReturn("resume");
-  const jd = wf.getReturn("jd");
-  const wanted = (resume.skills ?? [])
-    .map((skill) => String(skill).toLowerCase().trim())
-    .filter((skill) => skill.length >= 2);
-  const hay = [jd.title, jd.company, jd.summary, ...(jd.skills ?? [])].join("\n").toLowerCase();
-  const hits = wanted.filter((skill) => hay.includes(skill));
-  const keep = jd.isJob === true && (wanted.length === 0 || hits.length > 0);
+  const resume = wf.getReturn("structure-resume");
+  const job = wf.getReturn("structure-job");
+  const skills = filter(map(resume.skills ?? [], (skill) => toLower(trim(String(skill)))), (skill) => skill.length >= 2);
+  const posting = toLower(join([job.title, job.company, job.summary, ...(job.skills ?? [])], "\n"));
+  const keep = job.isJob === true && (isEmpty(skills) || some(skills, (skill) => includes(posting, skill)));
   wf.setState("keep", keep);
-  console.log(`${keep ? "keep" : "drop"} ${jd.title || wf.getState("pageUrl")}`);
+  console.log(`${keep ? "keep" : "drop"} ${job.title || wf.getState("pageUrl")}`);
   return keep;
 }
   ]]></code>
-  <goto target="judge"><![CDATA[wf.getState("keep") === true]]></goto>
-  <goto target="advance">true</goto>
-  <llm name="judge" model="cursor" retry="2">
+  <description static="true">A kept job continues at score-match. The others continue at next-job.</description>
+  <goto target="score-match"><![CDATA[wf.getState("keep") === true]]></goto>
+  <goto target="next-job">true</goto>
+  <description static="true">The return value is a score from 0 to 100 and one sentence. 100 means the role asks for skills the resume already shows.</description>
+  <llm name="score-match" model="cursor" retry="2">
     <prompt>Score how well this resume matches this job, from 0 to 100. 100 means the role asks for skills the resume already shows. Explain in one sentence.
 
 Resume:
-{{ resume.return }}
+{{ structure-resume.return }}
 
 Job:
-{{ jd.return }}</prompt>
+{{ structure-job.return }}</prompt>
     <output><![CDATA[
 {"type":"object","additionalProperties":false,"required":["score","reason"],"properties":{"score":{"type":"number"},"reason":{"type":"string"}}}
     ]]></output>
   </llm>
-  <code name="save" lang="javascript"><![CDATA[
+  <description static="true">matches gains this job, its score, and the reason. The cell returns the score.</description>
+  <code name="record-match" lang="javascript"><![CDATA[
 export default function (wf) {
-  const jd = wf.getReturn("jd");
-  const verdict = wf.getReturn("judge");
+  const jd = wf.getReturn("structure-job");
+  const verdict = wf.getReturn("score-match");
   const matches = [...(wf.getState("matches") ?? [])];
   matches.push({
     title: jd.title,
@@ -210,26 +188,32 @@ export default function (wf) {
   return verdict.score;
 }
   ]]></code>
-  <code name="advance" lang="javascript"><![CDATA[
+  <description static="true">index is one higher. The cell returns that index.</description>
+  <code name="next-job" lang="javascript"><![CDATA[
 export default function (wf) {
   const index = (wf.getState("index") ?? 0) + 1;
   wf.setState("index", index);
   return index;
 }
   ]]></code>
-  <goto target="fetch"><![CDATA[(wf.getState("index") ?? 0) < (wf.getState("jobs") ?? []).length]]></goto>
-  <code name="report" lang="javascript"><![CDATA[
+  <description static="true">While jobs remain, execution returns to read-job-page.</description>
+  <goto target="read-job-page"><![CDATA[(wf.getState("index") ?? 0) < (wf.getState("jobs") ?? []).length]]></goto>
+  <description static="true">The return value lists the jobs scored above 80. None produces "No job scored above 80."</description>
+  <code name="jobs-above-80" lang="javascript" dependencies='{"lodash-es":"4.17.21"}'><![CDATA[
+import { filter, isEmpty, join, map } from "lodash-es";
+
 export default function (wf) {
-  const matched = (wf.getState("matches") ?? []).filter((job) => Number(job.score) > 80);
-  if (matched.length === 0) return "No job scored above 80.";
-  return matched.map((job, index) => [
+  const matched = filter(wf.getState("matches") ?? [], (job) => Number(job.score) > 80);
+  if (isEmpty(matched)) return "No job scored above 80.";
+  return join(map(matched, (job, index) => join([
     `${index + 1}. ${job.title} — ${job.company}`,
     job.url,
     `score: ${job.score}`,
     job.reason,
     job.summary,
-    `skills: ${(job.skills ?? []).join(", ")}`,
-  ].join("\n")).join("\n\n");
+    `skills: ${join(job.skills ?? [], ", ")}`,
+  ], "\n")), "\n\n");
 }
   ]]></code>
+  <description static="true">That list is the only text the run prints. A score of 80 or below stays in matches and is left out.</description>
 </workflow>
