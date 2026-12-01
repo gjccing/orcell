@@ -13,6 +13,7 @@ export class RunLogger {
     this.path = join(workflowDir(), `${stamp}-${randomUUID().slice(0, 8)}.log`);
   }
 
+  // TODO: put each step's scope path on the event so nested structure is visible, and record duration in milliseconds. See README.md.
   write(event: string, details: Record<string, unknown> = {}): Promise<void> {
     this.pending = this.pending.then(async () => {
       await mkdir(dirname(this.path), { recursive: true });

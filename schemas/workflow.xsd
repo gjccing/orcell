@@ -294,7 +294,7 @@
       <xs:field xpath="@id"/>
     </xs:key>
 
-    <!-- 兩端 id 各自唯一、互相存在。起點必須早於終點由 Parser 檢查。 -->
+    <!-- 兩端 id 各自唯一、互相存在。Parser 不檢查起點是否早於終點。 -->
     <xs:keyref name="startHasEnd" refer="commentEndIds">
       <xs:selector xpath=".//comment-start"/>
       <xs:field xpath="@id"/>

@@ -51,7 +51,6 @@ export async function runWorkflow(path: string, commandArgs: readonly string[] =
         hash: expressionEnvironment.hash,
       },
     });
-    // TODO: a workflow loop so one LLM cell can judge one item at a time. See README.md.
     const targets = new Map<string, number>();
     workflow.cells.forEach((cell, index) => {
       if (cell.kind === "code" || cell.kind === "llm") targets.set(cellReturnPath(cell.scopes, cell.name), index);
