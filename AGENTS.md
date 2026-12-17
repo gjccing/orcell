@@ -2,14 +2,14 @@
 
 ## Intent
 
-Orcell is a cell-based XML workflow engine, not a visual editor. Each workflow is a sequence of isolated code and LLM cells. Version 0.1.0 exposes **only** two CLI commands: `orcell validate <file>` and `orcell run <file> [arg...]`.
+Orcell is a cell-based XML workflow engine, not a visual editor. Each workflow is a sequence of isolated code and LLM cells. Version 0.0.0 exposes four CLI commands: `orcell validate <file>`, `orcell exec <file> [arg...]`, `orcell alias <name> <file>`, and `orcell run <name> [arg...]`.
 
 ## Non-negotiable behavior
 
-- `run` validates the input against `schemas/workflow.xsd` before execution.
+- `exec` validates the input against `schemas/workflow.xsd` before execution. `alias <name> <file>` validates `<file>` and records `name` in `orcell.commands.json` in the current directory. A path inside that directory is stored relative to the file; a path outside it is stored absolute. `run <name> [arg...]` resolves `name` from that file and executes the recorded workflow with those arguments unchanged. `orcell run <name> [arg...]` is `orcell exec <recorded workflow> [arg...]`. A name is one token: no `/`, no whitespace, and not `.` or `..`.
 - A run owns a distinct Workflow Context. Code cells interact through `wf.getState`, `wf.setState`, `wf.getReturn`, `wf.getReturns`, `wf.env`, `wf.arg`, `wf.args`, `wf.input`. `wf.arg(index)` reads one command-line argument after the workflow filename. Index 0 is the first, and a missing index is undefined. A negative index or an index that is not an integer throws. `wf.args()` returns every argument. `wf.input(name)` reads an `<input>` value. A missing name is undefined. `wf` is the root scope. State and return paths use `/`: a leading `/` starts at `wf`, `./` is the current scope, and `../` walks toward `wf`. A cell inside `<scope>` is addressed as `/scope/cell`, and a cell inside nested scopes as `/outer/inner/cell`. `wf.setState` writes the current scope. `wf.getState("key")` reads the nearest key on the current scope or an ancestor. An explicit path reads that scope's own key. A parent scope cannot read a child scope's state. `wf.getReturn` reads the latest visit of a cell whose path resolves. `wf.getReturns` reads every visit of that cell, in order. A cell with no visit is undefined from `getReturn` and an empty list from `getReturns`.
 - The workflow and each scope run their own `<input>` steps first, in document order. The other steps then run in document order. A `<goto>` on the workflow continues at a code or LLM cell when its condition is truthy, and a falsy condition continues with the next step. A backward `<goto>` repeats until its condition is falsy. A `<goto>`, `<exit>`, or prompt expression that returns undefined fails the run. `<workflow env dependencies>` selects one environment for every code cell and expression. `env` is `javascript` or `typescript`, optionally `language@major.minor.patch`. A `<code>` cell does not set those. Code cells are **fresh processes** whose working directory is that environment; it is reused when the Node.js version, platform, architecture, and dependency specs match exactly. A code cell stops after 120 seconds. The process is killed, and its pending context changes are not committed. A code cell exports `default function (wf)`.
-- `stdout` and `stderr` remain user-facing streams. Function return and pending state changes travel separately on fd 3. `run` then writes the last cell return: a string as text, any other value as JSON.
+- `stdout` and `stderr` remain user-facing streams. Function return and pending state changes travel separately on fd 3. `exec` and `run` then write the last cell return: a string as text, any other value as JSON.
 - Run logs are JSON lines. `at` is an ISO timestamp. Each step's `cell-start` and `cell-end` include `scope` (`/` or `/outer/inner`). `cell-end` includes `duration` in milliseconds.
 - Failed code execution must not commit its pending Context changes. Do not assume file/DB side effects can be rolled back.
 - `<description>`, `<comment-start>`, and `<comment-end>` do not execute. A comment pair may appear anywhere an element can, and inside the text of `<code>`, `<prompt>`, `<output>`, `<description>`, `<goto>`, `<exit>`, and `<input>`. It cannot appear inside a start tag. `<scope name>` may contain `<code>`, `<llm>`, `<description>`, `<input>`, `<exit>`, `<scope>`, and comment markers. `<goto>` stays on the workflow. A truthy `<exit stop="scope">` ends the scope that contains it and continues after that scope. `stop="all"` ends the run. Omit `stop` to end the current scope. An `<exit>` on the workflow ends the run. `static` is metadata. `code`, `llm`, `scope`, and `input` names are unique in the workflow and are a single path segment.
@@ -21,7 +21,7 @@ Orcell is a cell-based XML workflow engine, not a visual editor. Each workflow i
 - `src/core`: run context, orchestration, expression resolver, logging. `src/core/path.ts` is the only state and return path resolver. `<goto target>` uses that same function.
 - `src/loaders/js.ts`: JavaScript loader; `src/loaders/ts.ts`: TypeScript loader.
 - `src/loaders/environment.ts`: shared lazy Node.js environment and dependency cache.
-- Do not introduce Docker or other language runtimes into v0.1.0.
+- Do not introduce Docker or other language runtimes into v0.0.0.
 - `src/runners`: execute code in child processes, call a subscription CLI or the AI Gateway.
 - `examples`: small runnable workflows.
 
@@ -31,8 +31,8 @@ After `npm install && npm run build`:
 
 1. `orcell validate examples/hello.xml` exits 0.
 2. Invalid XML or invalid XSD attribute exits nonzero without executing code.
-3. `orcell run examples/hello.xml` prints a count of 2.
-4. `orcell run examples/dependencies.xml` installs the workflow dependencies once (npm network required first time).
+3. `orcell exec examples/hello.xml` prints a count of 2.
+4. `orcell exec examples/dependencies.xml` installs the workflow dependencies once (npm network required first time).
 5. A run creates `.workflow/<timestamp>-<id>.log` in the current working directory and reuses `.workflow/environments/<hash>/` on subsequent executions.
 6. `npm test` passes.
 
@@ -41,6 +41,6 @@ After `npm install && npm run build`:
 - Environment reuse is an exact match of the workflow's Node.js version, platform, architecture, and dependency specs.
 - Only JavaScript/TypeScript code runners exist.
 - No sandbox, imported local TS compilation, parallelism, or persistence across runs.
-- v0.1.0 freezes the XSD, the two commands, `wf`, log events, and the environment rules.
+- v0.1.0 freezes the XSD, `wf`, log events, and the environment rules. v0.0.0 keeps those and changes the CLI: `exec` runs a workflow file, `alias` records a name, and `run` executes that name.
 
-When changing this project, first preserve a working `validate` + `run` path, and keep the CLI scope minimal.
+When changing this project, first preserve a working `validate` + `exec` path, and keep the CLI scope minimal.

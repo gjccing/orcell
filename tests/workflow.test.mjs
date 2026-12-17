@@ -40,7 +40,7 @@ test('scope requires a name and flattens its cells', async () => {
       <code name="read">export default () => 7</code>
     </scope>
   </workflow>`);
-  const run = invoke('run', named, dir);
+  const run = invoke('exec', named, dir);
   assert.equal(run.status, 0, run.stderr);
   assert.equal(run.stdout, '7\n');
 
@@ -51,7 +51,7 @@ test('scope requires a name and flattens its cells', async () => {
     </scope>
     <code name="b"><![CDATA[export default (wf) => [wf.getReturn("/box/a"), wf.getReturn("a") ?? "missing", wf.getReturn("./a") ?? "missing"].join(",")]]></code>
   </workflow>`);
-  const addressedRun = invoke('run', addressed, dir);
+  const addressedRun = invoke('exec', addressed, dir);
   assert.equal(addressedRun.status, 0, addressedRun.stderr);
   assert.equal(addressedRun.stdout, '3,missing,missing\n');
 
@@ -90,7 +90,7 @@ test('scope requires a name and flattens its cells', async () => {
     </scope>
     <code name="after"><![CDATA[export default (wf) => [wf.getState("n"), wf.getReturn("/outer/write"), wf.getReturn("outer/inner/deeper"), wf.getReturn("./outer/again"), wf.getReturn("/side/peek"), wf.getReturn("/inner/deeper") ?? "missing"].join(",")]]></code>
   </workflow>`);
-  const nestedRun = invoke('run', nested, dir);
+  const nestedRun = invoke('exec', nested, dir);
   assert.equal(nestedRun.status, 0, nestedRun.stderr);
   assert.equal(nestedRun.stdout, '1,2,2,2,1,missing\n');
 
@@ -105,7 +105,7 @@ test('scope requires a name and flattens its cells', async () => {
     </scope>
     <code name="back"><![CDATA[export default (wf) => [wf.getReturn("/outer/inner/deep"), wf.getReturn("deep") ?? "missing", wf.getReturn("/inner/deep") ?? "missing"].join(",")]]></code>
   </workflow>`);
-  const returnsRun = invoke('run', returns, dir);
+  const returnsRun = invoke('exec', returns, dir);
   assert.equal(returnsRun.status, 0, returnsRun.stderr);
   assert.equal(returnsRun.stdout, 'from-root+from-root+from-root+missing,missing,missing\n');
 
@@ -120,13 +120,13 @@ test('scope requires a name and flattens its cells', async () => {
     </scope>
     <code name="after"><![CDATA[export default (wf) => [wf.getState("n"), wf.getReturn("/outer/write"), wf.getReturn("/outer/inner/deeper")].join("|")]]></code>
   </workflow>`);
-  const pathsRun = invoke('run', paths, dir);
+  const pathsRun = invoke('exec', paths, dir);
   assert.equal(pathsRun.status, 0, pathsRun.stderr);
   assert.equal(pathsRun.stdout, '1|2,1,1,2|3,2,1,1,3\n');
 
   const writeParent = join(dir, 'write-parent.xml');
   await writeFile(writeParent, `<workflow><scope name="box"><code name="bad"><![CDATA[export default (wf) => { wf.setState("../n", 9); return 1; }]]></code></scope></workflow>`);
-  const writeParentRun = invoke('run', writeParent, dir);
+  const writeParentRun = invoke('exec', writeParent, dir);
   assert.notEqual(writeParentRun.status, 0);
   assert.match(writeParentRun.stderr, /outside this scope/);
 
@@ -135,7 +135,7 @@ test('scope requires a name and flattens its cells', async () => {
     <scope name="box"><code name="child"><![CDATA[export default (wf) => { wf.setState("secret", 5); return 5; }]]></code></scope>
     <code name="parent"><![CDATA[export default (wf) => wf.getState("/box/secret")]]></code>
   </workflow>`);
-  const readChildRun = invoke('run', readChild, dir);
+  const readChildRun = invoke('exec', readChild, dir);
   assert.notEqual(readChildRun.status, 0);
   assert.match(readChildRun.stderr, /outside this scope/);
 
@@ -210,7 +210,7 @@ test('workflow lang and version select the expression environment', async () => 
   await chmod(nodePath, 0o755);
   const workflow = join(dir, 'selected.xml');
   await writeFile(workflow, `<workflow env="javascript@${version}"><code name="x">export default () => 4</code></workflow>`);
-  const run = invoke('run', workflow, dir);
+  const run = invoke('exec', workflow, dir);
   assert.equal(run.status, 0, `stderr: ${run.stderr}`);
   assert.equal(run.stdout, '4\n');
   assert.match(await readFile(marker, 'utf8'), /invoked/);
@@ -220,7 +220,7 @@ test('workflow lang and version select the expression environment', async () => 
   assert.match(content, /"runtime":"node@99\.0\.1"/);
   const invalid = join(dir, 'invalid.xml');
   await writeFile(invalid, `<workflow env="javascript@latest"><code name="x">export default () => "ran"</code></workflow>`);
-  const failed = invoke('run', invalid, dir);
+  const failed = invoke('exec', invalid, dir);
   assert.notEqual(failed.status, 0);
   assert.match(failed.stderr, /Workflow has an invalid Node\.js version 'latest'/);
   assert.doesNotMatch(failed.stdout, /ran/);
@@ -316,27 +316,27 @@ test('wf.arg reads command-line arguments after the workflow file', async () => 
     <exit><![CDATA[wf.arg(0) === "stop"]]></exit>
     <code name="kept"><![CDATA[export default (wf) => wf.args().join(",") + "-kept"]]></code>
   </workflow>`);
-  const run = spawnSync(process.execPath, [cli, 'run', file, 'hello', 'world'], { encoding: 'utf8', timeout: 20000, cwd: dir });
+  const run = spawnSync(process.execPath, [cli, 'exec', file, 'hello', 'world'], { encoding: 'utf8', timeout: 20000, cwd: dir });
   assert.equal(run.status, 0, run.stderr);
   assert.equal(run.stdout, 'hello,world-kept\n');
 
-  const stopped = spawnSync(process.execPath, [cli, 'run', file, 'stop'], { encoding: 'utf8', timeout: 20000, cwd: dir });
+  const stopped = spawnSync(process.execPath, [cli, 'exec', file, 'stop'], { encoding: 'utf8', timeout: 20000, cwd: dir });
   assert.equal(stopped.status, 0, stopped.stderr);
   assert.equal(stopped.stdout, 'stop\n');
 
-  const empty = spawnSync(process.execPath, [cli, 'run', file], { encoding: 'utf8', timeout: 20000, cwd: dir });
+  const empty = spawnSync(process.execPath, [cli, 'exec', file], { encoding: 'utf8', timeout: 20000, cwd: dir });
   assert.equal(empty.status, 0, empty.stderr);
   assert.equal(empty.stdout, '-kept\n');
 
   const missing = join(dir, 'missing.xml');
   await writeFile(missing, `<workflow><code name="a"><![CDATA[export default (wf) => wf.arg(0) ?? "missing"]]></code></workflow>`);
-  const missingRun = spawnSync(process.execPath, [cli, 'run', missing], { encoding: 'utf8', timeout: 20000, cwd: dir });
+  const missingRun = spawnSync(process.execPath, [cli, 'exec', missing], { encoding: 'utf8', timeout: 20000, cwd: dir });
   assert.equal(missingRun.status, 0, missingRun.stderr);
   assert.equal(missingRun.stdout, 'missing\n');
 
   const invalid = join(dir, 'invalid.xml');
   await writeFile(invalid, `<workflow><code name="a">export default (wf) => wf.arg(-1)</code></workflow>`);
-  const invalidRun = spawnSync(process.execPath, [cli, 'run', invalid], { encoding: 'utf8', timeout: 20000, cwd: dir });
+  const invalidRun = spawnSync(process.execPath, [cli, 'exec', invalid], { encoding: 'utf8', timeout: 20000, cwd: dir });
   assert.notEqual(invalidRun.status, 0);
   assert.match(invalidRun.stderr, /Argument index is invalid/);
 
@@ -373,7 +373,7 @@ test('input runs before the other steps in its scope', async () => {
     'code:inner-cell',
     'code:after',
   ]);
-  const run = invoke('run', file, dir);
+  const run = invoke('exec', file, dir);
   assert.equal(run.status, 0, run.stderr);
   assert.equal(run.stdout, 'root,not-yet,box,2,false\n');
 
@@ -382,10 +382,10 @@ test('input runs before the other steps in its scope', async () => {
     <input name="path">wf.arg(0)</input>
     <code name="show"><![CDATA[export default (wf) => wf.input("path") ?? "missing"]]></code>
   </workflow>`);
-  const withArg = spawnSync(process.execPath, [cli, 'run', fromArg, 'resume.pdf'], { encoding: 'utf8', timeout: 20000, cwd: dir });
+  const withArg = spawnSync(process.execPath, [cli, 'exec', fromArg, 'resume.pdf'], { encoding: 'utf8', timeout: 20000, cwd: dir });
   assert.equal(withArg.status, 0, withArg.stderr);
   assert.equal(withArg.stdout, 'resume.pdf\n');
-  const withoutArg = invoke('run', fromArg, dir);
+  const withoutArg = invoke('exec', fromArg, dir);
   assert.equal(withoutArg.status, 0, withoutArg.stderr);
   assert.equal(withoutArg.stdout, 'missing\n');
 
@@ -407,7 +407,7 @@ test('goto jumps when its condition is truthy', async () => {
     <code name="b">export default () => { throw new Error("skipped") }</code>
     <code name="c"><![CDATA[export default (wf) => wf.getReturn("a") + 1]]></code>
   </workflow>`);
-  const skipped = invoke('run', skip, dir);
+  const skipped = invoke('exec', skip, dir);
   assert.equal(skipped.status, 0, `stderr: ${skipped.stderr}`);
   assert.equal(skipped.stdout, '2\n');
 
@@ -418,7 +418,7 @@ test('goto jumps when its condition is truthy', async () => {
     <code name="b">export default () => { console.log("kept"); return 5; }</code>
     <code name="c">export default () => 9</code>
   </workflow>`);
-  const stayed = invoke('run', stay, dir);
+  const stayed = invoke('exec', stay, dir);
   assert.equal(stayed.status, 0, `stderr: ${stayed.stderr}`);
   assert.match(stayed.stdout, /kept/);
   assert.match(stayed.stdout, /9\n$/);
@@ -428,7 +428,7 @@ test('goto jumps when its condition is truthy', async () => {
     <code name="inc"><![CDATA[export default (wf) => { const n = wf.getState("n") ?? 0; wf.setState("n", n + 1); return n + 1; }]]></code>
     <goto target="inc"><![CDATA[(wf.getState('n') ?? 0) < 3]]></goto>
   </workflow>`);
-  const repeated = invoke('run', repeat, dir);
+  const repeated = invoke('exec', repeat, dir);
   assert.equal(repeated.status, 0, `stderr: ${repeated.stderr}`);
   assert.equal(repeated.stdout, '3\n');
 
@@ -443,7 +443,7 @@ test('goto jumps when its condition is truthy', async () => {
     <code name="skip">export default () => { throw new Error("skipped") }</code>
     <scope name="box"><code name="inside">export default () => 7</code></scope>
   </workflow>`);
-  const scopedRun = invoke('run', scoped, dir);
+  const scopedRun = invoke('exec', scoped, dir);
   assert.equal(scopedRun.status, 0, scopedRun.stderr);
   assert.equal(scopedRun.stdout, '7\n');
 
@@ -463,7 +463,7 @@ test('exit ends the scope that contains it', async () => {
     </scope>
     <code name="after"><![CDATA[export default (wf) => [wf.getReturn("/box/keep"), wf.getReturn("/box/skip") ?? "missing"].join(",")]]></code>
   </workflow>`);
-  const left = invoke('run', leave, dir);
+  const left = invoke('exec', leave, dir);
   assert.equal(left.status, 0, left.stderr);
   assert.equal(left.stdout, 'kept,missing\n');
 
@@ -474,7 +474,7 @@ test('exit ends the scope that contains it', async () => {
       <code name="kept">export default () => 8</code>
     </scope>
   </workflow>`);
-  const stayed = invoke('run', stay, dir);
+  const stayed = invoke('exec', stay, dir);
   assert.equal(stayed.status, 0, stayed.stderr);
   assert.equal(stayed.stdout, '8\n');
 
@@ -489,7 +489,7 @@ test('exit ends the scope that contains it', async () => {
       <code name="c"><![CDATA[export default (wf) => wf.getReturn("/outer/inner/a") + "-out"]]></code>
     </scope>
   </workflow>`);
-  const nestedRun = invoke('run', nested, dir);
+  const nestedRun = invoke('exec', nested, dir);
   assert.equal(nestedRun.status, 0, nestedRun.stderr);
   assert.equal(nestedRun.stdout, 'in-out\n');
 
@@ -499,7 +499,7 @@ test('exit ends the scope that contains it', async () => {
     <exit>true</exit>
     <code name="b">export default () => { throw new Error("skipped") }</code>
   </workflow>`);
-  const rootRun = invoke('run', root, dir);
+  const rootRun = invoke('exec', root, dir);
   assert.equal(rootRun.status, 0, rootRun.stderr);
   assert.equal(rootRun.stdout, '4\n');
 
@@ -512,7 +512,7 @@ test('exit ends the scope that contains it', async () => {
     </scope>
     <code name="after">export default () => { throw new Error("after") }</code>
   </workflow>`);
-  const stopped = invoke('run', workflow, dir);
+  const stopped = invoke('exec', workflow, dir);
   assert.equal(stopped.status, 0, stopped.stderr);
   assert.equal(stopped.stdout, 'kept\n');
 
@@ -533,7 +533,7 @@ exec "${process.execPath}" -e 'require("node:fs").writeSync(3, JSON.stringify({ 
   await chmod(nodePath, 0o755);
   const workflow = join(dir, 'versioned.xml');
   await writeFile(workflow, `<workflow env="javascript@${version}"><code name="x">export default () => 1</code></workflow>`);
-  const run = invoke('run', workflow, dir);
+  const run = invoke('exec', workflow, dir);
   assert.equal(run.status, 0, `stderr: ${run.stderr}`);
   assert.match(run.stdout, /node@99\.0\.1/);
 });
@@ -549,7 +549,7 @@ test('run executes cells sequentially, commits state, and reuses environment', a
       export default (wf) => ({ state: wf.getState('n'), previous: wf.getReturn('first') });
     ]]></code>
   </workflow>`);
-  const run = invoke('run', workflow, dir);
+  const run = invoke('exec', workflow, dir);
   assert.equal(run.status, 0, `stderr: ${run.stderr}`);
   assert.match(run.stdout, /"state": 9/);
   assert.match(run.stdout, /"previous": 8/);
@@ -590,7 +590,7 @@ test('comment markers can sit beside elements and inside their text', async () =
     <code name="after">export default () => 1</code>
     <goto target="/after"><comment-start id="go"/>false<comment-end id="go">stay</comment-end></goto>
   </workflow>`);
-  const run = invoke('run', workflow, dir);
+  const run = invoke('exec', workflow, dir);
   assert.equal(run.status, 0, `stderr: ${run.stderr}`);
   assert.equal(run.stdout, '1\n');
 });
@@ -601,7 +601,7 @@ test('comment markers are excluded from executable source', async () => {
   await writeFile(workflow, `<workflow>
     <code name="x"><comment-start id="a"/><![CDATA[export default () => 2;]]><comment-end id="a">not code {{</comment-end></code>
   </workflow>`);
-  const run = invoke('run', workflow, dir);
+  const run = invoke('exec', workflow, dir);
   assert.equal(run.status, 0, `stderr: ${run.stderr}`);
   assert.match(run.stdout, /^2\n$/);
 });
@@ -613,12 +613,12 @@ test('a workflow uses one environment, and JavaScript and TypeScript share that 
     <code name="a"><![CDATA[export default (wf: any): number => { wf.setState('a', 4); return 4; }]]></code>
     <code name="b"><![CDATA[export default (wf: any): number => wf.getState('a') + 1;]]></code>
   </workflow>`);
-  const typedRun = invoke('run', typed, dir);
+  const typedRun = invoke('exec', typed, dir);
   assert.equal(typedRun.status, 0, `stderr: ${typedRun.stderr}`);
   assert.equal(typedRun.stdout.trim(), '5');
   const plain = join(dir, 'plain.xml');
   await writeFile(plain, `<workflow><code name="a"><![CDATA[export default () => 1]]></code></workflow>`);
-  const plainRun = invoke('run', plain, dir);
+  const plainRun = invoke('exec', plain, dir);
   assert.equal(plainRun.status, 0, `stderr: ${plainRun.stderr}`);
   const dirs = await readdir(join(dir, '.workflow', 'environments'));
   assert.equal(dirs.length, 1);
@@ -698,7 +698,7 @@ test('a signed-in subscription CLI answers without an API key', async () => {
   await writeFile(workflow, `<workflow>
     <llm name="ask" model="cursor" key="env:AI_GATEWAY_API_KEY" temperature="0.2"><prompt>hello</prompt></llm>
   </workflow>`);
-  const run = spawnSync(process.execPath, [cli, 'run', workflow], { encoding: 'utf8', timeout: 20000, cwd: fake.dir, env: cliEnv(fake) });
+  const run = spawnSync(process.execPath, [cli, 'exec', workflow], { encoding: 'utf8', timeout: 20000, cwd: fake.dir, env: cliEnv(fake) });
   assert.equal(run.status, 0, `stderr: ${run.stderr}`);
   assert.equal(run.stdout, 'cursor-ok\n');
   const log = await readFile(fake.log, 'utf8');
@@ -719,8 +719,8 @@ test('claude and codex model names are forwarded and JSON output is validated', 
   const codexFile = join(fake.dir, 'codex.xml');
   await writeFile(claudeFile, `<workflow><llm name="ask" model="claude/sonnet"><prompt>hello</prompt></llm></workflow>`);
   await writeFile(codexFile, `<workflow><llm name="ask" model="codex"><prompt>judge</prompt><output>{"type":"object","properties":{"decision":{"type":"string"}},"required":["decision"],"additionalProperties":false}</output></llm></workflow>`);
-  const claude = spawnSync(process.execPath, [cli, 'run', claudeFile], { encoding: 'utf8', timeout: 20000, cwd: fake.dir, env: cliEnv(fake) });
-  const codex = spawnSync(process.execPath, [cli, 'run', codexFile], { encoding: 'utf8', timeout: 20000, cwd: fake.dir, env: cliEnv(fake) });
+  const claude = spawnSync(process.execPath, [cli, 'exec', claudeFile], { encoding: 'utf8', timeout: 20000, cwd: fake.dir, env: cliEnv(fake) });
+  const codex = spawnSync(process.execPath, [cli, 'exec', codexFile], { encoding: 'utf8', timeout: 20000, cwd: fake.dir, env: cliEnv(fake) });
   assert.equal(claude.status, 0, `stderr: ${claude.stderr}`);
   assert.equal(claude.stdout, 'claude-ok\n');
   assert.equal(codex.status, 0, `stderr: ${codex.stderr}`);
@@ -744,7 +744,7 @@ test('an LLM schema reply retries only when retry is set', async () => {
   const retry = await fakeCliDir('json-retry');
   const retryFile = join(retry.dir, 'retry.xml');
   await writeFile(retryFile, `<workflow><llm name="ask" model="cursor" retry="2"><prompt>judge</prompt>${schema}</llm></workflow>`);
-  const retried = spawnSync(process.execPath, [cli, 'run', retryFile], { encoding: 'utf8', timeout: 20000, cwd: retry.dir, env: cliEnv(retry) });
+  const retried = spawnSync(process.execPath, [cli, 'exec', retryFile], { encoding: 'utf8', timeout: 20000, cwd: retry.dir, env: cliEnv(retry) });
   assert.equal(retried.status, 0, `stderr: ${retried.stderr}`);
   assert.match(retried.stderr, /retry 1/);
   assert.match(retried.stdout, /"decision": "yes"/);
@@ -752,7 +752,7 @@ test('an LLM schema reply retries only when retry is set', async () => {
 
   const plainFile = join(retry.dir, 'plain.xml');
   await writeFile(plainFile, `<workflow><llm name="ask" model="cursor"><prompt>judge</prompt>${schema}</llm></workflow>`);
-  const plain = spawnSync(process.execPath, [cli, 'run', plainFile], { encoding: 'utf8', timeout: 20000, cwd: retry.dir, env: cliEnv(retry) });
+  const plain = spawnSync(process.execPath, [cli, 'exec', plainFile], { encoding: 'utf8', timeout: 20000, cwd: retry.dir, env: cliEnv(retry) });
   assert.notEqual(plain.status, 0);
   assert.match(plain.stderr, /invalid JSON/);
   assert.doesNotMatch(plain.stderr, /retry 1/);
@@ -765,7 +765,7 @@ test('an LLM schema reply retries only when retry is set', async () => {
   const embedded = await fakeCliDir('json-embedded');
   const embeddedFile = join(embedded.dir, 'embedded.xml');
   await writeFile(embeddedFile, `<workflow><llm name="ask" model="cursor"><prompt>judge</prompt>${schema}</llm></workflow>`);
-  const once = spawnSync(process.execPath, [cli, 'run', embeddedFile], { encoding: 'utf8', timeout: 20000, cwd: embedded.dir, env: cliEnv(embedded) });
+  const once = spawnSync(process.execPath, [cli, 'exec', embeddedFile], { encoding: 'utf8', timeout: 20000, cwd: embedded.dir, env: cliEnv(embedded) });
   assert.equal(once.status, 0, `stderr: ${once.stderr}`);
   assert.doesNotMatch(once.stderr, /retry/);
   assert.equal((await usageEvents(embedded.dir)).length, 1);
@@ -775,7 +775,7 @@ test('a signed-out subscription CLI fails outside a terminal', async () => {
   const fake = await fakeCliDir('logged-out');
   const workflow = join(fake.dir, 'cursor.xml');
   await writeFile(workflow, `<workflow><llm name="ask" model="cursor"><prompt>hello</prompt></llm></workflow>`);
-  const run = spawnSync(process.execPath, [cli, 'run', workflow], { encoding: 'utf8', timeout: 20000, cwd: fake.dir, env: cliEnv(fake) });
+  const run = spawnSync(process.execPath, [cli, 'exec', workflow], { encoding: 'utf8', timeout: 20000, cwd: fake.dir, env: cliEnv(fake) });
   assert.notEqual(run.status, 0);
   assert.match(run.stderr, /not signed in/);
   assert.match(run.stderr, /agent login/);
@@ -791,7 +791,7 @@ test('a terminal run logs in and then continues', async () => {
   const run = spawnSync('python3', ['-c', `
 import os, pty, sys
 os.chdir(sys.argv[1])
-raise SystemExit(pty.spawn([sys.argv[2], sys.argv[3], "run", sys.argv[4]]) >> 8)
+raise SystemExit(pty.spawn([sys.argv[2], sys.argv[3], "exec", sys.argv[4]]) >> 8)
 `, fake.dir, process.execPath, cli, workflow], { encoding: 'utf8', timeout: 20000, env });
   assert.equal(run.status, 0, `stderr: ${run.stderr}\nstdout: ${run.stdout}`);
   assert.match(run.stdout, /cursor-ok/);
@@ -833,7 +833,7 @@ test('a step log records its scope and duration', async () => {
     <goto target="/after">false</goto>
     <code name="after">export default () => 1</code>
   </workflow>`);
-  const run = invoke('run', workflow, dir);
+  const run = invoke('exec', workflow, dir);
   assert.equal(run.status, 0, run.stderr);
   assert.equal(run.stdout, '1\n');
   const names = (await readdir(join(dir, '.workflow'))).filter((name) => name.endsWith('.log'));
@@ -883,13 +883,60 @@ console.log(JSON.stringify({ message, state: wf.getState('n', ['box']) ?? null }
   assert.equal(out.state, null);
 });
 
+test('alias records a workflow and run executes that workflow', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'orcell-alias-'));
+  await mkdir(join(dir, 'commands'));
+  const tool = join(dir, 'commands', 'check.xml');
+  await writeFile(tool, `<workflow><code name="see"><![CDATA[export default (wf) => wf.args().join("|") || "none"]]></code></workflow>`);
+  const target = join(dir, 'jobs.xml');
+  await writeFile(target, `<workflow><code name="job">export default () => 1</code></workflow>`);
+
+  const set = spawnSync(process.execPath, [cli, 'alias', 'check', 'commands/check.xml'], { encoding: 'utf8', cwd: dir });
+  assert.equal(set.status, 0, set.stderr);
+  assert.equal(set.stdout, 'Alias check: commands/check.xml\n');
+  assert.deepEqual(JSON.parse(await readFile(join(dir, 'orcell.commands.json'), 'utf8')), { check: 'commands/check.xml' });
+
+  const run = spawnSync(process.execPath, [cli, 'run', 'check', 'jobs.xml', '--limit', '2'], { encoding: 'utf8', cwd: dir });
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stdout, 'jobs.xml|--limit|2\n');
+  const bare = spawnSync(process.execPath, [cli, 'run', 'check'], { encoding: 'utf8', cwd: dir });
+  assert.equal(bare.status, 0, bare.stderr);
+  assert.equal(bare.stdout, 'none\n');
+
+  const badName = spawnSync(process.execPath, [cli, 'alias', 'a/b', tool], { encoding: 'utf8', cwd: dir });
+  assert.equal(badName.status, 2);
+  assert.deepEqual(JSON.parse(await readFile(join(dir, 'orcell.commands.json'), 'utf8')), { check: 'commands/check.xml' });
+
+  const missing = spawnSync(process.execPath, [cli, 'alias', 'gone', join(dir, 'missing.xml')], { encoding: 'utf8', cwd: dir });
+  assert.equal(missing.status, 1);
+  assert.deepEqual(JSON.parse(await readFile(join(dir, 'orcell.commands.json'), 'utf8')), { check: 'commands/check.xml' });
+
+  const outside = await mkdtemp(join(tmpdir(), 'orcell-alias-outside-'));
+  const outsideTool = join(outside, 'tool.xml');
+  await writeFile(outsideTool, `<workflow><code name="see">export default () => "out"</code></workflow>`);
+  const external = spawnSync(process.execPath, [cli, 'alias', 'out', outsideTool], { encoding: 'utf8', cwd: dir });
+  assert.equal(external.status, 0, external.stderr);
+  const saved = JSON.parse(await readFile(join(dir, 'orcell.commands.json'), 'utf8'));
+  assert.equal(saved.out, outsideTool);
+  const externalRun = spawnSync(process.execPath, [cli, 'run', 'out', 'jobs.xml'], { encoding: 'utf8', cwd: dir });
+  assert.equal(externalRun.status, 0, externalRun.stderr);
+  assert.equal(externalRun.stdout, 'out\n');
+
+  assert.equal(spawnSync(process.execPath, [cli, 'run', 'missing', target], { encoding: 'utf8', cwd: dir }).status, 2);
+
+  await writeFile(join(dir, 'orcell.commands.json'), '{');
+  const broken = spawnSync(process.execPath, [cli, 'run', 'check', target], { encoding: 'utf8', cwd: dir });
+  assert.equal(broken.status, 1);
+  assert.match(broken.stderr, /not valid JSON/);
+});
+
 test('an AI Gateway model still requires its API key', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'orcell-test-'));
   const workflow = join(dir, 'gateway.xml');
   await writeFile(workflow, `<workflow><llm name="ask" model="openai/gpt-4.1-mini"><prompt>hello</prompt></llm></workflow>`);
   const env = { ...process.env };
   delete env.AI_GATEWAY_API_KEY;
-  const run = spawnSync(process.execPath, [cli, 'run', workflow], { encoding: 'utf8', timeout: 20000, cwd: dir, env });
+  const run = spawnSync(process.execPath, [cli, 'exec', workflow], { encoding: 'utf8', timeout: 20000, cwd: dir, env });
   assert.notEqual(run.status, 0);
   assert.match(run.stderr, /Missing API key environment variable: AI_GATEWAY_API_KEY/);
 });

@@ -6,7 +6,7 @@
       "request": "launch",
       "name": "Run Orcell Example",
       "program": "${workspaceFolder}/dist/cli.js",
-      "args": ["run", "${workspaceFolder}/examples/hello.xml"],
+      "args": ["exec", "${workspaceFolder}/examples/hello.xml"],
       "cwd": "${workspaceFolder}",
       "preLaunchTask": "orcell: build",
       "console": "integratedTerminal"

@@ -9,7 +9,7 @@
   <code name="show-usage"><![CDATA[
 export default function (wf) {
   if (wf.input("resume")) return wf.input("resume");
-  return "orcell run examples/jobs.xml --resume ./resume.pdf [--max-jobs 8] [--limit-score 80]";
+  return "orcell exec examples/jobs.xml --resume ./resume.pdf [--max-jobs 8] [--limit-score 80]";
 }
   ]]></code>
   <exit stop="all"><![CDATA[!wf.input("resume")]]></exit>

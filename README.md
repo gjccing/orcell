@@ -1,6 +1,6 @@
 # Orcell
 
-XML-defined workflows made of independent **Code Cells** and **LLM Cells**. TypeScript CLI, v0.1.0.
+XML-defined workflows made of independent **Code Cells** and **LLM Cells**. TypeScript CLI, v0.0.0.
 
 ## Requirements
 
@@ -16,19 +16,23 @@ npm run build
 npm link
 
 orcell validate examples/hello.xml
-orcell run examples/hello.xml
+orcell exec examples/hello.xml
 ```
 
-Run without global CLI linking: `node dist/cli.js run examples/hello.xml`.
+Run without global CLI linking: `node dist/cli.js exec examples/hello.xml`.
 
-### Exactly two commands
+### Commands
 
 | Command | Meaning |
 | --- | --- |
 | `orcell validate path/to/workflow.xml` | XML syntax + `schemas/workflow.xsd` validation; no execution |
-| `orcell run path/to/workflow.xml [arg...]` | Validate, then execute. Each scope runs its `<input>` steps first. A `<goto>` can continue at an earlier cell |
+| `orcell exec path/to/workflow.xml [arg...]` | Validate, then execute. Each scope runs its `<input>` steps first. A `<goto>` can continue at an earlier cell |
+| `orcell alias <name> path/to/workflow.xml` | Record `name` in `orcell.commands.json` in the current directory. The workflow is validated first |
+| `orcell run <name> [arg...]` | Execute the workflow recorded for `name`. Arguments after the name are passed through as `wf.arg` |
 
-CLI usage errors return exit code 2; validation/execution errors return 1; success returns 0. `validate` prints `Valid XML/XSD:` and the absolute path. `run` streams cell output, then writes the last cell return: a string as text, any other value as JSON. A last return of `undefined` adds no final line. Validation rejects a `<goto>` whose target does not resolve to a code or LLM cell.
+`orcell run check examples/jobs.xml extra` is `orcell exec commands/check.xml examples/jobs.xml extra` when `check` is recorded as `commands/check.xml`. Those arguments stay as written. The recorded workflow decides what they mean. A name is one token: it cannot contain `/` or whitespace, and it cannot be `.` or `..`. A path inside the current directory is stored relative to `orcell.commands.json`. A path outside it is stored absolute. Recording the same name again replaces that entry.
+
+CLI usage errors return exit code 2; validation/execution errors return 1; success returns 0. `validate` prints `Valid XML/XSD:` and the absolute path. `alias` prints `Alias <name>:` and the stored path. `exec` and `run` stream cell output, then write the last cell return: a string as text, any other value as JSON. A last return of `undefined` adds no final line. Validation rejects a `<goto>` whose target does not resolve to a code or LLM cell.
 
 ## Examples
 
@@ -47,23 +51,23 @@ To run the LLM example through Vercel AI Gateway:
 
 ```bash
 export AI_GATEWAY_API_KEY='your-key'
-orcell run examples/llm.xml
+orcell exec examples/llm.xml
 ```
 
 `model` selects the backend. `cursor`, `claude`, and `codex` call that subscription CLI (`agent`, `claude`, or `codex`). A slash form such as `cursor/composer-2` selects a model. These cells leave `key`, `temperature`, `max-output-tokens`, and `reasoning-effort` unused. If the CLI is not signed in and the run is attached to a terminal, Orcell starts that CLI's own login and continues after it succeeds. The Cursor Agent workspace is the directory where `orcell` was started. Any other `provider/model` calls AI Gateway. `key` is the environment variable that holds the API key; a `env:` prefix is removed, and an omitted `key` reads `AI_GATEWAY_API_KEY`. `temperature` runs from 0 through 2 and is sent only to AI Gateway, as are `max-output-tokens` and `reasoning-effort`. Each LLM call stops after 120 seconds. After each call, the run log records a `usage` event with `attempt`, `inputTokens`, `outputTokens`, and `totalTokens`, plus `cachedInputTokens` or `reasoningTokens` when that backend reports them. A cell with `<output>` accepts a JSON value in prose or a markdown fence. `retry` is a positive integer. `retry="2"` calls the model up to two more times when the reply still does not match the schema or the call fails. Omit `retry` and the cell stops after one call. A missing API key, a signed-out CLI, or a login that does not finish stops the cell on that attempt.
 
 ```bash
-orcell run examples/cursor.xml
-orcell run examples/codex.xml
-orcell run examples/goto.xml
-orcell run examples/expression.xml
+orcell exec examples/cursor.xml
+orcell exec examples/codex.xml
+orcell exec examples/goto.xml
+orcell exec examples/expression.xml
 ```
 
 `examples/jobs.xml` reads `--resume`, `--max-jobs`, and `--limit-score` from the arguments after the workflow file. `<input>` binds those flags. `--max-jobs` and `--limit-score` are optional and default to 8 and 80. The resume may be a PDF or a text file. Pass an absolute path: the cell that reads it runs with the environment cache as its working directory. Code reads https://gethnjobs.com/, and an LLM extracts that many cards from the page text. Nested scopes, relative return paths, `<exit>`, and `<goto target>` carry each card through the loop. `wf.getReturns("/count-visited-jobs").length` is how many cards have been visited. The resume, job, and score cells set `retry="2"`.
 
 ```bash
-orcell run examples/jobs.xml --resume /path/to/resume.pdf
-orcell run examples/jobs.xml --resume /path/to/resume.pdf --max-jobs 8 --limit-score 80
+orcell exec examples/jobs.xml --resume /path/to/resume.pdf
+orcell exec examples/jobs.xml --resume /path/to/resume.pdf --max-jobs 8 --limit-score 80
 ```
 
 ## JavaScript / TypeScript loader layout
@@ -74,7 +78,7 @@ orcell run examples/jobs.xml --resume /path/to/resume.pdf --max-jobs 8 --limit-s
 - `src/loaders/ts.ts` — TypeScript transpilation to ESM.
 - `src/loaders/environment.ts` — the workflow's Node.js environment and npm dependencies.
 
-Both languages use the same process worker. A code cell is an ES module and exports `default function (wf)`. A code cell stops after 120 seconds. The process is killed, and its pending context changes are not committed. No Docker and no other language runtimes in v0.1.0.
+Both languages use the same process worker. A code cell is an ES module and exports `default function (wf)`. A code cell stops after 120 seconds. The process is killed, and its pending context changes are not committed. No Docker and no other language runtimes in v0.0.0.
 
 The version after `@` is `major.minor.patch`. The XSD checks the language and that a version, when present, is nonempty; the loader requires `major.minor.patch`. Omit the version, or name the release that is already running Orcell, and that process is used. Any other release is downloaded from nodejs.org into `.workflow/runtimes/node/<version>/` on first use. The TypeScript compiler version is selected internally by the TypeScript loader and is not part of `env`. `dependencies` is a separate JSON object of npm package names to versions. A run prepares this environment before any step. A `<code>` cell does not set `env` or `dependencies`.
 
@@ -121,8 +125,10 @@ npm run build
 
 Detailed architecture and IPC: [docs/architecture.md](docs/architecture.md).
 
-## v0.1.0
+## v0.0.0
 
-v0.1.0 freezes the XSD, the two commands, `wf`, log events, and the environment rules.
+`orcell run <file>` is now `orcell exec <file>`. `orcell alias <name> <workflow.xml>` records a name in `orcell.commands.json`. `orcell run <name> [arg...]` executes that workflow and passes the arguments through.
+
+v0.1.0 froze the XSD, `wf`, log events, and the environment rules. Those stay as they are.
 
 Each step writes `cell-start` and `cell-end`. Both include `scope`: `/` at the workflow, and `/outer/inner` inside nested scopes. `cell-end` includes `duration`, the elapsed milliseconds. `at` remains an ISO timestamp.

@@ -3,6 +3,6 @@
   "tasks": [
     { "label": "orcell: build", "type": "shell", "command": "npm run build", "group": "build" },
     { "label": "orcell: test", "type": "shell", "command": "npm test", "group": "test" },
-    { "label": "orcell: run example", "type": "shell", "command": "npm run build && node dist/cli.js run examples/hello.xml" }
+    { "label": "orcell: run example", "type": "shell", "command": "npm run build && node dist/cli.js exec examples/hello.xml" }
   ]
 }
