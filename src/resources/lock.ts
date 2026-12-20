@@ -19,6 +19,15 @@ function alive(pid: number): boolean {
   }
 }
 
+async function exists(path: string): Promise<boolean> {
+  try {
+    await stat(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function readOwner(lockDir: string): Promise<LockOwner | undefined> {
   try {
     return JSON.parse(await readFile(join(lockDir, "owner.json"), "utf8")) as LockOwner;
@@ -27,12 +36,18 @@ async function readOwner(lockDir: string): Promise<LockOwner | undefined> {
   }
 }
 
+function sameOwner(left: LockOwner | undefined, right: LockOwner | undefined): boolean {
+  if (!left || !right) return left === right;
+  return left.pid === right.pid && left.token === right.token && left.at === right.at;
+}
+
+/** A missing lock is not stale. Stale means the directory exists and its owner is gone. */
 async function stale(lockDir: string): Promise<boolean> {
+  const info = await stat(lockDir).catch(() => undefined);
+  if (!info) return false;
   const owner = await readOwner(lockDir);
   if (owner && typeof owner.pid === "number" && alive(owner.pid)) return false;
   if (owner) return true;
-  const info = await stat(lockDir).catch(() => undefined);
-  if (!info) return true;
   return Date.now() - info.mtimeMs > OWNER_GRACE_MS;
 }
 
@@ -45,12 +60,13 @@ async function sleep(ms: number): Promise<void> {
  * The live lock directory is never renamed away and restored later.
  */
 async function reclaimStale(lockDir: string): Promise<void> {
-  if (!(await stale(lockDir))) return;
+  if (!(await exists(lockDir)) || !(await stale(lockDir))) return;
   const reclaimDir = `${lockDir}.reclaiming`;
   try {
     await mkdir(reclaimDir);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    if (!(await exists(reclaimDir))) return;
     if (await stale(reclaimDir)) {
       throw new Error(`Stale reclaim lock '${reclaimDir}' cannot be recovered safely`);
     }
@@ -58,9 +74,13 @@ async function reclaimStale(lockDir: string): Promise<void> {
   }
   try {
     await writeFile(join(reclaimDir, "owner.json"), JSON.stringify({ pid: process.pid, token: randomBytes(8).toString("hex"), at: Date.now() }));
-    if (!(await stale(lockDir))) return;
+    if (!(await exists(lockDir)) || !(await stale(lockDir))) return;
     const owner = await readOwner(lockDir);
     if (owner?.pid && alive(owner.pid)) return;
+    const current = await readOwner(lockDir);
+    if (!sameOwner(owner, current)) return;
+    if (current?.pid && alive(current.pid)) return;
+    if (!(await exists(lockDir)) || !(await stale(lockDir))) return;
     await rm(lockDir, { recursive: true, force: true });
   } finally {
     await rm(reclaimDir, { recursive: true, force: true });
@@ -69,7 +89,9 @@ async function reclaimStale(lockDir: string): Promise<void> {
 
 async function releaseIfOwned(lockDir: string, token: string): Promise<void> {
   const owner = await readOwner(lockDir);
-  if (owner?.pid === process.pid && owner.token === token) {
+  if (owner?.pid !== process.pid || owner.token !== token) return;
+  const current = await readOwner(lockDir);
+  if (current?.pid === process.pid && current.token === token) {
     await rm(lockDir, { recursive: true, force: true });
   }
 }
