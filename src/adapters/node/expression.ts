@@ -1,52 +1,23 @@
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
-import { access, mkdir, writeFile } from "node:fs/promises";
-import { delimiter, dirname, join } from "node:path";
+import { delimiter, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { selectLoader } from "../../loaders/select.js";
+import { artifactModulePath, expressionArtifact } from "../../builder/lookup.js";
+import type { BuildResult } from "../../builder/types.js";
 import type { PreparedEnvironment } from "../../resources/types.js";
 import type { WorkflowContext } from "../../runtime/context.js";
 import type { ExpressionEvaluator } from "../../runtime/executor.js";
 
-function sourceFor(lang: string, expr: string): string {
-  if (lang === "typescript") return `export default function (wf: any) {\n  return (${expr});\n}\n`;
-  return `export default function (wf) {\n  return (${expr});\n}\n`;
-}
-
-async function modulePath(environment: PreparedEnvironment, source: string, compiled: string): Promise<string> {
-  const hash = createHash("sha256").update(JSON.stringify({
-    source,
-    lang: environment.language,
-    compiler: environment.compiler,
-  })).digest("hex");
-  const filePath = join(environment.path, "cells", `${hash}.mjs`);
-  try {
-    await access(filePath);
-    return filePath;
-  } catch { /* compile into the expression environment */ }
-  await mkdir(dirname(filePath), { recursive: true });
-  await writeFile(filePath, compiled);
-  return filePath;
-}
-
-/** Run one expression line on the workflow's Node binary. `wf` can read context and cannot change it. */
-export async function evaluateExpressionLine(
-  expr: string,
+/** Run one already built expression artifact. `wf` can read context and cannot change it. */
+export async function evaluateExpressionArtifact(
+  expression: string,
   wf: WorkflowContext,
   environment: PreparedEnvironment,
+  build: BuildResult,
   scopes: readonly string[] = [],
 ): Promise<unknown> {
   if (!environment.executable) throw new Error("Expression environment has no Node.js binary");
-  const source = sourceFor(environment.language, expr);
-  let compiled: string;
-  try {
-    compiled = selectLoader(environment.language).compile(source, "expression");
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    const prefix = "Cell 'expression' failed to transpile: ";
-    throw new Error(message.startsWith(prefix) ? `Expression failed to transpile: ${message.slice(prefix.length)}` : message);
-  }
-  const filePath = await modulePath(environment, source, compiled);
+  const artifact = expressionArtifact(build, expression);
+  const filePath = artifactModulePath(environment, artifact);
   const worker = fileURLToPath(new URL("../../runners/expression-worker.js", import.meta.url));
   return new Promise((resolvePromise, reject) => {
     const env = environment.executable === process.execPath
@@ -83,9 +54,12 @@ export async function evaluateExpressionLine(
 }
 
 export class NodeExpressionEvaluator implements ExpressionEvaluator {
-  constructor(private readonly environment: PreparedEnvironment) {}
+  constructor(
+    private readonly environment: PreparedEnvironment,
+    private readonly build: BuildResult,
+  ) {}
 
   evaluate(expression: string, wf: WorkflowContext, scopes: readonly string[]): Promise<unknown> {
-    return evaluateExpressionLine(expression, wf, this.environment, scopes);
+    return evaluateExpressionArtifact(expression, wf, this.environment, this.build, scopes);
   }
 }

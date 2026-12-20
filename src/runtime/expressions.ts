@@ -1,6 +1,17 @@
 import type { WorkflowContext } from "./context.js";
 import type { ExpressionEvaluator } from "./executor.js";
 
+const PROMPT_EXPRESSION = /\{\{([\s\S]*?)\}\}/g;
+
+/** Shared `{{ }}` extraction for the builder and prompt interpolation. */
+export function extractPromptExpressions(prompt: string): string[] {
+  return [...prompt.matchAll(PROMPT_EXPRESSION)].map((match) => match[1].trim());
+}
+
+export function promptExpressionPattern(): RegExp {
+  return new RegExp(PROMPT_EXPRESSION.source, PROMPT_EXPRESSION.flags);
+}
+
 async function resolveExpression(
   expr: string,
   wf: WorkflowContext,
@@ -20,13 +31,16 @@ export async function interpolatePrompt(
   expressions: ExpressionEvaluator,
   scopes: readonly string[] = [],
 ): Promise<string> {
-  const pattern = /\{\{([\s\S]*?)\}\}/g;
+  const extracted = extractPromptExpressions(prompt);
+  const pattern = promptExpressionPattern();
   let result = "";
   let last = 0;
+  let cursor = 0;
   for (const match of prompt.matchAll(pattern)) {
     const index = match.index ?? 0;
     result += prompt.slice(last, index);
-    result += await resolveExpression(match[1].trim(), wf, expressions, scopes);
+    result += await resolveExpression(extracted[cursor] ?? match[1].trim(), wf, expressions, scopes);
+    cursor += 1;
     last = index + match[0].length;
   }
   return result + prompt.slice(last);

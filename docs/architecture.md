@@ -13,17 +13,18 @@ CLI
         └─ Semantic Validation (names, paths, scopes, goto targets)
            └─ Resource Resolver → Resource Requirements
               └─ Environment Manager → Prepared Environment
-                 └─ Orchestrator (temporary linear schedule over the hierarchical model)
-                    └─ Runtime Library
-                       ├─ Workflow Context (per run)
-                       ├─ Step Invocation (registry, retry, output validation, state commit)
-                       ├─ ExpressionEvaluator (injected; current host is the Node adapter)
-                       ├─ Code Executor (fresh child process per invocation)
-                       │  ├─ stdin: context snapshot
-                       │  ├─ stdout/stderr: user output and errors
-                       │  └─ fd 3: return + state changes + context access events
-                       ├─ LLM Executor (subscription CLI, or Vercel AI Gateway)
-                       └─ <cwd>/.workflow/<timestamp>-<id>.log (JSON Lines)
+                 └─ Workflow Builder → Build Result
+                    └─ Orchestrator (temporary linear schedule over the hierarchical model)
+                       └─ Runtime Library
+                          ├─ Workflow Context (per run)
+                          ├─ Step Invocation (registry, retry, output validation, state commit)
+                          ├─ ExpressionEvaluator (injected; current host is the Node adapter)
+                          ├─ Code Executor (fresh child process per invocation)
+                          │  ├─ stdin: context snapshot
+                          │  ├─ stdout/stderr: user output and errors
+                          │  └─ fd 3: return + state changes + context access events
+                          ├─ LLM Executor (subscription CLI, or Vercel AI Gateway)
+                          └─ <cwd>/.workflow/<timestamp>-<id>.log (JSON Lines)
 ```
 
 ## Workflow Model
@@ -34,13 +35,25 @@ Named nodes keep the existing scope path and node name. A step inside nested sco
 
 The parser preserves workflow and scope hierarchy and document order. It does not flatten scopes into a cell list. XML structure validation checks the XSD only. Semantic validation then checks path-segment names, scope relationships, goto target resolution through `src/runtime/path.ts`, and model consistency. `schemas/workflow.xsd` remains the external language specification.
 
-The current orchestrator still walks a temporary linear schedule so input-first order, goto, and exit keep their existing behavior. That schedule is not the workflow model. A later compiler stage will replace this orchestrator. Every `Step` is invoked through the runtime library.
+The current orchestrator still walks a temporary linear schedule so input-first order, goto, and exit keep their existing behavior. That schedule is not the workflow model. After the environment is prepared, the workflow builder compiles every code cell and every expression into artifacts. A later code generator will replace this orchestrator. Every `Step` is invoked through the runtime library.
 
 ## Runtime Library
 
 `src/runtime` is the shared execution library for the current orchestrator and a future generated JavaScript program. It owns workflow context, scope state, inputs, returns, path resolution, expression evaluation, step invocation, output validation, retry, and logging. It does not parse XML, read a workflow file, or walk the workflow tree.
 
 The public surface is `Runtime`, `WorkflowContext`, `ExecutorRegistry`, `invokeStep`, `validateOutput`, path helpers, `interpolatePrompt`, and the `ExpressionEvaluator` contract. A `Runtime` session holds the context, logger, registry, and expression evaluator. `invokeStep` resolves `step.executor`, runs the retry lifecycle, validates `step.output` when present, and only then commits state changes and records the return. `InvocationContext` carries workflow context, logger, scope, attempt, and the previous error. It does not carry a Node.js environment. Prompt interpolation evaluates `{{ }}` through `ExpressionEvaluator`. The runtime library does not provision a runtime, install dependencies, or import a language adapter.
+
+## Builder and artifacts
+
+`src/builder` walks the hierarchical workflow model, collects code cells and expressions, and asks a language-specific `ArtifactBuilder` to compile them. It does not parse XML, provision a runtime, install dependencies, schedule steps, call an LLM, execute a cell, or touch workflow context. Prompt `{{ }}` extraction lives in `src/runtime/expressions.ts` and is shared with interpolation. Expression values are still computed at runtime.
+
+An `Artifact` records id, kind (`code` or `expression`), language, format, environment identity, relative entry point, content hash, and compiler identity. LLM cells keep prompt, model, output contract, and retry policy on the workflow model; they do not get a fake module. The contract is not limited to JavaScript: a later language can emit a script or binary.
+
+Artifact identity hashes kind, source, language, compiler version, compiler options, build format version, and resolved environment identity. Cell name and scope are mapping keys, not cache keys. Artifacts live under the prepared environment so Node can still resolve `node_modules`. Unchanged cells reuse a valid cached artifact. A damaged or incomplete artifact is rebuilt. Concurrent builds take a per-artifact lock and publish with atomic writes.
+
+`BuildResult` is serializable: environment identity, artifacts, code-node mapping, and expression mapping, including nested scopes and unnamed control nodes. It does not contain a process, executor, or runtime instance. Workflow structure remains the workflow model.
+
+JavaScript is syntax-checked without executing the cell. TypeScript keeps the existing transpile-only behavior. A compile failure reports cell name, node identity, and source location, and the run stops before any cell executes. Executors look up built artifacts and do not compile. A missing artifact is an error.
 
 ## Executors
 
@@ -50,7 +63,7 @@ The code executor still launches a fresh worker process and returns pending stat
 
 ## Resources and environments
 
-A run follows this order: load the workflow, resolve resource requirements, prepare one environment, initialize the runtime, then execute. Resource resolution and environment materialization are separate.
+A run follows this order: load the workflow, resolve resource requirements, prepare one environment, build artifacts, initialize the runtime, then execute. Resource resolution and environment materialization are separate. `validate` still performs only the existing validation and does not prepare an environment or run the builder.
 
 `src/resources/resolver.ts` reads the workflow language, runtime version, and dependency declaration, selects a language adapter, and returns standardized `ResourceRequirements` plus a repeatable identity. It does not download a runtime, install dependencies, compile a cell, or start a process.
 
@@ -61,9 +74,9 @@ A run follows this order: load the workflow, resolve resource requirements, prep
 Two identities are kept apart:
 
 - Resource requirements identity hashes the adapter, resolved runtime, platform, architecture, and normalized dependency declarations. JavaScript and TypeScript omit language from this identity so they share a Node environment.
-- Resolved environment identity hashes the exact runtime version, platform, architecture, dependency-lock content hash, and install settings such as the package manager.
+- Resolved environment identity hashes the adapter, exact runtime version, platform, architecture, dependency-lock content hash, and install settings such as the package manager. Reuse recomputes that identity from the actual lock hash.
 
-The Node adapter locks direct and transitive packages in `package-lock.json`. The first install of a requirements identity runs `npm install` and stores that lock. Later installs of the same identity reuse the stored lock and run `npm ci`. An existing lock is never rewritten. A changed dependency declaration creates a new requirements identity. An environment with no dependencies skips npm.
+The Node adapter locks direct and transitive packages in `package-lock.json`. The adapter owns the lock filename and format; the environment manager stores, reuses, and verifies the lock content. The first install of a requirements identity runs `npm install` and stores that lock. Later installs of the same identity reuse the stored lock and run `npm ci`. An existing lock is never rewritten. A changed dependency declaration creates a new requirements identity. An environment with no dependencies skips npm. Ready records and stored locks are written atomically.
 
 Cache layout under the current directory:
 
@@ -74,18 +87,18 @@ Cache layout under the current directory:
 │   ├── package.json
 │   ├── package-lock.json
 │   ├── node_modules/
-│   └── cells/<code-sha256>.mjs
-├── dependency-locks/<requirements-identity>/package-lock.json
+│   └── artifacts/<artifact-id>.mjs
+├── dependency-locks/<requirements-identity>/<adapter-lock-file>
 ├── locks/<resource-name>/
 ├── staging/<requirements-identity>-<pid>-<nonce>/
 └── runtimes/node/<version>/
 ```
 
-A cross-process lock is an atomic `mkdir` of `.workflow/locks/<name>/` with an owner pid. Only one process prepares a given resource. Other processes wait and then reuse the published result. A lock whose owner is gone, or whose owner file never appeared, can be removed. Resources are built in a staging directory and published only after validation. An incomplete or damaged cache entry is not reused. A valid published environment is left in place while it is being reused. Node.js downloads still verify the official SHA-256 checksum before the runtime directory is published.
+A cross-process lock is an atomic `mkdir` of `.workflow/locks/<name>/` with an owner pid and token. Only one process prepares a given resource. Other processes wait and then reuse the published result. A stale lock is reclaimed by renaming it first, so two processes recovering the same dead lock cannot delete a newly acquired lock. Resources are built in a staging directory and published only after validation. An incomplete or damaged cache entry is not reused. A valid published environment is left in place while it is being reused. Node.js downloads use a private staging directory and still verify the official SHA-256 checksum before the runtime directory is published.
 
 - `<workflow env dependencies>` selects the one environment for every code cell and expression. `env` is `javascript` or `typescript`, optionally `language@major.minor.patch`. Omitted `env` means JavaScript on the Node running Orcell. `dependencies` is a JSON object of package names to versions, and omitted means none. A `<code>` cell does not set these.
-- Code compilation is cached separately by source, language, and compiler version. `compileCell` stays in the Node adapter until a later builder stage.
-- Dependencies resolve through the environment-local `node_modules`; compiled cell modules live **inside** that environment so Node ESM resolution works.
+- Code and expression compilation happens in the builder and is cached by artifact identity. Changing one cell rebuilds that artifact and leaves the environment install untouched.
+- Dependencies resolve through the environment-local `node_modules`; compiled artifacts live **inside** that environment so Node ESM resolution works.
 - The environment is cached, but the process is **not**. Every code cell and every expression launches a new Node child process whose working directory is that environment; module singletons are not reused. A relative file path inside a cell is resolved there. `.workflow` itself is created in the directory where `orcell` was started.
 - The version in `env` is the Node.js runtime for the workflow. The Node adapter requires `major.minor.patch`. The Node running Orcell is used when that version is omitted or names the same release; any other release is downloaded from nodejs.org into `.workflow/runtimes/node/<version>/` and used for the workflow and its `npm install`. The TypeScript compiler is fixed by the TypeScript loader.
 - Each `{{ }}` in a prompt, and each `<goto>`, `<exit>`, and `<input>` expression, runs in that environment as one JavaScript or TypeScript expression. Prompt, goto, exit, and input expressions can read `wf` and cannot change state. An `<input>` expression may return any value. A prompt expression that returns undefined fails the run.

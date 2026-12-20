@@ -78,7 +78,8 @@ orcell exec examples/jobs.xml --resume /path/to/resume.pdf --max-jobs 8 --limit-
 - `src/loaders/ts.ts` — TypeScript transpilation to ESM.
 - `src/resources/resolver.ts` — workflow language, runtime version, and dependency requirements.
 - `src/resources/manager.ts` — environment cache, lock, and prepared environment.
-- `src/adapters/node/` — Node.js runtime, npm install, cell compile, and expression execution.
+- `src/builder/` — workflow cell and expression artifacts.
+- `src/adapters/node/` — Node.js runtime, npm install, artifact compilation, and expression execution.
 
 Both languages use the same process worker. A code cell is an ES module and exports `default function (wf)`. A code cell stops after 120 seconds. The process is killed, and its pending context changes are not committed. No Docker and no other language runtimes in v0.0.0.
 
@@ -112,7 +113,7 @@ A workflow run stores environment and logs in the directory where `orcell` is ex
         ├── package-lock.json        # when npm dependencies exist
         ├── node_modules/           # when npm dependencies exist
         ├── .ready.json
-        └── cells/<code-sha256>.mjs
+        └── artifacts/<artifact-id>.mjs
 ```
 
 A workflow has one environment. It is reused when the Node.js version, platform, architecture, and normalized dependency specs match exactly. The first install stores `package-lock.json`; later installs of that same declaration reuse the lock with `npm ci`. JavaScript and TypeScript workflows can share that cache; TypeScript transpilation has its own code cache key. Each code cell and each expression still uses a fresh OS process, with that environment directory as its working directory. A relative file path inside a cell is resolved there.

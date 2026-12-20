@@ -45,6 +45,10 @@ class FakeAdapter {
     return { packageManager: 'fake' };
   }
 
+  lockFileName() {
+    return 'deps.lock';
+  }
+
   async provisionRuntime(requirements) {
     return {
       name: 'fake',
@@ -68,7 +72,7 @@ class FakeAdapter {
     if (Object.keys(requirements.dependencies).length > 0) {
       content = existingLock ?? `${JSON.stringify({ lockfileVersion: 1, name: requirements.identity })}\n`;
       if (this.rewriteLock && existingLock) content = `${existingLock}changed\n`;
-      await writeFile(join(environmentDir, 'package-lock.json'), content);
+      await writeFile(join(environmentDir, this.lockFileName()), content);
       await mkdir(join(environmentDir, 'node_modules'), { recursive: true });
     }
     return { content, hash: sha256(content) };
@@ -76,7 +80,7 @@ class FakeAdapter {
 
   async readLock(environmentDir, requirements) {
     if (Object.keys(requirements.dependencies).length === 0) return { content: '', hash: sha256('') };
-    const content = await readFile(join(environmentDir, 'package-lock.json'), 'utf8');
+    const content = await readFile(join(environmentDir, this.lockFileName()), 'utf8');
     return { content, hash: sha256(content) };
   }
 
@@ -84,7 +88,7 @@ class FakeAdapter {
     try {
       await access(join(environmentDir, 'package.json'));
       if (Object.keys(requirements.dependencies).length > 0) {
-        await access(join(environmentDir, 'package-lock.json'));
+        await access(join(environmentDir, this.lockFileName()));
         await access(join(environmentDir, 'node_modules'));
       }
       return true;
@@ -205,12 +209,12 @@ test('the same resource requirements reuse the existing dependency lock', async 
   const manager = managerFor(adapter, root);
   const requirements = fakeRequirements({ dependencies: { 'left-pad': '1.3.0' } });
   const first = await manager.prepare(requirements);
-  const lockPath = join(root, 'dependency-locks', requirements.identity, 'package-lock.json');
+  const lockPath = join(root, 'dependency-locks', requirements.identity, adapter.lockFileName());
   const original = await readFile(lockPath, 'utf8');
   await rm(join(first.path, 'node_modules'), { recursive: true, force: true });
   const rebuilt = await manager.prepare(requirements);
   assert.equal(await readFile(lockPath, 'utf8'), original);
-  assert.equal(await readFile(join(rebuilt.path, 'package-lock.json'), 'utf8'), original);
+  assert.equal(await readFile(join(rebuilt.path, adapter.lockFileName()), 'utf8'), original);
   assert.equal(adapter.installs, 2);
 
   adapter.rewriteLock = true;
@@ -261,6 +265,7 @@ test('concurrent processes preparing the same resource do not corrupt it', async
       normalizeDependencies() { return {}; }
       toolchain() { return {}; }
       installSettings() { return { packageManager: 'fake' }; }
+      lockFileName() { return 'deps.lock'; }
       async provisionRuntime(req) {
         return { name: 'fake', version: req.resolvedRuntime.slice(5), executable: process.execPath };
       }
@@ -269,18 +274,18 @@ test('concurrent processes preparing the same resource do not corrupt it', async
         await new Promise((resolve) => setTimeout(resolve, 250));
         await writeFile(join(environmentDir, 'package.json'), '{}\\n');
         const content = existingLock ?? JSON.stringify({ lockfileVersion: 1, name: req.identity }) + '\\n';
-        await writeFile(join(environmentDir, 'package-lock.json'), content);
+        await writeFile(join(environmentDir, 'deps.lock'), content);
         await mkdir(join(environmentDir, 'node_modules'), { recursive: true });
         return { content, hash: sha256(content) };
       }
       async readLock(environmentDir) {
-        const content = await readFile(join(environmentDir, 'package-lock.json'), 'utf8');
+        const content = await readFile(join(environmentDir, 'deps.lock'), 'utf8');
         return { content, hash: sha256(content) };
       }
       async validateEnvironment(environmentDir) {
         try {
           await access(join(environmentDir, 'package.json'));
-          await access(join(environmentDir, 'package-lock.json'));
+          await access(join(environmentDir, 'deps.lock'));
           await access(join(environmentDir, 'node_modules'));
           return true;
         } catch { return false; }
@@ -322,6 +327,48 @@ test('a failed resource preparation can be retried safely', async () => {
   const prepared = await manager.prepare(requirements);
   assert.equal(JSON.parse(await readFile(join(prepared.path, '.ready.json'), 'utf8')).requirementsIdentity, requirements.identity);
   assert.equal(adapter.installs, 2);
+});
+
+test('concurrent processes recovering a stale lock do not steal a new lock', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'orcell-stale-lock-'));
+  const root = join(dir, '.workflow');
+  const lockDir = join(root, 'locks', 'stale-resource');
+  const counter = join(dir, 'counter');
+  const busy = join(dir, 'busy');
+  await mkdir(lockDir, { recursive: true });
+  await writeFile(join(lockDir, 'owner.json'), JSON.stringify({ pid: 999999, token: 'dead', at: 1 }));
+  await writeFile(counter, '0');
+  const script = `
+    import { readFile, writeFile, access, rm } from 'node:fs/promises';
+    import { withResourceLock } from ${JSON.stringify(resolve('dist/resources/lock.js'))};
+    const lockDir = ${JSON.stringify(lockDir)};
+    const counter = ${JSON.stringify(counter)};
+    const busy = ${JSON.stringify(busy)};
+    await withResourceLock(lockDir, async () => {
+      try {
+        await access(busy);
+        throw new Error('overlapping lock holders');
+      } catch (error) {
+        if (error.message === 'overlapping lock holders') throw error;
+      }
+      await writeFile(busy, String(process.pid));
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      const current = Number(await readFile(counter, 'utf8'));
+      await writeFile(counter, String(current + 1));
+      await rm(busy, { force: true });
+    });
+  `;
+  const run = () => new Promise((resolvePromise, reject) => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8' });
+    let stderr = '';
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    child.on('close', (code) => {
+      if (code === 0) resolvePromise();
+      else reject(new Error(stderr));
+    });
+  });
+  await Promise.all([run(), run(), run()]);
+  assert.equal(await readFile(counter, 'utf8'), '3');
 });
 
 test('runtime library does not depend on a concrete environment loader', async () => {

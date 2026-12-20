@@ -1,6 +1,8 @@
 import { resolve } from "node:path";
 import { WorkflowContext } from "../runtime/context.js";
 import { RunLogger } from "../runtime/logger.js";
+import { NodeArtifactBuilder } from "../adapters/node/artifacts.js";
+import { buildWorkflow } from "../builder/builder.js";
 import { EnvironmentManager } from "../resources/manager.js";
 import { resolveResources } from "../resources/resolver.js";
 import { loadWorkflow } from "../xml/workflow.js";
@@ -81,7 +83,8 @@ export async function runWorkflow(path: string, commandArgs: readonly string[] =
   let result: unknown;
   try {
     const environment = await manager.prepare(requirements);
-    const runtime: Runtime = createDefaultRuntime(wf, environment, logger);
+    const build = await buildWorkflow(workflow, environment, new NodeArtifactBuilder(environment));
+    const runtime: Runtime = createDefaultRuntime(wf, environment, logger, build);
     await logger.write("run-start", {
       workflow: workflowPath,
       cells: steps.length,

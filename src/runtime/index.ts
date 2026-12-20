@@ -11,7 +11,7 @@ export {
   writableStateKey,
 } from "./path.js";
 export type { ResolvedState } from "./path.js";
-export { interpolatePrompt } from "./expressions.js";
+export { extractPromptExpressions, interpolatePrompt } from "./expressions.js";
 export { validateOutput, validateStepOutput } from "./output.js";
 export { ExecutorError, isRetryable } from "./errors.js";
 export { ExecutorRegistry } from "./registry.js";

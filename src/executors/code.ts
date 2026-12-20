@@ -2,7 +2,8 @@ import { spawn } from "node:child_process";
 import { delimiter, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Step } from "../core/types.js";
-import { compileCell } from "../adapters/node/compile.js";
+import { artifactModulePath, codeArtifact } from "../builder/lookup.js";
+import type { BuildResult } from "../builder/types.js";
 import type { PreparedEnvironment } from "../resources/types.js";
 import type { Executor, InvocationContext, InvocationResult } from "../runtime/executor.js";
 
@@ -20,6 +21,7 @@ export class CodeExecutor implements Executor {
 
   constructor(
     private readonly environment: PreparedEnvironment,
+    private readonly build: BuildResult,
     private readonly timeoutMs = CODE_TIMEOUT_MS,
   ) {}
 
@@ -32,7 +34,7 @@ export class CodeExecutor implements Executor {
   async execute(step: Step, context: InvocationContext): Promise<InvocationResult> {
     this.validate(step);
     const scopes = context.scopes;
-    const modulePath = await compileCell(step.content, step.name, this.environment);
+    const modulePath = artifactModulePath(this.environment, codeArtifact(this.build, step));
     await context.logger.write("environment", { cell: step.name, hash: this.environment.requirementsIdentity, path: this.environment.path });
     const worker = fileURLToPath(new URL("../runners/code-worker.js", import.meta.url));
 

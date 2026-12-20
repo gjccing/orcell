@@ -241,7 +241,9 @@ test('a single-line expression runs in the workflow environment', async () => {
   await writeFile(nodePath, `#!/bin/sh\necho invoked >> "${marker}"\nexec "${process.execPath}" "$@"\n`);
   await chmod(nodePath, 0o755);
   const script = `
+import { NodeArtifactBuilder } from ${JSON.stringify(resolve('dist/adapters/node/artifacts.js'))};
 import { NodeExpressionEvaluator } from ${JSON.stringify(resolve('dist/adapters/node/expression.js'))};
+import { buildWorkflow } from ${JSON.stringify(resolve('dist/builder/builder.js'))};
 import { EnvironmentManager } from ${JSON.stringify(resolve('dist/resources/manager.js'))};
 import { resolveResources } from ${JSON.stringify(resolve('dist/resources/resolver.js'))};
 import { WorkflowContext } from ${JSON.stringify(resolve('dist/runtime/context.js'))};
@@ -249,8 +251,38 @@ import { interpolatePrompt } from ${JSON.stringify(resolve('dist/runtime/express
 const manager = new EnvironmentManager();
 const js = await manager.prepare(resolveResources({ lang: 'javascript', version: ${JSON.stringify(version)} }));
 const ts = await manager.prepare(resolveResources({ lang: 'typescript' }));
-const jsExpr = new NodeExpressionEvaluator(js);
-const tsExpr = new NodeExpressionEvaluator(ts);
+const expressions = [
+  'wf.getState("n")',
+  'wf.getState("./n")',
+  'wf.getState("../n")',
+  'wf.getState("/n")',
+  'wf.getState("n") + 1',
+  'wf.getReturn("fetch").job',
+  'wf.getReturn("./fetch").job',
+  'wf.getReturn("../fetch").job',
+  'wf.getReturn("/resume/fetch").job',
+  'wf.arg(0)',
+  'wf.args().join(",")',
+  'wf.input("label")',
+];
+function workflowFor(lang, lines) {
+  return {
+    type: 'workflow',
+    identity: { path: '/', scopes: [], index: 0 },
+    lang,
+    mode: 'sequential',
+    nodes: lines.map((expression, index) => ({
+      type: 'input',
+      identity: { path: '/', scopes: [], name: 'e' + index, index },
+      name: 'e' + index,
+      expression,
+    })),
+  };
+}
+const jsBuild = await buildWorkflow(workflowFor('javascript', expressions), js, new NodeArtifactBuilder(js));
+const tsBuild = await buildWorkflow(workflowFor('typescript', ['(wf.getState("n") as number) + 1']), ts, new NodeArtifactBuilder(ts));
+const jsExpr = new NodeExpressionEvaluator(js, jsBuild);
+const tsExpr = new NodeExpressionEvaluator(ts, tsBuild);
 const wf = new WorkflowContext(['hello', 'world']);
 wf.setState('n', 9);
 wf.setState('n', 4, ['box']);
@@ -280,13 +312,13 @@ try {
   out.multiline = error.message;
 }
 try {
-  await interpolatePrompt('{{ ( }}', wf, jsExpr);
+  await buildWorkflow(workflowFor('javascript', ['(']), js, new NodeArtifactBuilder(js));
   out.syntax = 'ran';
 } catch (error) {
   out.syntax = error.message;
 }
 try {
-  await interpolatePrompt('{{ (wf.getState("n") as }}', wf, tsExpr);
+  await buildWorkflow(workflowFor('typescript', ['(wf.getState("n") as']), ts, new NodeArtifactBuilder(ts));
   out.transpile = 'ran';
 } catch (error) {
   out.transpile = error.message;
@@ -311,8 +343,7 @@ console.log(JSON.stringify(out));
   assert.equal(out.named, 'kept');
   assert.equal(out.typed, '10');
   assert.match(out.multiline, /single line/);
-  assert.match(out.syntax, /Expression failed \(exit=1/);
-  assert.match(run.stderr, /SyntaxError/);
+  assert.match(out.syntax, /syntax check|failed/i);
   assert.match(out.transpile, /Expression failed to transpile/);
   assert.match(await readFile(marker, 'utf8'), /invoked/);
 });
@@ -875,6 +906,8 @@ test('a step log records its scope and duration', async () => {
 test('a code cell stops at its timeout without committing state', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'orcell-timeout-'));
   const script = `
+import { NodeArtifactBuilder } from ${JSON.stringify(resolve('dist/adapters/node/artifacts.js'))};
+import { buildWorkflow } from ${JSON.stringify(resolve('dist/builder/builder.js'))};
 import { EnvironmentManager } from ${JSON.stringify(resolve('dist/resources/manager.js'))};
 import { resolveResources } from ${JSON.stringify(resolve('dist/resources/resolver.js'))};
 import { WorkflowContext } from ${JSON.stringify(resolve('dist/runtime/context.js'))};
@@ -883,22 +916,30 @@ import { ExecutorRegistry } from ${JSON.stringify(resolve('dist/runtime/registry
 import { Runtime } from ${JSON.stringify(resolve('dist/runtime/session.js'))};
 import { CodeExecutor } from ${JSON.stringify(resolve('dist/executors/code.js'))};
 const environment = await new EnvironmentManager().prepare(resolveResources({ lang: 'javascript' }));
+const hang = {
+  type: 'step',
+  identity: { path: '/box/hang', scopes: ['box'], name: 'hang', index: 0 },
+  name: 'hang',
+  executor: 'code',
+  content: 'export default function (wf) { wf.setState("n", 1); return new Promise(() => { setInterval(() => {}, 1000); }); }',
+  config: { executor: 'code' },
+  static: false,
+};
+const build = await buildWorkflow({
+  type: 'workflow',
+  identity: { path: '/', scopes: [], index: 0 },
+  lang: 'javascript',
+  mode: 'sequential',
+  nodes: [hang],
+}, environment, new NodeArtifactBuilder(environment));
 const wf = new WorkflowContext([]);
 const logger = new RunLogger();
 const registry = new ExecutorRegistry();
-registry.register(new CodeExecutor(environment, 200));
+registry.register(new CodeExecutor(environment, build, 200));
 const runtime = new Runtime(wf, logger, registry, { evaluate: async () => undefined });
 let message = '';
 try {
-  await runtime.invokeStep({
-    type: 'step',
-    identity: { path: '/box/hang', scopes: ['box'], name: 'hang', index: 0 },
-    name: 'hang',
-    executor: 'code',
-    content: 'export default function (wf) { wf.setState("n", 1); return new Promise(() => { setInterval(() => {}, 1000); }); }',
-    config: { executor: 'code' },
-    static: false,
-  });
+  await runtime.invokeStep(hang);
 } catch (error) {
   message = error.message;
 }

@@ -9,6 +9,8 @@ export interface LanguageAdapter {
   toolchain(language: string): Record<string, string>;
   /** Settings that affect how dependencies are installed, independent of source language. */
   installSettings(): Record<string, string>;
+  /** Filename of the dependency lock inside an environment and the lock store. */
+  lockFileName(): string;
   provisionRuntime(requirements: ResourceRequirements): Promise<ProvisionedRuntime>;
   installDependencies(
     requirements: ResourceRequirements,

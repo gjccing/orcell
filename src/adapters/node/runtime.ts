@@ -1,7 +1,6 @@
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { access, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { workflowDir } from "../../runtime/paths.js";
@@ -40,11 +39,11 @@ function executablePath(root: string): string {
 async function installNode(version: string, root: string): Promise<void> {
   const archive = nodeArchiveName(version);
   const base = `https://nodejs.org/dist/v${version}`;
-  const staging = `${root}.partial`;
-  const archivePath = join(tmpdir(), `orcell-${archive}`);
-  const sumsPath = `${archivePath}.sha`;
+  const work = `${root}.partial-${process.pid}-${randomBytes(6).toString("hex")}`;
+  const staging = join(work, "root");
+  const archivePath = join(work, archive);
+  const sumsPath = join(work, `${archive}.sha`);
   process.stderr.write(`Preparing Node.js ${version}\n`);
-  await rm(staging, { recursive: true, force: true });
   await mkdir(staging, { recursive: true });
   try {
     await downloadFile(`${base}/SHASUMS256.txt`, sumsPath);
@@ -58,11 +57,9 @@ async function installNode(version: string, root: string): Promise<void> {
     await rm(root, { recursive: true, force: true });
     await rename(staging, root);
   } catch (error) {
-    await rm(staging, { recursive: true, force: true });
     throw new Error(`Unable to provision Node.js ${version}: ${error instanceof Error ? error.message : String(error)}`);
   } finally {
-    await rm(archivePath, { force: true });
-    await rm(sumsPath, { force: true });
+    await rm(work, { recursive: true, force: true });
   }
 }
 

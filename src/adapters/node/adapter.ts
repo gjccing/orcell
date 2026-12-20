@@ -85,6 +85,10 @@ export class NodeAdapter implements LanguageAdapter {
     return { packageManager: "npm" };
   }
 
+  lockFileName(): string {
+    return "package-lock.json";
+  }
+
   async provisionRuntime(requirements: ResourceRequirements): Promise<ProvisionedRuntime> {
     const version = requirements.resolvedRuntime.slice(requirements.runtime.length + 1);
     return { name: "node", version, executable: await nodeExecutable(version, this.cacheRoot) };

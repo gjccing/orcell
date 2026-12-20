@@ -25,6 +25,7 @@ export function requirementsIdentity(input: {
 
 /** Identity of the locked environment after runtime and dependency resolution. */
 export function resolvedIdentity(input: {
+  adapter: string;
   runtimeVersion: string;
   platform: string;
   architecture: string;
