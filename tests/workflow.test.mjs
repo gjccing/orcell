@@ -4,7 +4,9 @@ import { chmod, mkdir, mkdtemp, readFile, writeFile, readdir } from 'node:fs/pro
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { EnvironmentLoader, normalizeDependencies, environmentDefinition, selectLoader } from '../dist/loaders/environment.js';
+import { NodeAdapter } from '../dist/adapters/node/adapter.js';
+import { selectLoader } from '../dist/loaders/select.js';
+import { resolveResources } from '../dist/resources/resolver.js';
 import { loadWorkflow } from '../dist/xml/workflow.js';
 import { parseLlmModel } from '../dist/runners/llm-model.js';
 import { tokenUsageFromClaude, tokenUsageFromCodexStdout, tokenUsageFromCursor, tokenUsageFromGateway } from '../dist/runners/token-usage.js';
@@ -17,18 +19,19 @@ function invoke(command, file, cwd = process.cwd()) {
 }
 
 test('normalizes dependency order and validates map syntax', () => {
-  const left = normalizeDependencies('{"z":"2","a":"1"}');
-  const right = normalizeDependencies('{"a":"1","z":"2"}');
+  const adapter = new NodeAdapter();
+  const left = adapter.normalizeDependencies('{"z":"2","a":"1"}');
+  const right = adapter.normalizeDependencies('{"a":"1","z":"2"}');
   assert.deepEqual(left, right);
-  assert.throws(() => normalizeDependencies('["not a map"]'));
-  assert.throws(() => normalizeDependencies('{"a":12}'));
+  assert.throws(() => adapter.normalizeDependencies('["not a map"]'));
+  assert.throws(() => adapter.normalizeDependencies('{"a":12}'));
 });
 
 test('only full language names are accepted by the loader', () => {
-  assert.equal(environmentDefinition('javascript').lang, 'javascript');
-  assert.equal(environmentDefinition('typescript').lang, 'typescript');
-  assert.throws(() => environmentDefinition('js'), /Unsupported language/);
-  assert.throws(() => environmentDefinition('ts'), /Unsupported language/);
+  assert.equal(resolveResources({ lang: 'javascript' }).language, 'javascript');
+  assert.equal(resolveResources({ lang: 'typescript' }).language, 'typescript');
+  assert.throws(() => resolveResources({ lang: 'js' }), /Unsupported language/);
+  assert.throws(() => resolveResources({ lang: 'ts' }), /Unsupported language/);
 });
 
 test('scope requires a name and flattens its cells', async () => {
@@ -179,12 +182,12 @@ test('XSD accepts nonempty version strings; Node.js loader validates them', asyn
     await writeFile(file, `<workflow env="javascript@${value}"><code name="x">${source}</code></workflow>`);
     assert.equal(invoke('validate', file).status, 0, `XSD should not reject version: ${value}`);
   }
-  assert.equal(environmentDefinition('typescript', process.versions.node).runtime, `node@${process.versions.node}`);
-  assert.equal(environmentDefinition('typescript').runtime, `node@${process.versions.node}`);
-  assert.equal(environmentDefinition('typescript', '20.11.1').runtime, 'node@20.11.1');
-  assert.throws(() => environmentDefinition('typescript', 'latest'), /invalid Node\.js version/);
-  assert.throws(() => environmentDefinition('typescript', '5.9'), /invalid Node\.js version/);
-  assert.throws(() => environmentDefinition('typescript', 'v5.9.3'), /invalid Node\.js version/);
+  assert.equal(resolveResources({ lang: 'typescript', version: process.versions.node }).resolvedRuntime, `node@${process.versions.node}`);
+  assert.equal(resolveResources({ lang: 'typescript' }).resolvedRuntime, `node@${process.versions.node}`);
+  assert.equal(resolveResources({ lang: 'typescript', version: '20.11.1' }).resolvedRuntime, 'node@20.11.1');
+  assert.throws(() => resolveResources({ lang: 'typescript', version: 'latest' }), /invalid Node\.js version/);
+  assert.throws(() => resolveResources({ lang: 'typescript', version: '5.9' }), /invalid Node\.js version/);
+  assert.throws(() => resolveResources({ lang: 'typescript', version: 'v5.9.3' }), /invalid Node\.js version/);
 });
 
 test('workflow lang and version select the expression environment', async () => {
@@ -195,13 +198,13 @@ test('workflow lang and version select the expression environment', async () => 
   await writeFile(rejected, `<workflow env="ts"><code name="x">export default () => 1</code></workflow>`);
   assert.equal(invoke('validate', accepted).status, 0);
   assert.notEqual(invoke('validate', rejected).status, 0);
-  const selected = environmentDefinition('typescript', '20.11.1', '{"lodash-es":"4.17.21"}');
-  assert.equal(selected.lang, 'typescript');
-  assert.equal(selected.runtime, 'node@20.11.1');
+  const selected = resolveResources({ lang: 'typescript', version: '20.11.1', dependencies: '{"lodash-es":"4.17.21"}' });
+  assert.equal(selected.language, 'typescript');
+  assert.equal(selected.resolvedRuntime, 'node@20.11.1');
   assert.deepEqual(selected.dependencies, { 'lodash-es': '4.17.21' });
-  assert.match(selected.compiler, /^typescript@/);
-  assert.equal(environmentDefinition('javascript').runtime, `node@${process.versions.node}`);
-  assert.throws(() => environmentDefinition('javascript', 'latest'), /Workflow has an invalid Node\.js version/);
+  assert.match(selected.toolchain.compiler, /^typescript@/);
+  assert.equal(resolveResources({ lang: 'javascript' }).resolvedRuntime, `node@${process.versions.node}`);
+  assert.throws(() => resolveResources({ lang: 'javascript', version: 'latest' }), /Workflow has an invalid Node\.js version/);
 
   const version = '99.0.1';
   const binDir = join(dir, '.workflow', 'runtimes', 'node', version, 'bin');
@@ -238,12 +241,16 @@ test('a single-line expression runs in the workflow environment', async () => {
   await writeFile(nodePath, `#!/bin/sh\necho invoked >> "${marker}"\nexec "${process.execPath}" "$@"\n`);
   await chmod(nodePath, 0o755);
   const script = `
-import { EnvironmentLoader, environmentDefinition } from ${JSON.stringify(resolve('dist/loaders/environment.js'))};
+import { NodeExpressionEvaluator } from ${JSON.stringify(resolve('dist/adapters/node/expression.js'))};
+import { EnvironmentManager } from ${JSON.stringify(resolve('dist/resources/manager.js'))};
+import { resolveResources } from ${JSON.stringify(resolve('dist/resources/resolver.js'))};
 import { WorkflowContext } from ${JSON.stringify(resolve('dist/runtime/context.js'))};
 import { interpolatePrompt } from ${JSON.stringify(resolve('dist/runtime/expressions.js'))};
-const loader = new EnvironmentLoader();
-const js = await loader.prepareDefinition(environmentDefinition('javascript', ${JSON.stringify(version)}));
-const ts = await loader.prepareDefinition(environmentDefinition('typescript'));
+const manager = new EnvironmentManager();
+const js = await manager.prepare(resolveResources({ lang: 'javascript', version: ${JSON.stringify(version)} }));
+const ts = await manager.prepare(resolveResources({ lang: 'typescript' }));
+const jsExpr = new NodeExpressionEvaluator(js);
+const tsExpr = new NodeExpressionEvaluator(ts);
 const wf = new WorkflowContext(['hello', 'world']);
 wf.setState('n', 9);
 wf.setState('n', 4, ['box']);
@@ -251,35 +258,35 @@ wf.recordReturn('/fetch', { job: 'engineer' });
 wf.recordReturn('/resume/fetch', { job: 'scoped' });
 wf.recordInput('label', 'kept');
 const out = {
-  lookup: await interpolatePrompt('{{ wf.getState("n") }}', wf, js),
-  child: await interpolatePrompt('{{ wf.getState("n") }}', wf, js, ['box']),
-  here: await interpolatePrompt('{{ wf.getState("./n") }}', wf, js, ['box']),
-  up: await interpolatePrompt('{{ wf.getState("../n") }}', wf, js, ['box']),
-  root: await interpolatePrompt('{{ wf.getState("/n") }}', wf, js, ['box']),
-  sum: await interpolatePrompt('sum {{ wf.getState("n") + 1 }}', wf, js),
-  label: await interpolatePrompt('{{ wf.getReturn("fetch").job }}', wf, js),
-  hereReturn: await interpolatePrompt('{{ wf.getReturn("./fetch").job }}', wf, js, ['resume']),
-  upReturn: await interpolatePrompt('{{ wf.getReturn("../fetch").job }}', wf, js, ['resume']),
-  scoped: await interpolatePrompt('{{ wf.getReturn("/resume/fetch").job }}', wf, js),
-  arg: await interpolatePrompt('{{ wf.arg(0) }}', wf, js),
-  args: await interpolatePrompt('{{ wf.args().join(",") }}', wf, js),
-  named: await interpolatePrompt('{{ wf.input("label") }}', wf, js),
-  typed: await interpolatePrompt('{{ (wf.getState("n") as number) + 1 }}', wf, ts),
+  lookup: await interpolatePrompt('{{ wf.getState("n") }}', wf, jsExpr),
+  child: await interpolatePrompt('{{ wf.getState("n") }}', wf, jsExpr, ['box']),
+  here: await interpolatePrompt('{{ wf.getState("./n") }}', wf, jsExpr, ['box']),
+  up: await interpolatePrompt('{{ wf.getState("../n") }}', wf, jsExpr, ['box']),
+  root: await interpolatePrompt('{{ wf.getState("/n") }}', wf, jsExpr, ['box']),
+  sum: await interpolatePrompt('sum {{ wf.getState("n") + 1 }}', wf, jsExpr),
+  label: await interpolatePrompt('{{ wf.getReturn("fetch").job }}', wf, jsExpr),
+  hereReturn: await interpolatePrompt('{{ wf.getReturn("./fetch").job }}', wf, jsExpr, ['resume']),
+  upReturn: await interpolatePrompt('{{ wf.getReturn("../fetch").job }}', wf, jsExpr, ['resume']),
+  scoped: await interpolatePrompt('{{ wf.getReturn("/resume/fetch").job }}', wf, jsExpr),
+  arg: await interpolatePrompt('{{ wf.arg(0) }}', wf, jsExpr),
+  args: await interpolatePrompt('{{ wf.args().join(",") }}', wf, jsExpr),
+  named: await interpolatePrompt('{{ wf.input("label") }}', wf, jsExpr),
+  typed: await interpolatePrompt('{{ (wf.getState("n") as number) + 1 }}', wf, tsExpr),
 };
 try {
-  await interpolatePrompt('{{ (\\n1 + 1) }}', wf, js);
+  await interpolatePrompt('{{ (\\n1 + 1) }}', wf, jsExpr);
   out.multiline = 'ran';
 } catch (error) {
   out.multiline = error.message;
 }
 try {
-  await interpolatePrompt('{{ ( }}', wf, js);
+  await interpolatePrompt('{{ ( }}', wf, jsExpr);
   out.syntax = 'ran';
 } catch (error) {
   out.syntax = error.message;
 }
 try {
-  await interpolatePrompt('{{ (wf.getState("n") as }}', wf, ts);
+  await interpolatePrompt('{{ (wf.getState("n") as }}', wf, tsExpr);
   out.transpile = 'ran';
 } catch (error) {
   out.transpile = error.message;
@@ -868,13 +875,14 @@ test('a step log records its scope and duration', async () => {
 test('a code cell stops at its timeout without committing state', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'orcell-timeout-'));
   const script = `
-import { EnvironmentLoader, environmentDefinition } from ${JSON.stringify(resolve('dist/loaders/environment.js'))};
+import { EnvironmentManager } from ${JSON.stringify(resolve('dist/resources/manager.js'))};
+import { resolveResources } from ${JSON.stringify(resolve('dist/resources/resolver.js'))};
 import { WorkflowContext } from ${JSON.stringify(resolve('dist/runtime/context.js'))};
 import { RunLogger } from ${JSON.stringify(resolve('dist/runtime/logger.js'))};
 import { ExecutorRegistry } from ${JSON.stringify(resolve('dist/runtime/registry.js'))};
 import { Runtime } from ${JSON.stringify(resolve('dist/runtime/session.js'))};
 import { CodeExecutor } from ${JSON.stringify(resolve('dist/executors/code.js'))};
-const environment = await new EnvironmentLoader().prepareDefinition(environmentDefinition('javascript'));
+const environment = await new EnvironmentManager().prepare(resolveResources({ lang: 'javascript' }));
 const wf = new WorkflowContext([]);
 const logger = new RunLogger();
 const registry = new ExecutorRegistry();

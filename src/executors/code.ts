@@ -2,7 +2,8 @@ import { spawn } from "node:child_process";
 import { delimiter, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Step } from "../core/types.js";
-import { compileCell, type PreparedEnvironment } from "../loaders/environment.js";
+import { compileCell } from "../adapters/node/compile.js";
+import type { PreparedEnvironment } from "../resources/types.js";
 import type { Executor, InvocationContext, InvocationResult } from "../runtime/executor.js";
 
 interface CodeResult {
@@ -32,15 +33,15 @@ export class CodeExecutor implements Executor {
     this.validate(step);
     const scopes = context.scopes;
     const modulePath = await compileCell(step.content, step.name, this.environment);
-    await context.logger.write("environment", { cell: step.name, hash: this.environment.hash, path: this.environment.path });
+    await context.logger.write("environment", { cell: step.name, hash: this.environment.requirementsIdentity, path: this.environment.path });
     const worker = fileURLToPath(new URL("../runners/code-worker.js", import.meta.url));
 
     const result = await new Promise<CodeResult>((resolvePromise, reject) => {
       const env: NodeJS.ProcessEnv = { ...process.env, ORCELL_CWD: process.cwd() };
-      if (this.environment.execPath !== process.execPath) {
-        env.PATH = `${dirname(this.environment.execPath)}${delimiter}${process.env.PATH ?? ""}`;
+      if (this.environment.executable !== process.execPath) {
+        env.PATH = `${dirname(this.environment.executable)}${delimiter}${process.env.PATH ?? ""}`;
       }
-      const child = spawn(this.environment.execPath, [worker, modulePath], {
+      const child = spawn(this.environment.executable, [worker, modulePath], {
         cwd: this.environment.path,
         stdio: ["pipe", "pipe", "pipe", "pipe"],
         env,

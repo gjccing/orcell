@@ -1,8 +1,7 @@
 import type { ExecutorConfig, LlmExecutorConfig, Step } from "../core/types.js";
-import type { PreparedEnvironment } from "../loaders/environment.js";
 import { interpolatePrompt } from "../runtime/expressions.js";
 import { ExecutorError } from "../runtime/errors.js";
-import type { Executor, InvocationContext, InvocationResult, RuntimeLogger } from "../runtime/executor.js";
+import type { Executor, ExpressionEvaluator, InvocationContext, InvocationResult, RuntimeLogger } from "../runtime/executor.js";
 import { parseLlmModel } from "../runners/llm-model.js";
 import { runSubscriptionCli } from "../runners/subscription-cli.js";
 import { tokenUsageFromGateway, type TokenUsage } from "../runners/token-usage.js";
@@ -114,7 +113,7 @@ async function runGateway(step: Step, context: InvocationContext, prompt: string
 export class LlmExecutor implements Executor {
   readonly kind = "llm";
 
-  constructor(private readonly environment: PreparedEnvironment) {}
+  constructor(private readonly expressions: ExpressionEvaluator) {}
 
   validate(step: Step): void {
     const config = llmConfig(step);
@@ -126,7 +125,7 @@ export class LlmExecutor implements Executor {
     const config = llmConfig(step);
     let prompt: string;
     try {
-      prompt = await interpolatePrompt(step.content, context.wf, this.environment, context.scopes);
+      prompt = await interpolatePrompt(step.content, context.wf, this.expressions, context.scopes);
     } catch (error) {
       throw new ExecutorError(error instanceof Error ? error.message : String(error), false);
     }

@@ -1,10 +1,11 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { access, mkdir, readFile, rm, writeFile, rename } from "node:fs/promises";
+import { access, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { workflowDir } from "../runtime/paths.js";
 import { promisify } from "node:util";
+import { workflowDir } from "../../runtime/paths.js";
+import { lockPath, withResourceLock } from "../../resources/lock.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -32,6 +33,10 @@ async function downloadFile(url: string, destination: string): Promise<void> {
   await writeFile(destination, Buffer.from(await response.arrayBuffer()));
 }
 
+function executablePath(root: string): string {
+  return join(root, process.platform === "win32" ? "node.exe" : "bin/node");
+}
+
 async function installNode(version: string, root: string): Promise<void> {
   const archive = nodeArchiveName(version);
   const base = `https://nodejs.org/dist/v${version}`;
@@ -48,6 +53,8 @@ async function installNode(version: string, root: string): Promise<void> {
     const actual = createHash("sha256").update(await readFile(archivePath)).digest("hex");
     if (actual !== expected) throw new Error(`Checksum mismatch for ${archive}`);
     await execFileAsync("tar", ["-xf", archivePath, "-C", staging, "--strip-components=1"]);
+    try { await access(executablePath(staging)); }
+    catch { throw new Error(`Node.js ${version} did not provide '${executablePath(staging)}'`); }
     await rm(root, { recursive: true, force: true });
     await rename(staging, root);
   } catch (error) {
@@ -59,15 +66,18 @@ async function installNode(version: string, root: string): Promise<void> {
   }
 }
 
-/** Node binary for a cell. An omitted version, or the version already running Orcell, uses this process. */
-export async function nodeExecutable(version: string | null): Promise<string> {
-  if (!version || version === process.versions.node) return process.execPath;
-  const root = resolve(workflowDir(), "runtimes", "node", version);
-  const executable = join(root, process.platform === "win32" ? "node.exe" : "bin/node");
+/** Node binary for a cell. The version already running Orcell uses this process. */
+export async function nodeExecutable(version: string, cacheRoot = workflowDir()): Promise<string> {
+  if (version === process.versions.node) return process.execPath;
+  const root = resolve(cacheRoot, "runtimes", "node", version);
+  const executable = executablePath(root);
   try { await access(executable); return executable; }
   catch { /* download the official build into the workflow cache */ }
-  await installNode(version, root);
-  try { await access(executable); }
-  catch { throw new Error(`Node.js ${version} did not provide '${executable}'`); }
-  return executable;
+  return withResourceLock(lockPath(cacheRoot, `runtime-node-${version}`), async () => {
+    try { await access(executable); return executable; }
+    catch { /* still missing after waiting for another process */ }
+    await installNode(version, root);
+    try { await access(executable); return executable; }
+    catch { throw new Error(`Node.js ${version} did not provide '${executable}'`); }
+  });
 }

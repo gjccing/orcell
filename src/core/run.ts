@@ -1,7 +1,8 @@
 import { resolve } from "node:path";
 import { WorkflowContext } from "../runtime/context.js";
 import { RunLogger } from "../runtime/logger.js";
-import { EnvironmentLoader, environmentDefinition } from "../loaders/environment.js";
+import { EnvironmentManager } from "../resources/manager.js";
+import { resolveResources } from "../resources/resolver.js";
 import { loadWorkflow } from "../xml/workflow.js";
 import { createDefaultRuntime } from "../executors/defaults.js";
 import { cellReturnPath, resolveReturnPath } from "../runtime/path.js";
@@ -73,22 +74,22 @@ export async function runWorkflow(path: string, commandArgs: readonly string[] =
   const workflowPath = resolve(path);
   const workflow = await loadWorkflow(workflowPath);
   const steps = scheduledWorkflow(workflow);
-  const definition = environmentDefinition(workflow.lang, workflow.version, workflow.dependencies);
+  const requirements = resolveResources(workflow);
   const wf = new WorkflowContext(commandArgs);
-  const loader = new EnvironmentLoader();
+  const manager = new EnvironmentManager();
   const logger = new RunLogger();
   let result: unknown;
   try {
-    const environment = await loader.prepareDefinition(definition);
+    const environment = await manager.prepare(requirements);
     const runtime: Runtime = createDefaultRuntime(wf, environment, logger);
     await logger.write("run-start", {
       workflow: workflowPath,
       cells: steps.length,
       environment: {
-        lang: environment.definition.lang,
-        version: environment.definition.version,
-        runtime: environment.definition.runtime,
-        hash: environment.hash,
+        lang: environment.language,
+        version: requirements.version,
+        runtime: `${environment.runtime}@${environment.runtimeVersion}`,
+        hash: environment.requirementsIdentity,
       },
     });
     const targets = new Map<string, number>();
