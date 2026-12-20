@@ -1,0 +1,652 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<workflow env="javascript" dependencies='{"prettier":"3.10.3"}'>
+  <description static="true">Rewrites the workflow file named by wf.arg(0). A relative path is resolved from the directory where orcell was started. Code, JSON, and prose wrap to the width left by their tag. Expressions stay on one line.</description>
+  <code name="fmt"><![CDATA[
+    import { readFile, writeFile } from "node:fs/promises";
+    import { existsSync } from "node:fs";
+    import { isAbsolute, resolve } from "node:path";
+    import * as prettier from "prettier";
+
+    const INDENT = "  ";
+    const LINE = 80;
+    const CDATA_OPEN = "<!" + "[CDATA[";
+    const CDATA_END = "]" + "]>";
+    const ATTR_ORDER = {
+      workflow: ["env", "dependencies"],
+      code: ["name", "static"],
+      llm: [
+        "name",
+        "model",
+        "key",
+        "temperature",
+        "max-output-tokens",
+        "reasoning-effort",
+        "retry",
+        "static",
+      ],
+      prompt: ["static"],
+      output: ["static"],
+      description: ["static"],
+      scope: ["name"],
+      goto: ["target"],
+      exit: ["stop"],
+      input: ["name", "static"],
+      "comment-start": ["id", "priority"],
+      "comment-end": ["id"],
+    };
+
+    function locate(file) {
+      if (isAbsolute(file)) return resolve(file);
+      const base = process.env.ORCELL_CWD;
+      if (!base)
+        throw new Error(
+          "fmt cannot see the directory where orcell was started",
+        );
+      const path = resolve(base, file);
+      if (!existsSync(path)) throw new Error(`Workflow not found: ${file}`);
+      return path;
+    }
+
+    function decode(text) {
+      return text.replace(/&(#x?[0-9a-fA-F]+|[a-zA-Z]+);/g, (entity, body) => {
+        const named = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
+        if (named[body]) return named[body];
+        if (body[0] !== "#") return entity;
+        const code =
+          body[1] === "x" || body[1] === "X"
+            ? parseInt(body.slice(2), 16)
+            : parseInt(body.slice(1), 10);
+        return Number.isFinite(code) ? String.fromCodePoint(code) : entity;
+      });
+    }
+
+    class Parser {
+      constructor(source) {
+        this.s = source.replace(/^\uFEFF/, "");
+        this.i = 0;
+      }
+
+      eof() {
+        return this.i >= this.s.length;
+      }
+      peek() {
+        return this.s[this.i];
+      }
+      starts(text) {
+        return this.s.startsWith(text, this.i);
+      }
+
+      expect(text) {
+        if (!this.starts(text))
+          throw new Error(`Expected ${text} at ${this.i}`);
+        this.i += text.length;
+      }
+
+      skipSpaces() {
+        while (!this.eof() && /[\t\n\r ]/.test(this.peek())) this.i += 1;
+      }
+
+      parseName() {
+        const match = /[:A-Za-z_][\w:.-]*/.exec(this.s.slice(this.i));
+        if (!match) throw new Error(`Expected a name at ${this.i}`);
+        this.i += match[0].length;
+        return match[0];
+      }
+
+      parseQuoted() {
+        const quote = this.peek();
+        if (quote !== '"' && quote !== "'")
+          throw new Error(`Expected a quoted attribute at ${this.i}`);
+        this.i += 1;
+        let value = "";
+        while (!this.eof() && this.peek() !== quote) {
+          if (this.peek() === "&") {
+            const end = this.s.indexOf(";", this.i);
+            if (end < 0) throw new Error(`Unfinished entity at ${this.i}`);
+            value += decode(this.s.slice(this.i, end + 1));
+            this.i = end + 1;
+          } else {
+            value += this.peek();
+            this.i += 1;
+          }
+        }
+        this.expect(quote);
+        return value;
+      }
+
+      parseAttributes() {
+        const attrs = [];
+        while (true) {
+          this.skipSpaces();
+          if (this.eof() || this.starts(">") || this.starts("/>")) break;
+          const name = this.parseName();
+          this.skipSpaces();
+          this.expect("=");
+          this.skipSpaces();
+          attrs.push([name, this.parseQuoted()]);
+        }
+        return attrs;
+      }
+
+      parseNodes(until) {
+        const nodes = [];
+        while (!this.eof() && !(until && until())) {
+          if (this.starts("<!" + "--")) nodes.push(this.parseComment());
+          else if (this.starts(CDATA_OPEN)) nodes.push(this.parseCdata());
+          else if (this.starts("</")) break;
+          else if (this.starts("<")) nodes.push(this.parseElement());
+          else nodes.push(this.parseText());
+        }
+        return nodes;
+      }
+
+      parseComment() {
+        this.expect("<!" + "--");
+        const end = this.s.indexOf("--" + ">", this.i);
+        if (end < 0) throw new Error(`Unfinished comment at ${this.i}`);
+        const text = this.s.slice(this.i, end);
+        this.i = end + 3;
+        return { type: "comment", text };
+      }
+
+      parseCdata() {
+        this.expect(CDATA_OPEN);
+        const end = this.s.indexOf(CDATA_END, this.i);
+        if (end < 0) throw new Error(`Unfinished CDATA at ${this.i}`);
+        const text = this.s.slice(this.i, end);
+        this.i = end + CDATA_END.length;
+        return { type: "cdata", text };
+      }
+
+      parseText() {
+        let text = "";
+        while (!this.eof() && this.peek() !== "<") {
+          if (this.peek() === "&") {
+            const end = this.s.indexOf(";", this.i);
+            if (end < 0) throw new Error(`Unfinished entity at ${this.i}`);
+            text += decode(this.s.slice(this.i, end + 1));
+            this.i = end + 1;
+          } else {
+            text += this.peek();
+            this.i += 1;
+          }
+        }
+        return { type: "text", text };
+      }
+
+      parseElement() {
+        this.expect("<");
+        const name = this.parseName();
+        const attrs = this.parseAttributes();
+        this.skipSpaces();
+        if (this.starts("/>")) {
+          this.expect("/>");
+          return { type: "element", name, attrs, children: [] };
+        }
+        this.expect(">");
+        const children = this.parseNodes(() => this.starts("</"));
+        this.expect("</");
+        const close = this.parseName();
+        if (close !== name) throw new Error(`<${name}> closed by </${close}>`);
+        this.skipSpaces();
+        this.expect(">");
+        return { type: "element", name, attrs, children };
+      }
+
+      parseDocument() {
+        const before = [];
+        let declaration = "";
+        while (!this.eof()) {
+          this.skipSpaces();
+          if (this.starts("<?")) {
+            const end = this.s.indexOf("?>", this.i);
+            if (end < 0) throw new Error(`Unfinished declaration at ${this.i}`);
+            declaration = this.s.slice(this.i, end + 2);
+            this.i = end + 2;
+            continue;
+          }
+          if (this.starts("<!" + "--")) {
+            before.push(this.parseComment());
+            continue;
+          }
+          break;
+        }
+        const root = this.parseElement();
+        const after = this.parseNodes();
+        return { declaration, before, root, after };
+      }
+    }
+
+    function attrLiteral(value) {
+      if (!value.includes('"')) return `"${value}"`;
+      if (!value.includes("'")) return `'${value}'`;
+      return `"${value.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;")}"`;
+    }
+
+    function orderedAttrs(name, attrs) {
+      const preferred = ATTR_ORDER[name] || [];
+      const values = new Map(attrs);
+      const omit = new Set();
+      if (values.get("static") === "false") omit.add("static");
+      if (values.get("stop") === "scope") omit.add("stop");
+      if (values.get("priority") === "medium") omit.add("priority");
+      const names = [];
+      for (const key of preferred)
+        if (values.has(key) && !omit.has(key)) names.push(key);
+      for (const [key] of attrs)
+        if (!names.includes(key) && !omit.has(key)) names.push(key);
+      return names.map((key) => `${key}=${attrLiteral(values.get(key))}`);
+    }
+
+    function cdata(text) {
+      return (
+        CDATA_OPEN +
+        text.split(CDATA_END).join(CDATA_END + CDATA_OPEN) +
+        CDATA_END
+      );
+    }
+
+    function encodeInline(text) {
+      if (text.includes("<") || text.includes("&") || text.includes(CDATA_END))
+        return cdata(text);
+      return text;
+    }
+
+    function executableText(element) {
+      let text = "";
+      for (const child of element.children) {
+        if (child.type === "text" || child.type === "cdata") text += child.text;
+      }
+      return text;
+    }
+
+    function hasStructure(element) {
+      return element.children.some(
+        (child) => child.type === "element" || child.type === "comment",
+      );
+    }
+
+    function dedent(text) {
+      const lines = text
+        .replace(/\r\n/g, "\n")
+        .replace(/\r/g, "\n")
+        .split("\n")
+        .map((line) =>
+          line
+            .replace(/^\t+/, (tabs) => INDENT.repeat(tabs.length))
+            .replace(/[ \t]+$/, ""),
+        );
+      while (lines.length && lines[0] === "") lines.shift();
+      while (lines.length && lines[lines.length - 1] === "") lines.pop();
+      const indents = lines
+        .filter((line) => line !== "")
+        .map((line) => line.match(/^[ ]*/)[0].length);
+      const min = indents.length ? Math.min(...indents) : 0;
+      const dedented = lines.map((line) =>
+        line === "" ? "" : line.slice(min).replace(/[ \t]+$/, ""),
+      );
+      const collapsed = [];
+      for (const line of dedented) {
+        if (line === "" && collapsed[collapsed.length - 1] === "") continue;
+        collapsed.push(line);
+      }
+      return collapsed;
+    }
+
+    function squeeze(text) {
+      return text.replace(/[ \t]{2,}/g, " ").trim();
+    }
+
+    function prettyJson(text) {
+      const trimmed = text.trim();
+      if (!trimmed) return null;
+      try {
+        return JSON.stringify(JSON.parse(trimmed), null, 2);
+      } catch {
+        return null;
+      }
+    }
+
+    function inlineElement(element) {
+      const attrs = orderedAttrs(element.name, element.attrs);
+      const open = `<${element.name}${attrs.length ? ` ${attrs.join(" ")}` : ""}`;
+      const children = trimOuter(element.children).filter(
+        (child) => !(child.type === "text" && child.text === ""),
+      );
+      if (!children.length) return `${open}/>`;
+      let inner = "";
+      for (const child of children) {
+        if (child.type === "text" || child.type === "cdata")
+          inner += encodeInline(child.text);
+        else if (child.type === "comment")
+          inner += `<!` + `--${child.text}--` + `>`;
+        else inner += inlineElement(child);
+      }
+      return `${open}>${inner}</${element.name}>`;
+    }
+
+    function trimOuter(children) {
+      const copy = children.map((child) => ({
+        ...child,
+        children: child.children?.map((nested) => ({ ...nested })),
+      }));
+      const textual = copy.filter(
+        (child) => child.type === "text" || child.type === "cdata",
+      );
+      const first = textual[0];
+      const last = textual[textual.length - 1];
+      if (first) first.text = first.text.replace(/^\s+/, "");
+      if (last) last.text = last.text.replace(/\s+$/, "");
+      return copy;
+    }
+
+    function oneLine(element) {
+      if (/[\r\n]/.test(executableText(element))) return false;
+      return element.children.every((child) => {
+        if (
+          child.type === "text" ||
+          child.type === "cdata" ||
+          child.type === "comment"
+        )
+          return !/[\r\n]/.test(child.text);
+        return oneLine(child);
+      });
+    }
+
+    function columnWidth(depth) {
+      return Math.max(40, LINE - (depth + 1) * INDENT.length);
+    }
+
+    function tagHead(name, attrs, depth, close) {
+      const pad = INDENT.repeat(depth);
+      const inner = INDENT.repeat(depth + 1);
+      const one = `${pad}<${name}${attrs.length ? ` ${attrs.join(" ")}` : ""}${close}`;
+      if (attrs.length <= 1 || one.length <= LINE) return one;
+      return `${pad}<${name}\n${attrs.map((attr) => `${inner}${attr}`).join("\n")}\n${pad}${close}`;
+    }
+
+    function printElement(element, depth) {
+      const pad = INDENT.repeat(depth);
+      const attrs = orderedAttrs(element.name, element.attrs);
+      const meaningful = element.children.filter(
+        (child) => !(child.type === "text" && child.text.trim() === ""),
+      );
+      if (!meaningful.length) return tagHead(element.name, attrs, depth, "/>");
+
+      const head = tagHead(element.name, attrs, depth, ">");
+      const textual =
+        element.name === "code" ||
+        element.name === "prompt" ||
+        element.name === "output" ||
+        element.name === "description" ||
+        element.name === "goto" ||
+        element.name === "exit" ||
+        element.name === "input" ||
+        element.name === "comment-end";
+      if (textual && !hasStructure(element))
+        return printTextBlock(element, depth, head);
+      if (textual && oneLine(element) && !head.includes("\n")) {
+        const inline = `${pad}${inlineElement(element)}`;
+        if (inline.length <= LINE) return inline;
+      }
+      if (textual) return printMixed(element, depth, head);
+
+      const inner = meaningful
+        .map((child) => printNode(child, depth + 1))
+        .filter(Boolean);
+      return `${head}\n${inner.join("\n")}\n${pad}</${element.name}>`;
+    }
+
+    function printTextBlock(element, depth, head) {
+      const pad = INDENT.repeat(depth);
+      const inner = INDENT.repeat(depth + 1);
+      const lines = dedent(executableText(element));
+      const end = `</${element.name}>`;
+      if (!lines.length) return `${head.slice(0, -1)}>${end}`;
+      const expression =
+        element.name === "goto" ||
+        element.name === "exit" ||
+        element.name === "input";
+      if (lines.length === 1 && !head.includes("\n")) {
+        const shown =
+          element.name === "description" || element.name === "comment-end"
+            ? squeeze(lines[0] ?? "")
+            : (lines[0] ?? "");
+        const inline = `${head.slice(0, -1)}>${encodeInline(shown)}${end}`;
+        if (expression || inline.length <= LINE) return inline;
+      }
+      const body = lines
+        .map((line) => (line.length ? inner + line : ""))
+        .join("\n");
+      return `${head}${cdata(`\n${body}\n${pad}`)}${end}`;
+    }
+
+    function printMixed(element, depth, head) {
+      const pad = INDENT.repeat(depth);
+      const inner = INDENT.repeat(depth + 1);
+      const chunks = [];
+      for (const child of trimOuter(element.children)) {
+        if (
+          (child.type === "text" || child.type === "cdata") &&
+          child.text.trim() === ""
+        )
+          continue;
+        if (child.type === "text" || child.type === "cdata") {
+          const lines = dedent(child.text).map((line) =>
+            line.length ? inner + line : "",
+          );
+          chunks.push(`${inner}${cdata(`\n${lines.join("\n")}\n${inner}`)}`);
+        } else {
+          const printed = printNode(child, depth + 1);
+          if (printed) chunks.push(printed);
+        }
+      }
+      return `${head}\n${chunks.join("\n")}\n${pad}</${element.name}>`;
+    }
+
+    function printNode(node, depth) {
+      const pad = INDENT.repeat(depth);
+      if (node.type === "comment") return `${pad}<!` + `--${node.text}--` + `>`;
+      if (node.type === "element") return printElement(node, depth);
+      if (!node.text.trim()) return "";
+      return pad + encodeInline(node.text.trim());
+    }
+
+    function attr(element, name) {
+      return element.attrs.find(([key]) => key === name)?.[1];
+    }
+
+    function workflowParser(root) {
+      const env = attr(root, "env") ?? "javascript";
+      return env.split("@")[0].trim() === "typescript" ? "typescript" : "babel";
+    }
+
+    function replaceText(element, text) {
+      const children = [];
+      let inserted = false;
+      for (const child of element.children) {
+        if (child.type === "text" || child.type === "cdata") {
+          if (!inserted) {
+            children.push({ type: "cdata", text });
+            inserted = true;
+          }
+        } else children.push(child);
+      }
+      if (!inserted) children.push({ type: "cdata", text });
+      element.children = children;
+    }
+
+    async function formatSource(source, parser, options, label) {
+      try {
+        return await prettier.format(source, {
+          parser,
+          tabWidth: 2,
+          ...options,
+        });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        throw new Error(`Cannot format ${label}: ${message}`);
+      }
+    }
+
+    async function formatCodeElement(element, parser, depth) {
+      const source = executableText(element).trim();
+      if (!source) return;
+      const name = attr(element, "name") || element.name;
+      const formatted = await formatSource(
+        source,
+        parser,
+        { printWidth: columnWidth(depth) },
+        `<code name="${name}">`,
+      );
+      replaceText(element, formatted.replace(/\s+$/, ""));
+    }
+
+    async function formatExpression(source, parser, label) {
+      const trimmed = source.trim();
+      if (!trimmed) return trimmed;
+      const formatted = await formatSource(
+        trimmed,
+        parser,
+        { printWidth: 10000, semi: false },
+        label,
+      );
+      return formatted.replace(/\s+/g, " ").trim().replace(/;$/, "");
+    }
+
+    async function formatExpressionElement(element, parser) {
+      const source = executableText(element);
+      if (!source.trim()) return;
+      const name =
+        attr(element, "name") || attr(element, "target") || element.name;
+      replaceText(
+        element,
+        await formatExpression(source, parser, `<${element.name} ${name}>`),
+      );
+    }
+
+    function wrapProse(text, width) {
+      const normalized = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n").trim();
+      if (!normalized) return "";
+      return normalized
+        .split(/\n[ \t]*\n/)
+        .map((paragraph) => wrapParagraph(paragraph, width))
+        .join("\n\n");
+    }
+
+    function wrapParagraph(paragraph, width) {
+      const flat = paragraph
+        .replace(/[ \t]*\n[ \t]*/g, " ")
+        .replace(/[ \t]{2,}/g, " ")
+        .trim();
+      const tokens = flat.match(/\{\{[\s\S]*?\}\}|\S+/g) ?? [];
+      const lines = [];
+      let line = "";
+      for (const token of tokens) {
+        if (!line) {
+          line = token;
+          continue;
+        }
+        if (line.length + 1 + token.length <= width) line += ` ${token}`;
+        else {
+          lines.push(line);
+          line = token;
+        }
+      }
+      if (line) lines.push(line);
+      return lines.join("\n");
+    }
+
+    function formatProseElement(element, depth) {
+      const source = executableText(element);
+      if (!source.trim()) return;
+      replaceText(element, wrapProse(source, columnWidth(depth)));
+    }
+
+    async function formatOutputElement(element, depth) {
+      const source = executableText(element).trim();
+      if (!source) return;
+      try {
+        const formatted = await prettier.format(source, {
+          parser: "json",
+          tabWidth: 2,
+          printWidth: columnWidth(depth),
+        });
+        replaceText(element, formatted.replace(/\s+$/, ""));
+      } catch {
+        const json = prettyJson(source);
+        if (json) replaceText(element, json);
+      }
+    }
+
+    async function formatPrompt(element, parser, depth) {
+      let source = executableText(element);
+      if (source.includes("{{")) {
+        const pattern = /\{\{([\s\S]*?)\}\}/g;
+        let result = "";
+        let last = 0;
+        for (const match of source.matchAll(pattern)) {
+          const index = match.index ?? 0;
+          result += source.slice(last, index);
+          result += `{{ ${await formatExpression(match[1], parser, "<prompt>")} }}`;
+          last = index + match[0].length;
+        }
+        source = result + source.slice(last);
+      }
+      if (!source.trim()) return;
+      replaceText(element, wrapProse(source, columnWidth(depth)));
+    }
+
+    async function formatTree(element, parser, depth) {
+      if (element.name === "code")
+        await formatCodeElement(element, parser, depth);
+      else if (
+        element.name === "goto" ||
+        element.name === "exit" ||
+        element.name === "input"
+      )
+        await formatExpressionElement(element, parser);
+      else if (element.name === "prompt")
+        await formatPrompt(element, parser, depth);
+      else if (element.name === "output")
+        await formatOutputElement(element, depth);
+      else if (element.name === "description" || element.name === "comment-end")
+        formatProseElement(element, depth);
+      for (const child of element.children) {
+        if (child.type === "element")
+          await formatTree(child, parser, depth + 1);
+      }
+    }
+
+    async function formatWorkflow(source) {
+      const document = new Parser(source).parseDocument();
+      await formatTree(document.root, workflowParser(document.root), 0);
+      const parts = [
+        document.declaration || `<?xml version="1.0" encoding="UTF-8"?>`,
+      ];
+      for (const node of document.before) {
+        const line = printNode(node, 0);
+        if (line) parts.push(line);
+      }
+      parts.push(printElement(document.root, 0));
+      for (const node of document.after) {
+        const line = printNode(node, 0);
+        if (line) parts.push(line);
+      }
+      return `${parts
+        .join("\n")
+        .split("\n")
+        .map((line) => line.replace(/[ \t]+$/, ""))
+        .join("\n")
+        .replace(/\n{3,}/g, "\n\n")}\n`;
+    }
+
+    export default async function (wf) {
+      const file = wf.arg(0);
+      if (!file) throw new Error("fmt requires a workflow path");
+      const path = locate(file);
+      const formatted = await formatWorkflow(await readFile(path, "utf8"));
+      await writeFile(path, formatted);
+    }
+  ]]></code>
+</workflow>

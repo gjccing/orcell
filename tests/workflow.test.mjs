@@ -930,6 +930,97 @@ test('alias records a workflow and run executes that workflow', async () => {
   assert.match(broken.stderr, /not valid JSON/);
 });
 
+test('fmt indents code with its tag and keeps the workflow runnable', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'orcell-fmt-'));
+  const fmt = resolve('examples/fmt.xml');
+  const source = join(dir, 'count.xml');
+  await writeFile(source, `<?xml version="1.0" encoding="UTF-8"?>
+<workflow env="javascript"><scope name="box"><code name="count"><![CDATA[
+export default function () {
+  return 2;
+}
+]]></code></scope></workflow>
+`);
+  const first = spawnSync(process.execPath, [cli, 'exec', fmt, source], { encoding: 'utf8', cwd: dir, timeout: 20000 });
+  assert.equal(first.status, 0, first.stderr);
+  assert.doesNotMatch(first.stdout, /<workflow/);
+  const formatted = await readFile(source, 'utf8');
+  assert.match(formatted, /<code name="count"><!\[CDATA\[\n {6}export default function \(\) \{\n {8}return 2;\n {6}\}\n {4}\]\]><\/code>/);
+  assert.doesNotMatch(formatted, /CDATA\[\nexport default/);
+  const second = spawnSync(process.execPath, [cli, 'exec', fmt, source], { encoding: 'utf8', cwd: dir, timeout: 20000 });
+  assert.equal(second.status, 0, second.stderr);
+  assert.equal(await readFile(source, 'utf8'), formatted);
+  assert.equal(invoke('validate', source, dir).status, 0);
+  const run = invoke('exec', source, dir);
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stdout, '2\n');
+
+  const relative = join(dir, 'rel.xml');
+  await writeFile(relative, `<workflow><code name="n">export default () => "kept"</code></workflow>`);
+  const fromCwd = spawnSync(process.execPath, [cli, 'exec', fmt, 'rel.xml'], {
+    encoding: 'utf8', cwd: dir, timeout: 20000, env: { ...process.env, PWD: '/tmp' },
+  });
+  assert.equal(fromCwd.status, 0, fromCwd.stderr);
+  const relText = await readFile(relative, 'utf8');
+  assert.match(relText, /<code name="n">export default \(\) => "kept";?<\/code>/);
+  assert.equal(invoke('exec', relative, dir).stdout, 'kept\n');
+
+  const spaced = join(dir, 'spaced.xml');
+  await writeFile(spaced, `<?xml version="1.0" encoding="UTF-8"?>
+<workflow>
+  <description static="true">hello    there</description>
+  <code name="pad"><![CDATA[
+export default function () {\t
+
+
+  return 2;\t
+}
+]]></code>
+</workflow>
+`);
+  const spacedRun = spawnSync(process.execPath, [cli, 'exec', fmt, spaced], { encoding: 'utf8', cwd: dir, timeout: 20000 });
+  assert.equal(spacedRun.status, 0, spacedRun.stderr);
+  const spacedText = await readFile(spaced, 'utf8');
+  assert.match(spacedText, /<description static="true">hello there<\/description>/);
+  assert.match(spacedText, / {4}export default function \(\) \{\n {6}return 2;\n/);
+  assert.doesNotMatch(spacedText, /CDATA\[\nexport default/);
+  assert.doesNotMatch(spacedText, /[ \t]+$/m);
+  assert.equal(invoke('exec', spaced, dir).stdout, '2\n');
+
+  const noted = join(dir, 'noted.xml');
+  await writeFile(noted, `<workflow>
+    <input name="label"><comment-start id="in"/>"kept"<comment-end id="in">not expression</comment-end></input>
+    <code name="after">export default (wf) => wf.input("label")</code>
+  </workflow>`);
+  const notedRun = spawnSync(process.execPath, [cli, 'exec', fmt, noted], { encoding: 'utf8', cwd: dir, timeout: 20000 });
+  assert.equal(notedRun.status, 0, notedRun.stderr);
+  assert.equal(invoke('validate', noted, dir).status, 0);
+  assert.equal(invoke('exec', noted, dir).stdout, 'kept\n');
+
+  const wide = join(dir, 'wide.xml');
+  await writeFile(wide, `<?xml version="1.0" encoding="UTF-8"?>
+<workflow>
+  <description static="true">one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty</description>
+  <llm name="judge" model="openai/gpt-4.1-mini" key="env:AI_GATEWAY_API_KEY" temperature="0.2" max-output-tokens="256">
+    <prompt>Return a JSON object with decision and reason. This sentence is deliberately long so the formatter wraps it beside the prompt tag. Job: {{ wf.getReturn("fetch").job }}</prompt>
+    <output>{"type":"object","properties":{"decision":{"type":"string"},"reason":{"type":"string"}},"required":["decision","reason"],"additionalProperties":false}</output>
+  </llm>
+</workflow>
+`);
+  const wideRun = spawnSync(process.execPath, [cli, 'exec', fmt, wide], { encoding: 'utf8', cwd: dir, timeout: 20000 });
+  assert.equal(wideRun.status, 0, wideRun.stderr);
+  const wideText = await readFile(wide, 'utf8');
+  assert.match(wideText, /<description static="true"><!\[CDATA\[\n {4}one two/);
+  assert.match(wideText, /<llm\n {4}name="judge"\n/);
+  assert.match(wideText, /<output><!\[CDATA\[\n {6}\{/);
+  assert.doesNotMatch(wideText, /\{\{[^}]*\n/);
+  assert.ok(wideText.split('\n').every((line) => line.length <= 80), wideText);
+  const wideAgain = spawnSync(process.execPath, [cli, 'exec', fmt, wide], { encoding: 'utf8', cwd: dir, timeout: 20000 });
+  assert.equal(wideAgain.status, 0, wideAgain.stderr);
+  assert.equal(await readFile(wide, 'utf8'), wideText);
+  assert.equal(invoke('validate', wide, dir).status, 0);
+});
+
 test('an AI Gateway model still requires its API key', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'orcell-test-'));
   const workflow = join(dir, 'gateway.xml');

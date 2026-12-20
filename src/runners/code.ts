@@ -27,9 +27,10 @@ export async function runCodeCell(
   const worker = fileURLToPath(new URL("./code-worker.js", import.meta.url));
 
   const result = await new Promise<CodeResult>((resolvePromise, reject) => {
-    const env = environment.execPath === process.execPath
-      ? process.env
-      : { ...process.env, PATH: `${dirname(environment.execPath)}${delimiter}${process.env.PATH ?? ""}` };
+    const env: NodeJS.ProcessEnv = { ...process.env, ORCELL_CWD: process.cwd() };
+    if (environment.execPath !== process.execPath) {
+      env.PATH = `${dirname(environment.execPath)}${delimiter}${process.env.PATH ?? ""}`;
+    }
     const child = spawn(environment.execPath, [worker, modulePath], {
       cwd: environment.path,
       stdio: ["pipe", "pipe", "pipe", "pipe"],
