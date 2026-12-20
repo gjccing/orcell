@@ -1,6 +1,8 @@
 import { readFile } from "node:fs/promises";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { atomicWrite } from "./resources/fs.js";
+import { lockPath, withResourceLock } from "./resources/lock.js";
+import { workflowDir } from "./runtime/paths.js";
 
 export const COMMANDS_FILE = "orcell.commands.json";
 
@@ -66,4 +68,15 @@ export async function writeCommands(commands: Record<string, string>): Promise<v
 export function commandPath(commands: Record<string, string>, name: string): string | undefined {
   if (!Object.hasOwn(commands, name)) return undefined;
   return commands[name];
+}
+
+/** Record one alias under a cross-process lock so concurrent updates are kept. */
+export async function recordAlias(name: string, file: string): Promise<string> {
+  const stored = storedWorkflowPath(file);
+  await withResourceLock(lockPath(workflowDir(), "alias-commands"), async () => {
+    const commands = await readCommands();
+    commands[name] = stored;
+    await writeCommands(commands);
+  });
+  return stored;
 }

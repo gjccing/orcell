@@ -199,6 +199,68 @@ test('cancellation cleans the worker', async () => {
   assert.equal(alive(pid), false);
 });
 
+test('direct execution verifies artifact presence, content hash, and environment identity', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'orcell-cli-artifact-'));
+  const marker = join(dir, 'ran');
+  const file = join(dir, 'hello.xml');
+  await writeFile(file, `<workflow><code name="n"><![CDATA[export default () => { process.getBuiltinModule("fs").writeFileSync(${JSON.stringify(marker)}, "ran"); return 7; }]]></code></workflow>`);
+  const built = invoke(['build', file], dir);
+  assert.equal(built.status, 0, built.stderr);
+  const program = built.stdout.trim();
+  const envRoot = join(dir, '.workflow', 'environments');
+  const envName = (await readdir(envRoot))[0];
+  const artifacts = join(envRoot, envName, 'artifacts');
+  const artifact = (await readdir(artifacts)).find((name) => name.endsWith('.mjs'));
+  const artifactPath = join(artifacts, artifact);
+  const original = await readFile(artifactPath, 'utf8');
+
+  const ok = spawnSync(process.execPath, [program], { encoding: 'utf8', cwd: dir, timeout: 20000 });
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.equal(ok.stdout, '7\n');
+  await rm(marker);
+
+  await rm(artifactPath);
+  const missing = spawnSync(process.execPath, [program], { encoding: 'utf8', cwd: dir, timeout: 20000 });
+  assert.notEqual(missing.status, 0);
+  assert.match(missing.stderr, /missing/);
+  assert.equal(await exists(marker), false);
+
+  await writeFile(artifactPath, `${original}\n// tampered\n`);
+  const tampered = spawnSync(process.execPath, [program], { encoding: 'utf8', cwd: dir, timeout: 20000 });
+  assert.notEqual(tampered.status, 0);
+  assert.match(tampered.stderr, /content hash/);
+  assert.equal(await exists(marker), false);
+
+  await writeFile(artifactPath, original);
+  const readyPath = join(envRoot, envName, '.ready.json');
+  const ready = JSON.parse(await readFile(readyPath, 'utf8'));
+  ready.resolvedIdentity = '0'.repeat(64);
+  await writeFile(readyPath, `${JSON.stringify(ready)}\n`);
+  const incompatible = spawnSync(process.execPath, [program], { encoding: 'utf8', cwd: dir, timeout: 20000 });
+  assert.notEqual(incompatible.status, 0);
+  assert.match(incompatible.stderr, /identity/);
+  assert.equal(await exists(marker), false);
+});
+
+test('concurrent alias processes keep every recorded name', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'orcell-cli-alias-race-'));
+  const names = ['one', 'two', 'three', 'four'];
+  for (const name of names) {
+    await writeFile(join(dir, `${name}.xml`), `<workflow><code name="n">export default () => "${name}"</code></workflow>`);
+  }
+  await Promise.all(names.map((name) => new Promise((resolvePromise, reject) => {
+    const child = spawn(process.execPath, [cli, 'alias', name, `${name}.xml`], { cwd: dir, stdio: 'ignore' });
+    child.on('error', reject);
+    child.on('close', (code) => {
+      if (code === 0) resolvePromise();
+      else reject(new Error(`alias ${name} exited ${code}`));
+    });
+  })));
+  const saved = JSON.parse(await readFile(join(dir, 'orcell.commands.json'), 'utf8'));
+  assert.deepEqual(Object.keys(saved).sort(), [...names].sort());
+  for (const name of names) assert.equal(saved[name], `${name}.xml`);
+});
+
 test('runWorkflow composes build and execute', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'orcell-cli-runwf-'));
   const file = join(dir, 'hello.xml');

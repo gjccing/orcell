@@ -1,5 +1,7 @@
+import { readFile } from "node:fs/promises";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import type { Step } from "../core/types.js";
+import { sha256 } from "../resources/identity.js";
 import type { PreparedEnvironment } from "../resources/types.js";
 import { nodeKey } from "./collect.js";
 import type { Artifact, ArtifactKind, BuildResult } from "./types.js";
@@ -44,4 +46,19 @@ export function artifactModulePath(environment: PreparedEnvironment, artifact: A
     throw new Error(`Artifact '${artifact.id}' entry point escapes the artifact root`);
   }
   return resolved;
+}
+
+/** Confirm an artifact path, environment identity, and content hash. Does not compile or rebuild. */
+export async function verifyArtifact(environment: PreparedEnvironment, artifact: Artifact): Promise<string> {
+  const path = artifactModulePath(environment, artifact);
+  let content: string;
+  try {
+    content = await readFile(path, "utf8");
+  } catch {
+    throw new Error(`Artifact '${artifact.id}' is missing at '${path}'`);
+  }
+  if (sha256(content) !== artifact.contentHash) {
+    throw new Error(`Artifact '${artifact.id}' content hash does not match`);
+  }
+  return path;
 }

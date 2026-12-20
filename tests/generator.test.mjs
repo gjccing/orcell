@@ -11,6 +11,7 @@ import { JavaScriptProgramGenerator } from '../dist/generator/javascript.js';
 import { EnvironmentManager } from '../dist/resources/manager.js';
 import { loadWorkflow } from '../dist/xml/workflow.js';
 import { resolveResources } from '../dist/resources/resolver.js';
+import { sha256 } from '../dist/resources/identity.js';
 
 const cli = resolve('dist/cli.js');
 
@@ -227,6 +228,46 @@ test('generated programs serialize special strings without changing data', async
   const checked = spawnSync(process.execPath, ['--check', programPath], { encoding: 'utf8' });
   assert.equal(checked.status, 0, checked.stderr);
   assert.match(program.source, /\\\\u2028|\\u2028/);
+});
+
+test('a valid program cache hit reuses stored source without regenerating or checking syntax', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'orcell-gen-hit-'));
+  const file = join(dir, 'flow.xml');
+  await writeFile(file, `<workflow><code name="a">export default () => 1</code></workflow>`);
+  const workflow = await loadWorkflow(file);
+  const { environment, build } = await prepared(dir, workflow);
+  const first = await loadOrGenerateProgram({
+    workflow, build, environment, workflowPath: file, version: null, cacheRoot: join(dir, '.workflow'),
+  });
+  const readyPath = `${first.path}.ready.json`;
+  const marked = `/* cache-hit-marker */\n${first.source}`;
+  await writeFile(first.path, marked);
+  const ready = JSON.parse(await readFile(readyPath, 'utf8'));
+  ready.hash = sha256(marked);
+  await writeFile(readyPath, `${JSON.stringify(ready)}\n`);
+  const reused = await loadOrGenerateProgram({
+    workflow, build, environment, workflowPath: file, version: null, cacheRoot: join(dir, '.workflow'),
+  });
+  assert.equal(reused.source, marked);
+  assert.match(await readFile(first.path, 'utf8'), /cache-hit-marker/);
+
+  const invalid = 'this is not valid javascript';
+  await writeFile(first.path, invalid);
+  ready.hash = sha256(invalid);
+  await writeFile(readyPath, `${JSON.stringify(ready)}\n`);
+  const unchecked = await loadOrGenerateProgram({
+    workflow, build, environment, workflowPath: file, version: null, cacheRoot: join(dir, '.workflow'),
+  });
+  assert.equal(unchecked.source, invalid);
+
+  await writeFile(first.path, `${invalid}\n`);
+  const rebuilt = await loadOrGenerateProgram({
+    workflow, build, environment, workflowPath: file, version: null, cacheRoot: join(dir, '.workflow'),
+  });
+  assert.notEqual(rebuilt.source, `${invalid}\n`);
+  assert.match(rebuilt.source, /runtime\.invokeStep/);
+  const checked = spawnSync(process.execPath, ['--check', rebuilt.path], { encoding: 'utf8' });
+  assert.equal(checked.status, 0, checked.stderr);
 });
 
 test('generated program source does not embed a workflow interpreter', async () => {

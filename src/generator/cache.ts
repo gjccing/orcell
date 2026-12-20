@@ -145,7 +145,6 @@ async function readValidProgram(
     if (!record.local || !sameBinding(record.local, binding)) return null;
     if (record.binding !== programBindingIdentity(binding)) return null;
     if (!Array.isArray(record.sourceMap)) return null;
-    await checkProgram(path);
     return { source, sourceMap: record.sourceMap };
   } catch {
     return null;
@@ -195,6 +194,7 @@ export async function loadOrGenerateProgram(input: {
     }
     const generated = new JavaScriptProgramGenerator().generate({ ...input, identity });
     await atomicWrite(path, generated.source);
+    await checkProgram(path);
     await atomicWrite(`${path}.ready.json`, `${JSON.stringify({
       identity,
       binding: bindingId,

@@ -1,8 +1,9 @@
-import { access } from "node:fs/promises";
+import { access, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createDefaultRuntime } from "../executors/defaults.js";
+import { verifyArtifact } from "../builder/lookup.js";
 import type { BuildResult } from "../builder/types.js";
-import type { PreparedEnvironment } from "../resources/types.js";
+import type { PreparedEnvironment, ReadyRecord } from "../resources/types.js";
 import { newRunId } from "../events/identity.js";
 import { JsonlEventSink } from "../events/jsonl.js";
 import { RunStateProjector, type RunSnapshot } from "../events/projector.js";
@@ -56,13 +57,26 @@ async function assertRunnable(payload: GeneratedRunPayload): Promise<void> {
   } catch {
     throw new Error(`Prepared environment '${payload.environment.path}' is missing`);
   }
-  for (const artifact of payload.build?.artifacts ?? []) {
-    const path = join(payload.environment.path, artifact.entryPoint);
-    try {
-      await access(path);
-    } catch {
-      throw new Error(`Artifact '${artifact.id}' is missing at '${path}'`);
-    }
+  let ready: ReadyRecord;
+  try {
+    ready = JSON.parse(await readFile(join(payload.environment.path, ".ready.json"), "utf8")) as ReadyRecord;
+  } catch {
+    throw new Error(`Prepared environment '${payload.environment.path}' is missing a ready record`);
+  }
+  if (ready.resolvedIdentity !== payload.environment.resolvedIdentity) {
+    throw new Error(`Prepared environment identity '${payload.environment.resolvedIdentity}' does not match ready record '${ready.resolvedIdentity}'`);
+  }
+  if (ready.requirementsIdentity !== payload.environment.requirementsIdentity) {
+    throw new Error(`Prepared environment requirements identity '${payload.environment.requirementsIdentity}' does not match ready record '${ready.requirementsIdentity}'`);
+  }
+  if (!payload.build || payload.build.environmentIdentity !== payload.environment.resolvedIdentity) {
+    throw new Error("Build result environment identity does not match the prepared environment");
+  }
+  if (!Array.isArray(payload.build.artifacts)) {
+    throw new Error("Generated program is missing artifact references");
+  }
+  for (const artifact of payload.build.artifacts) {
+    await verifyArtifact(payload.environment, artifact);
   }
 }
 

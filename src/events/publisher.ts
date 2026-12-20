@@ -29,6 +29,11 @@ function reportObservability(error: unknown): void {
   }
 }
 
+/** Independent event snapshot. Observability must not freeze or mutate runtime data. */
+function snapshotEvent(event: ExecutionEvent): ExecutionEvent {
+  return freeze(structuredClone(event));
+}
+
 /** Run-scoped publisher. It assigns envelopes and does not execute cells or control workers. */
 export class EventPublisher {
   readonly runId: string;
@@ -55,22 +60,28 @@ export class EventPublisher {
 
   publish<T extends EventType>(input: PublishInput<T>): Promise<ExecutionEvent | undefined> {
     if (this.closed) return Promise.resolve(undefined);
+    let event: ExecutionEvent;
+    try {
+      event = snapshotEvent({
+        schemaVersion: EVENT_SCHEMA_VERSION,
+        runId: this.runId,
+        type: input.type,
+        sequence: this.sequence + 1,
+        timestamp: new Date().toISOString(),
+        ...(input.programIdentity ? { programIdentity: input.programIdentity } : {}),
+        ...(input.nodeId ? { nodeId: input.nodeId } : {}),
+        ...(input.visitId ? { visitId: input.visitId } : {}),
+        ...(input.attemptId ? { attemptId: input.attemptId } : {}),
+        ...(input.workerId ? { workerId: input.workerId } : {}),
+        ...(input.requestId ? { requestId: input.requestId } : {}),
+        ...(input.artifactId ? { artifactId: input.artifactId } : {}),
+        payload: input.payload,
+      } as ExecutionEvent);
+    } catch (error) {
+      reportObservability(error);
+      return Promise.resolve(undefined);
+    }
     this.sequence += 1;
-    const event = freeze({
-      schemaVersion: EVENT_SCHEMA_VERSION,
-      runId: this.runId,
-      type: input.type,
-      sequence: this.sequence,
-      timestamp: new Date().toISOString(),
-      ...(input.programIdentity ? { programIdentity: input.programIdentity } : {}),
-      ...(input.nodeId ? { nodeId: input.nodeId } : {}),
-      ...(input.visitId ? { visitId: input.visitId } : {}),
-      ...(input.attemptId ? { attemptId: input.attemptId } : {}),
-      ...(input.workerId ? { workerId: input.workerId } : {}),
-      ...(input.requestId ? { requestId: input.requestId } : {}),
-      ...(input.artifactId ? { artifactId: input.artifactId } : {}),
-      payload: input.payload,
-    }) as ExecutionEvent;
     this.chain = this.chain.then(() => this.dispatch(event)).catch(reportObservability);
     return this.chain.then(() => event);
   }

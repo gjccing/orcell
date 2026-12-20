@@ -10,9 +10,8 @@ import {
 import {
   commandPath,
   readCommands,
-  storedWorkflowPath,
+  recordAlias,
   validAliasName,
-  writeCommands,
 } from "./alias.js";
 import { isCancelled } from "./runtime/errors.js";
 
@@ -60,10 +59,7 @@ try {
     } else {
       const target = resolve(rest[0]);
       await validateWorkflow(target);
-      const commands = await readCommands();
-      const stored = storedWorkflowPath(rest[0]);
-      commands[first] = stored;
-      await writeCommands(commands);
+      const stored = await recordAlias(first, rest[0]);
       console.log(`Alias ${first}: ${stored}`);
     }
   } else if (command === "run" && first !== undefined) {

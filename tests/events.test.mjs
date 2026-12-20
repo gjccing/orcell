@@ -455,6 +455,75 @@ test('published events are frozen and sink close failure does not throw', async 
   await publisher.close();
 });
 
+test('event snapshots leave original nested runtime data mutable', async () => {
+  const publisher = new EventPublisher('snapshot-run');
+  const value = { nested: { n: 1 } };
+  const changes = { box: { n: 1 } };
+  const returned = await publisher.publish({
+    type: 'return',
+    payload: { cell: 'work', scope: '/', value },
+  });
+  const committed = await publisher.publish({
+    type: 'state-committed',
+    payload: { cell: 'work', scope: '/', changes },
+  });
+  value.nested.n = 2;
+  changes.box.n = 3;
+  assert.equal(Object.isFrozen(value), false);
+  assert.equal(Object.isFrozen(value.nested), false);
+  assert.equal(Object.isFrozen(changes.box), false);
+  assert.equal(value.nested.n, 2);
+  assert.equal(changes.box.n, 3);
+  assert.equal(returned.payload.value.nested.n, 1);
+  assert.equal(committed.payload.changes.box.n, 1);
+  assert.equal(Object.isFrozen(returned.payload.value), true);
+  assert.equal(Object.isFrozen(returned.payload.value.nested), true);
+  assert.throws(() => { returned.payload.value.nested.n = 9; });
+  await publisher.close();
+});
+
+test('event snapshot failure does not change a successful invocation', async () => {
+  const registry = new ExecutorRegistry();
+  const value = { nested: { n: 1 }, skip: () => 1 };
+  registry.register({
+    kind: 'fake',
+    validate() {},
+    async execute() {
+      return { value, changes: { kept: { n: 1 } } };
+    },
+  });
+  const wf = new WorkflowContext([]);
+  const events = new EventPublisher('cycle-run');
+  const runtime = new Runtime(wf, events, registry, { evaluate: async () => undefined });
+  const result = await runtime.invokeStep({
+    type: 'step',
+    identity: { path: '/work', scopes: [], name: 'work', index: 0 },
+    name: 'work',
+    executor: 'fake',
+    content: 'unused',
+    config: { executor: 'code' },
+    static: false,
+  });
+  assert.equal(result, value);
+  result.nested.n = 4;
+  wf.getState('kept').n = 5;
+  assert.equal(wf.getReturn('/work').nested.n, 4);
+  assert.equal(wf.getState('kept').n, 5);
+  await events.close();
+});
+
+test('workflow return objects stay mutable after execution events', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'orcell-events-mutate-'));
+  const file = join(dir, 'mutate.xml');
+  await writeFile(file, `<workflow>
+    <code name="make"><![CDATA[export default () => ({ nested: { n: 1 } })]]></code>
+    <code name="edit"><![CDATA[export default (wf) => { const value = wf.getReturn("/make"); value.nested.n = 2; return value.nested.n; }]]></code>
+  </workflow>`);
+  const run = spawnSync(process.execPath, [cli, 'exec', file], { encoding: 'utf8', cwd: dir, timeout: 20000 });
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stdout, '2\n');
+});
+
 test('generated programs embed program identity and node metadata', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'orcell-events-id-'));
   const file = join(dir, 'hello.xml');
