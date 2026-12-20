@@ -1,0 +1,151 @@
+import { pathToFileURL } from "node:url";
+import { argumentAt, readInput } from "../runtime/context.js";
+import { readReturn, readReturns, readState, writableStateKey } from "../runtime/path.js";
+import type { ContextSnapshot, WorkerRequest, WorkerResponse } from "../workers/types.js";
+import { WORKER_PROTOCOL_VERSION } from "../workers/types.js";
+
+interface CodeWf {
+  getState(path: string): unknown;
+  setState(path: string, value: unknown): void;
+  getReturn(path: string): unknown;
+  getReturns(path: string): unknown[];
+  env(key: string): string | undefined;
+  arg(index: number): string | undefined;
+  args(): string[];
+  input(name: string): unknown;
+}
+
+function jsonClone<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
+function send(message: unknown): void {
+  if (!process.send) throw new Error("Worker IPC channel is missing");
+  process.send(message);
+}
+
+function createCodeContext(snapshot: ContextSnapshot): {
+  wf: CodeWf;
+  changes: Record<string, unknown>;
+  operations: { method: string; key: string; value?: unknown }[];
+} {
+  const states = snapshot.states.map((scope) => ({ ...scope }));
+  const current = states.at(-1) ?? {};
+  const changes: Record<string, unknown> = {};
+  const operations: { method: string; key: string; value?: unknown }[] = [];
+  const wf: CodeWf = {
+    getState: (path) => {
+      const value = readState(states, snapshot.scopes, path);
+      operations.push({ method: "getState", key: path, value });
+      return value;
+    },
+    setState: (path, value) => {
+      const key = writableStateKey(path, snapshot.scopes);
+      current[key] = value;
+      changes[key] = value;
+      operations.push({ method: "setState", key: path, value });
+    },
+    getReturn: (path) => readReturn(snapshot.returns, snapshot.scopes, path),
+    getReturns: (path) => readReturns(snapshot.returns, snapshot.scopes, path),
+    env: (key) => process.env[key],
+    arg: (index) => argumentAt(snapshot.args ?? [], index),
+    args: () => [...(snapshot.args ?? [])],
+    input: (name) => readInput(snapshot.inputs ?? {}, name),
+  };
+  return { wf, changes, operations };
+}
+
+function createExpressionContext(snapshot: ContextSnapshot): CodeWf {
+  const states = snapshot.states.map((scope) => ({ ...scope }));
+  return {
+    getState: (path) => readState(states, snapshot.scopes, path),
+    setState: () => {
+      throw new Error("Expression cannot change workflow state");
+    },
+    getReturn: (path) => readReturn(snapshot.returns, snapshot.scopes, path),
+    getReturns: (path) => readReturns(snapshot.returns, snapshot.scopes, path),
+    env: (key) => process.env[key],
+    arg: (index) => argumentAt(snapshot.args ?? [], index),
+    args: () => [...(snapshot.args ?? [])],
+    input: (name) => readInput(snapshot.inputs ?? {}, name),
+  };
+}
+
+async function execute(request: WorkerRequest): Promise<WorkerResponse> {
+  const snapshot = jsonClone(request.snapshot);
+  const cwd = process.env.ORCELL_WORKER_CWD;
+  if (cwd) process.chdir(cwd);
+  const mod: unknown = await import(pathToFileURL(request.artifact.path).href);
+  const entry = (mod as { default?: unknown }).default;
+  if (typeof entry !== "function") {
+    throw new TypeError(request.kind === "code"
+      ? "Code cell must export default function(wf)"
+      : "Expression must export default function(wf)");
+  }
+  if (request.kind === "expression") {
+    const value: unknown = await entry(createExpressionContext(snapshot));
+    return jsonClone({ requestId: request.requestId, ok: true, result: value });
+  }
+  const context = createCodeContext(snapshot);
+  const value: unknown = await entry(context.wf);
+  return jsonClone({
+    requestId: request.requestId,
+    ok: true,
+    result: value,
+    changes: context.changes,
+    operations: context.operations,
+  });
+}
+
+function fail(requestId: string, error: unknown): WorkerResponse {
+  return {
+    requestId,
+    ok: false,
+    error: {
+      message: error instanceof Error ? error.message : String(error),
+      name: error instanceof Error ? error.name : "Error",
+    },
+  };
+}
+
+if (!process.send) {
+  console.error("Worker IPC channel is missing");
+  process.exit(1);
+}
+
+process.on("disconnect", () => {
+  process.exit(0);
+});
+
+process.on("message", (message: unknown) => {
+  void (async () => {
+    if (!message || typeof message !== "object") {
+      send({ type: "error", error: { message: "Invalid IPC message" } });
+      return;
+    }
+    const payload = message as { type?: string } & Partial<WorkerRequest>;
+    if (payload.type === "close") {
+      process.exit(0);
+    }
+    if (payload.type !== "invoke" || typeof payload.requestId !== "string") {
+      send({ type: "error", requestId: payload.requestId, error: { message: "Invalid IPC message" } });
+      return;
+    }
+    if (payload.protocolVersion !== WORKER_PROTOCOL_VERSION) {
+      send({ type: "result", ...fail(payload.requestId, new Error("Unsupported worker protocol version")) });
+      return;
+    }
+    try {
+      const response = await execute(payload as WorkerRequest);
+      send({ type: "result", ...response });
+    } catch (error) {
+      try {
+        send({ type: "result", ...fail(payload.requestId, error) });
+      } catch (serializeError) {
+        send({ type: "result", ...fail(payload.requestId, serializeError) });
+      }
+    }
+  })();
+});
+
+send({ type: "ready", protocolVersion: WORKER_PROTOCOL_VERSION, pid: process.pid });

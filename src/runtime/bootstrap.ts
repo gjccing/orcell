@@ -4,6 +4,7 @@ import type { PreparedEnvironment } from "../resources/types.js";
 import { WorkflowContext } from "./context.js";
 import { RunLogger } from "./logger.js";
 import type { Runtime } from "./session.js";
+import type { WorkerManager } from "../workers/manager.js";
 
 export interface GeneratedRunPayload {
   workflow: string;
@@ -13,7 +14,12 @@ export interface GeneratedRunPayload {
   version: string | null;
 }
 
-/** Initialize context, logger, and runtime for a generated program. It does not interpret a workflow. */
+async function closeWorkers(workers: WorkerManager | undefined): Promise<void> {
+  if (!workers) return;
+  await workers.close();
+}
+
+/** Initialize context, logger, runtime, and the run worker lifecycle. It does not interpret a workflow. */
 export async function executeGeneratedProgram(
   payload: GeneratedRunPayload,
   args: readonly string[],
@@ -21,8 +27,15 @@ export async function executeGeneratedProgram(
 ): Promise<unknown> {
   const wf = new WorkflowContext(args);
   const logger = new RunLogger();
+  let workers: WorkerManager | undefined;
+  const cancel = () => {
+    void closeWorkers(workers);
+  };
+  process.once("SIGINT", cancel);
+  process.once("SIGTERM", cancel);
   try {
-    const runtime = createDefaultRuntime(wf, payload.environment, logger, payload.build);
+    const session = createDefaultRuntime(wf, payload.environment, logger, payload.build);
+    workers = session.workers;
     await logger.write("run-start", {
       workflow: payload.workflow,
       cells: payload.cells,
@@ -33,13 +46,16 @@ export async function executeGeneratedProgram(
         hash: payload.environment.requirementsIdentity,
       },
     });
-    const result = await run(runtime, logger);
+    const result = await run(session.runtime, logger);
     await logger.write("run-end", { result });
     return result;
   } catch (error) {
     await logger.write("run-error", { message: error instanceof Error ? error.message : String(error) });
     throw error;
   } finally {
+    process.off("SIGINT", cancel);
+    process.off("SIGTERM", cancel);
+    await closeWorkers(workers);
     await logger.flush();
   }
 }

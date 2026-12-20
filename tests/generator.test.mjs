@@ -144,6 +144,8 @@ test('an unchanged workflow reuses the generated program and a control-flow edit
   });
   assert.equal(first.path, second.path);
   assert.equal((await stat(first.path)).mtimeMs, (await stat(second.path)).mtimeMs);
+  assert.ok(first.sourceMap.length > 0);
+  assert.deepEqual(second.sourceMap, first.sourceMap);
 
   const artifact = build.code.find((item) => item.identity.path === '/a').artifactId;
   const artifactPath = join(environment.path, 'artifacts', `${artifact}.mjs`);
@@ -172,12 +174,59 @@ test('node can run the generated program after the workflow xml is removed', asy
   assert.equal(first.status, 0, first.stderr);
   assert.equal(first.stdout, 'hello\n');
   const programs = join(dir, '.workflow', 'programs');
-  const names = await readdir(programs);
-  const program = join(programs, names[0], 'workflow.mjs');
+  const identity = (await readdir(programs))[0];
+  const binding = (await readdir(join(programs, identity)))[0];
+  const program = join(programs, identity, binding, 'workflow.mjs');
   await rm(file);
   const direct = spawnSync(process.execPath, [program, 'direct'], { encoding: 'utf8', cwd: dir, timeout: 20000 });
   assert.equal(direct.status, 0, direct.stderr);
   assert.equal(direct.stdout, 'direct\n');
+});
+
+test('program cache keeps source maps and separates local workflow bindings', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'orcell-gen-bind-'));
+  const firstPath = join(dir, 'one.xml');
+  const secondPath = join(dir, 'two.xml');
+  const xml = `<workflow><code name="a">export default () => 1</code></workflow>`;
+  await writeFile(firstPath, xml);
+  await writeFile(secondPath, xml);
+  const firstWorkflow = await loadWorkflow(firstPath);
+  const secondWorkflow = await loadWorkflow(secondPath);
+  const { environment, build } = await prepared(dir, firstWorkflow);
+  const first = await loadOrGenerateProgram({
+    workflow: firstWorkflow, build, environment, workflowPath: firstPath, version: null, cacheRoot: join(dir, '.workflow'),
+  });
+  const reused = await loadOrGenerateProgram({
+    workflow: firstWorkflow, build, environment, workflowPath: firstPath, version: null, cacheRoot: join(dir, '.workflow'),
+  });
+  const second = await loadOrGenerateProgram({
+    workflow: secondWorkflow, build, environment, workflowPath: secondPath, version: null, cacheRoot: join(dir, '.workflow'),
+  });
+  assert.equal(first.identity, second.identity);
+  assert.notEqual(first.path, second.path);
+  assert.deepEqual(reused.sourceMap, first.sourceMap);
+  assert.ok(reused.sourceMap.length > 0);
+  assert.match(first.source, new RegExp(firstPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  assert.match(second.source, new RegExp(secondPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+});
+
+test('generated programs serialize special strings without changing data', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'orcell-gen-escape-'));
+  const workflowPath = join(dir, 'escape.xml');
+  await writeFile(workflowPath, `<workflow>
+    <code name="quote"><![CDATA[export default () => "a\\"b"]]></code>
+  </workflow>`);
+  const workflow = await loadWorkflow(workflowPath);
+  workflow.nodes[0].content = 'export default () => "line\u2028sep"';
+  const { environment, build } = await prepared(dir, workflow);
+  const program = new JavaScriptProgramGenerator().generate({
+    workflow, build, environment, workflowPath, version: null,
+  });
+  const programPath = join(dir, 'workflow.mjs');
+  await writeFile(programPath, program.source);
+  const checked = spawnSync(process.execPath, ['--check', programPath], { encoding: 'utf8' });
+  assert.equal(checked.status, 0, checked.stderr);
+  assert.match(program.source, /\\\\u2028|\\u2028/);
 });
 
 test('generated program source does not embed a workflow interpreter', async () => {

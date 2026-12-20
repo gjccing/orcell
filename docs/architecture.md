@@ -19,10 +19,10 @@ CLI
                           ├─ Workflow Context (per run)
                           ├─ Step Invocation (registry, retry, output validation, state commit)
                           ├─ ExpressionEvaluator (injected; current host is the Node adapter)
-                          ├─ Code Executor (fresh child process per invocation)
-                          │  ├─ stdin: context snapshot
-                          │  ├─ stdout/stderr: user output and errors
-                          │  └─ fd 3: return + state changes + context access events
+                          ├─ Worker Manager (one persistent local worker per run)
+                          │  ├─ IPC: request id, artifact, snapshot, result
+                          │  └─ stdout/stderr: user output and errors
+                          ├─ Code Executor (artifact invocation through the worker)
                           ├─ LLM Executor (subscription CLI, or Vercel AI Gateway)
                           └─ <cwd>/.workflow/<timestamp>-<id>.log (JSON Lines)
 ```
@@ -63,13 +63,25 @@ Goto targets and scope exits are resolved while the program is generated. The ge
 
 `src/runtime/bootstrap.ts` creates the context, logger, executor registry, and runtime for one run. It writes `run-start`, `run-end`, and `run-error` once. It does not interpret a workflow.
 
-Generated programs are cached at `.workflow/programs/<identity>/workflow.mjs`. The identity covers execution-relevant workflow content, artifact references, resolved environment identity, generator version, and runtime ABI version. It does not include a machine-absolute path. An unchanged workflow reuses the program. A control-flow edit regenerates the program and leaves unrelated cell artifacts in place. `node workflow.mjs arg...` runs that program with the prepared environment and artifacts, without the CLI, the original XML, or another build.
+Generated programs are cached at `.workflow/programs/<semantic-identity>/<local-binding>/workflow.mjs`. The semantic identity covers execution-relevant workflow content, artifact references, resolved environment identity, generator version, and runtime ABI version. It does not include a machine-absolute path. The local binding records the workflow source path, prepared environment location, runtime bootstrap location, source map, and artifact references. Cache reuse requires both identities to match, so two workflow files with the same content do not share the wrong local paths. A cache hit keeps the stored source map. Generated strings and comments are serialized so workflow text cannot break the program. An unchanged workflow reuses the program. A control-flow edit regenerates the program and leaves unrelated cell artifacts in place. `node workflow.mjs arg...` runs that program with the prepared environment and artifacts, without the CLI, the original XML, or another build.
+
+## Workers
+
+`src/workers` defines a language- and transport-neutral worker contract: `start`, `invoke`, and `close`. A request carries a request id, protocol version, artifact reference, invocation kind, context snapshot, and invocation identity. A response carries the same request id, the result, pending context changes, context operations, or a structured error. The worker does not know XML, the workflow model, goto, exit, retry, or output validation.
+
+A run-scoped `WorkerManager` owns one worker session. It starts the worker on the first code or expression invocation, reuses it for later invocations in that run, and closes it when the run ends. A pure LLM workflow with no expressions does not start a Node worker. Different runs never share a worker. One worker handles one invocation at a time. The manager does not retry a cell; retry stays in the runtime invocation lifecycle.
+
+The local Node worker is a persistent process started with the prepared environment's Node executable. Parent and worker talk over `child_process` IPC. stdout and stderr stay user-facing and are not used to parse results. Each invocation receives a fresh snapshot, builds a fresh `wf`, and returns pending changes. Only the runtime commits state. The same run may share the Node module cache. A later run starts a new process, so module cache and global state do not cross runs. Working directory is reset at each invocation boundary.
+
+This persistent worker no longer gives each invocation its own process. Module-level state, global state, files, and external services are outside the workflow context transaction and are not rolled back.
+
+A code cell or expression stops after 120 seconds. Timeout, crash, IPC disconnect, or an invalid message fails the pending request and discards that worker. The next legal invocation starts a new worker. Close is idempotent and has a time limit, after which the process is killed.
 
 ## Executors
 
 An executor implements `kind`, `validate`, and `execute`. `execute` returns an invocation result: the data value plus any pending state changes. The code executor holds the prepared environment it needs. The LLM executor holds an `ExpressionEvaluator` for prompt interpolation. The composition root in `src/executors/defaults.ts` registers the code and LLM executors and the current Node expression evaluator. Adding a Python, Go, or Rust executor registers that executor and, if needed, another expression evaluator. The generated program keeps calling `runtime.invokeStep` and `runtime.evaluate`.
 
-The code executor still launches a fresh worker process and returns pending state changes. The LLM executor calls the model, records token usage, and converts JSON, a markdown fence, or JSON wrapped in prose into a data value. Schema validation is not LLM-specific. Retry is part of step invocation. An executor reports a non-retryable failure with `ExecutorError`, including a missing API key or an unfinished login. A failed attempt does not commit state.
+The code executor looks up a built artifact and invokes it through the run worker. It returns pending state changes and does not spawn a process itself. The LLM executor calls the model, records token usage, and converts JSON, a markdown fence, or JSON wrapped in prose into a data value. Schema validation is not LLM-specific. Retry is part of step invocation. An executor reports a non-retryable failure with `ExecutorError`, including a missing API key or an unfinished login. A failed attempt does not commit state.
 
 ## Resources and environments
 
@@ -99,7 +111,7 @@ Cache layout under the current directory:
 │   ├── node_modules/
 │   └── artifacts/<artifact-id>.mjs
 ├── dependency-locks/<requirements-identity>/<adapter-lock-file>
-├── programs/<program-identity>/workflow.mjs
+├── programs/<semantic-identity>/<local-binding>/workflow.mjs
 ├── locks/<resource-name>/
 ├── staging/<requirements-identity>-<pid>-<nonce>/
 └── runtimes/node/<version>/
@@ -110,7 +122,7 @@ A cross-process lock is an atomic `mkdir` of `.workflow/locks/<name>/` with an o
 - `<workflow env dependencies>` selects the one environment for every code cell and expression. `env` is `javascript` or `typescript`, optionally `language@major.minor.patch`. Omitted `env` means JavaScript on the Node running Orcell. `dependencies` is a JSON object of package names to versions, and omitted means none. A `<code>` cell does not set these.
 - Code and expression compilation happens in the builder and is cached by artifact identity. Changing one cell rebuilds that artifact and leaves the environment install untouched.
 - Dependencies resolve through the environment-local `node_modules`; compiled artifacts live **inside** that environment so Node ESM resolution works.
-- The environment is cached, but the process is **not**. Every code cell and every expression launches a new Node child process whose working directory is that environment; module singletons are not reused. A relative file path inside a cell is resolved there. `.workflow` itself is created in the directory where `orcell` was started.
+- The environment is cached. One workflow run starts at most one Node worker, whose working directory is that environment. Code cells and expressions in that run share the worker and its module cache. A relative file path inside a cell is resolved there. `.workflow` itself is created in the directory where `orcell` was started.
 - The version in `env` is the Node.js runtime for the workflow. The Node adapter requires `major.minor.patch`. The Node running Orcell is used when that version is omitted or names the same release; any other release is downloaded from nodejs.org into `.workflow/runtimes/node/<version>/` and used for the workflow and its `npm install`. The TypeScript compiler is fixed by the TypeScript loader.
 - Each `{{ }}` in a prompt, and each `<goto>`, `<exit>`, and `<input>` expression, runs in that environment as one JavaScript or TypeScript expression. Prompt, goto, exit, and input expressions can read `wf` and cannot change state. An `<input>` expression may return any value. A prompt expression that returns undefined fails the run.
 
@@ -119,8 +131,8 @@ A cross-process lock is an atomic `mkdir` of `.workflow/locks/<name>/` with an o
 `wf.getState(path)`, `wf.setState(path, value)`, `wf.getReturn(path)`, `wf.getReturns(path)`, `wf.env(name)`, `wf.arg(index)`, `wf.args()`, `wf.input(name)`. `wf.arg(0)` is the first argument after the workflow filename on `orcell exec`, and the first argument after the alias name on `orcell run`. A missing index is undefined. A negative index or an index that is not an integer throws. `wf.args()` returns every argument in order. `wf.input(name)` reads the value of an `<input>`. `code`, `llm`, `scope`, and `input` names are unique in the workflow, a missing input name is undefined, and a name is one path segment. `wf` is the root scope. State paths, return paths, and `<goto target>` are resolved by one path function. A leading `/` starts at `wf`, `./` is the current scope, and `../` walks toward `wf`. A cell's return is `/cell` on the workflow, `/box/cell` inside a scope, and `/outer/inner/cell` when scopes are nested. `wf.getState("n")` reads the nearest key on the current scope or an ancestor. `./n`, `../n`, and `/n` read that scope's own key. `wf.setState` writes the current scope. A path into a child scope's state is rejected. `wf.getReturn` reads the latest visit of a cell whose path resolves. `wf.getReturns` reads every visit of that cell, in order. A cell with no visit is undefined from `getReturn` and an empty list from `getReturns`. A code cell exports `default function (wf)`.
 
 - Each run starts with a fresh context.
-- Child processes receive a snapshot on stdin: the caller's scope path, each ancestor's own state, every cell return, the command-line arguments, and the `<input>` values recorded so far. Writes are committed to that cell's scope only on successful return. A later cell in the same scope can read those keys with `./key`. A nested cell can read them with `../key` or a bare key, which walks toward `wf`. The enclosing scope keeps its own values.
-- `stdout` and `stderr` stream to the terminal. A separate fd 3 carries the protocol JSON.
+- The worker receives a snapshot over IPC: the caller's scope path, each ancestor's own state, every cell return, the command-line arguments, and the `<input>` values recorded so far. Writes are committed to that cell's scope only on successful return. A later cell in the same scope can read those keys with `./key`. A nested cell can read them with `../key` or a bare key, which walks toward `wf`. The enclosing scope keeps its own values.
+- `stdout` and `stderr` stream to the terminal. IPC carries the protocol messages.
 - A code cell can access the entire invoking user's OS environment and files. Only run trusted workflows.
 
 ## MVP limitations
@@ -129,7 +141,7 @@ A cross-process lock is an atomic `mkdir` of `.workflow/locks/<name>/` with an o
 - Only `env="javascript"` and `env="typescript"` are accepted, with an optional `@major.minor.patch` (no `js` or `ts` aliases). Python and multi-runtime support are not present.
 - Workflow dependency install uses npm and needs access to the npm registry (unless packages are cached). Install scripts run with the invoking user's permissions.
 - No TypeScript full type-check of cell source, no automatic transpilation of imported TS files.
-- No cross-run persistent State, scheduling, parallelism, run cancellation, or sandbox. A failed run is not started over. A code cell stops after 120 seconds: the process is killed and its pending context changes are not committed. An LLM call, whether AI Gateway or a subscription CLI, stops after 120 seconds.
+- No cross-run persistent State, scheduling, parallelism, or sandbox. A failed run is not started over. A code cell or expression stops after 120 seconds: the worker is killed, pending context changes are not committed, and a later invocation starts a new worker. An LLM call, whether AI Gateway or a subscription CLI, stops after 120 seconds.
 - Each step writes `cell-start` and `cell-end`. Both include `scope`: `/` at the workflow, and `/outer/inner` inside nested scopes. `cell-end` includes `duration`, the elapsed milliseconds. `at` remains an ISO timestamp. v0.1.0 freezes the XSD, `wf`, these log events, and the environment rules. v0.0.0 keeps that freeze and changes the CLI commands.
 - No transactional rollback of file/DB/network side effects.
 - `<description>` and comment markers are non-executable; `static` is planner metadata only. `<comment-start id>` and `<comment-end id>` may appear anywhere an element can, and inside text content. They are excluded from code, prompts, schemas, and expression lines. They cannot be placed inside a start tag. `<scope name>` may contain `<code>`, `<llm>`, `<description>`, `<input>`, `<exit>`, `<scope>`, and comment markers. Entering a scope runs its `<input>` steps first, in document order. The other steps still run in document order until a truthy `<exit>` ends that scope. State written in a scope stays in that scope.

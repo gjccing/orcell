@@ -243,11 +243,13 @@ test('a single-line expression runs in the workflow environment', async () => {
   const script = `
 import { NodeArtifactBuilder } from ${JSON.stringify(resolve('dist/adapters/node/artifacts.js'))};
 import { NodeExpressionEvaluator } from ${JSON.stringify(resolve('dist/adapters/node/expression.js'))};
+import { createNodeWorker } from ${JSON.stringify(resolve('dist/adapters/node/worker.js'))};
 import { buildWorkflow } from ${JSON.stringify(resolve('dist/builder/builder.js'))};
 import { EnvironmentManager } from ${JSON.stringify(resolve('dist/resources/manager.js'))};
 import { resolveResources } from ${JSON.stringify(resolve('dist/resources/resolver.js'))};
 import { WorkflowContext } from ${JSON.stringify(resolve('dist/runtime/context.js'))};
 import { interpolatePrompt } from ${JSON.stringify(resolve('dist/runtime/expressions.js'))};
+import { WorkerManager } from ${JSON.stringify(resolve('dist/workers/manager.js'))};
 const manager = new EnvironmentManager();
 const js = await manager.prepare(resolveResources({ lang: 'javascript', version: ${JSON.stringify(version)} }));
 const ts = await manager.prepare(resolveResources({ lang: 'typescript' }));
@@ -281,8 +283,10 @@ function workflowFor(lang, lines) {
 }
 const jsBuild = await buildWorkflow(workflowFor('javascript', expressions), js, new NodeArtifactBuilder(js));
 const tsBuild = await buildWorkflow(workflowFor('typescript', ['(wf.getState("n") as number) + 1']), ts, new NodeArtifactBuilder(ts));
-const jsExpr = new NodeExpressionEvaluator(js, jsBuild);
-const tsExpr = new NodeExpressionEvaluator(ts, tsBuild);
+const jsWorkers = new WorkerManager(() => createNodeWorker(js));
+const tsWorkers = new WorkerManager(() => createNodeWorker(ts));
+const jsExpr = new NodeExpressionEvaluator(js, jsBuild, jsWorkers);
+const tsExpr = new NodeExpressionEvaluator(ts, tsBuild, tsWorkers);
 const wf = new WorkflowContext(['hello', 'world']);
 wf.setState('n', 9);
 wf.setState('n', 4, ['box']);
@@ -323,6 +327,8 @@ try {
 } catch (error) {
   out.transpile = error.message;
 }
+await jsWorkers.close();
+await tsWorkers.close();
 console.log(JSON.stringify(out));
 `;
   const run = spawnSync(process.execPath, ['--input-type=module', '-e', script], { cwd: dir, encoding: 'utf8', timeout: 20000 });
@@ -577,18 +583,21 @@ test('an explicit Node.js version is the process that runs the cell', async () =
   const binDir = join(dir, '.workflow', 'runtimes', 'node', version, 'bin');
   await mkdir(binDir, { recursive: true });
   const nodePath = join(binDir, 'node');
+  const marker = join(dir, 'node.log');
   await writeFile(nodePath, `#!/bin/sh
+echo invoked >> "${marker}"
 if [ "$1" = "--check" ]; then
   exec "${process.execPath}" "$@"
 fi
-exec "${process.execPath}" -e 'require("node:fs").writeSync(3, JSON.stringify({ value: "node@${version}" }))'
+exec "${process.execPath}" "$@"
 `);
   await chmod(nodePath, 0o755);
   const workflow = join(dir, 'versioned.xml');
   await writeFile(workflow, `<workflow env="javascript@${version}"><code name="x">export default () => 1</code></workflow>`);
   const run = invoke('exec', workflow, dir);
   assert.equal(run.status, 0, `stderr: ${run.stderr}`);
-  assert.match(run.stdout, /node@99\.0\.1/);
+  assert.equal(run.stdout, '1\n');
+  assert.match(await readFile(marker, 'utf8'), /invoked/);
 });
 
 test('run executes cells sequentially, commits state, and reuses environment', async () => {
@@ -918,6 +927,8 @@ import { RunLogger } from ${JSON.stringify(resolve('dist/runtime/logger.js'))};
 import { ExecutorRegistry } from ${JSON.stringify(resolve('dist/runtime/registry.js'))};
 import { Runtime } from ${JSON.stringify(resolve('dist/runtime/session.js'))};
 import { CodeExecutor } from ${JSON.stringify(resolve('dist/executors/code.js'))};
+import { createNodeWorker } from ${JSON.stringify(resolve('dist/adapters/node/worker.js'))};
+import { WorkerManager } from ${JSON.stringify(resolve('dist/workers/manager.js'))};
 const environment = await new EnvironmentManager().prepare(resolveResources({ lang: 'javascript' }));
 const hang = {
   type: 'step',
@@ -937,8 +948,9 @@ const build = await buildWorkflow({
 }, environment, new NodeArtifactBuilder(environment));
 const wf = new WorkflowContext([]);
 const logger = new RunLogger();
+const workers = new WorkerManager(() => createNodeWorker(environment, logger), logger);
 const registry = new ExecutorRegistry();
-registry.register(new CodeExecutor(environment, build, 200));
+registry.register(new CodeExecutor(environment, build, workers, 200));
 const runtime = new Runtime(wf, logger, registry, { evaluate: async () => undefined });
 let message = '';
 try {
@@ -946,6 +958,7 @@ try {
 } catch (error) {
   message = error.message;
 }
+await workers.close();
 console.log(JSON.stringify({ message, state: wf.getState('n', ['box']) ?? null }));
 `;
   const run = spawnSync(process.execPath, ['--input-type=module', '-e', script], { cwd: dir, encoding: 'utf8', timeout: 20000 });

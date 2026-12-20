@@ -8,8 +8,26 @@ import { canonicalJson, sha256 } from "../resources/identity.js";
 import { lockPath, withResourceLock } from "../resources/lock.js";
 import type { PreparedEnvironment } from "../resources/types.js";
 import { workflowDir } from "../runtime/paths.js";
-import { GENERATOR_VERSION, JavaScriptProgramGenerator, RUNTIME_ABI_VERSION } from "./javascript.js";
+import { GENERATOR_VERSION, JavaScriptProgramGenerator, RUNTIME_ABI_VERSION, runtimeBootstrapUrl } from "./javascript.js";
 import type { GeneratedProgram } from "./types.js";
+
+interface ProgramBinding {
+  workflowPath: string;
+  environmentPath: string;
+  bootstrap: string;
+  artifacts: string[];
+  sourceMap: GeneratedProgram["sourceMap"];
+}
+
+interface ReadyRecord {
+  identity?: string;
+  binding?: string;
+  hash?: string;
+  abi?: string;
+  generator?: string;
+  local?: ProgramBinding;
+  sourceMap?: GeneratedProgram["sourceMap"];
+}
 
 async function fileExists(path: string): Promise<boolean> {
   try { await access(path); return true; }
@@ -74,6 +92,25 @@ export function programIdentity(input: {
   }));
 }
 
+export function programBinding(input: {
+  workflowPath: string;
+  environment: PreparedEnvironment;
+  build: BuildResult;
+  sourceMap: GeneratedProgram["sourceMap"];
+}): ProgramBinding {
+  return {
+    workflowPath: input.workflowPath,
+    environmentPath: input.environment.path,
+    bootstrap: runtimeBootstrapUrl(),
+    artifacts: input.build.artifacts.map((artifact) => artifact.entryPoint),
+    sourceMap: input.sourceMap,
+  };
+}
+
+export function programBindingIdentity(binding: ProgramBinding): string {
+  return sha256(canonicalJson(binding));
+}
+
 function checkProgram(path: string): Promise<void> {
   return new Promise((resolvePromise, reject) => {
     const child = spawn(process.execPath, ["--check", path], { stdio: ["ignore", "pipe", "pipe"] });
@@ -87,16 +124,28 @@ function checkProgram(path: string): Promise<void> {
   });
 }
 
-async function readValidProgram(path: string, identity: string): Promise<string | null> {
+function sameBinding(left: ProgramBinding, right: ProgramBinding): boolean {
+  return canonicalJson(left) === canonicalJson(right);
+}
+
+async function readValidProgram(
+  path: string,
+  identity: string,
+  binding: ProgramBinding,
+): Promise<{ source: string; sourceMap: GeneratedProgram["sourceMap"] } | null> {
   const ready = `${path}.ready.json`;
   if (!(await fileExists(path)) || !(await fileExists(ready))) return null;
   try {
-    const record = JSON.parse(await readFile(ready, "utf8")) as { identity?: string; hash?: string; abi?: string };
+    const record = JSON.parse(await readFile(ready, "utf8")) as ReadyRecord;
     const source = await readFile(path, "utf8");
     if (record.identity !== identity || record.abi !== RUNTIME_ABI_VERSION) return null;
+    if (record.generator !== GENERATOR_VERSION) return null;
     if (record.hash !== sha256(source)) return null;
+    if (!record.local || !sameBinding(record.local, binding)) return null;
+    if (record.binding !== programBindingIdentity(binding)) return null;
+    if (!Array.isArray(record.sourceMap)) return null;
     await checkProgram(path);
-    return source;
+    return { source, sourceMap: record.sourceMap };
   } catch {
     return null;
   }
@@ -112,28 +161,50 @@ export async function loadOrGenerateProgram(input: {
 }): Promise<GeneratedProgram & { path: string }> {
   const root = input.cacheRoot ?? workflowDir();
   const identity = programIdentity(input);
-  const dir = join(root, "programs", identity);
+  const generatedPreview = new JavaScriptProgramGenerator().generate(input);
+  const binding = programBinding({
+    workflowPath: input.workflowPath,
+    environment: input.environment,
+    build: input.build,
+    sourceMap: generatedPreview.sourceMap,
+  });
+  const bindingId = programBindingIdentity(binding);
+  const dir = join(root, "programs", identity, bindingId);
   const path = join(dir, "workflow.mjs");
-  const cached = await readValidProgram(path, identity);
+  const cached = await readValidProgram(path, identity, binding);
   if (cached) {
-    return { identity, source: cached, path, artifacts: input.build.artifacts.map((item) => item.entryPoint), sourceMap: [] };
+    return {
+      identity,
+      source: cached.source,
+      path,
+      artifacts: binding.artifacts,
+      sourceMap: cached.sourceMap,
+    };
   }
-  return withResourceLock(lockPath(root, `program-${identity}`), async () => {
-    const again = await readValidProgram(path, identity);
+  return withResourceLock(lockPath(root, `program-${identity}-${bindingId}`), async () => {
+    const again = await readValidProgram(path, identity, binding);
     if (again) {
-      return { identity, source: again, path, artifacts: input.build.artifacts.map((item) => item.entryPoint), sourceMap: [] };
+      return {
+        identity,
+        source: again.source,
+        path,
+        artifacts: binding.artifacts,
+        sourceMap: again.sourceMap,
+      };
     }
-    const generated = new JavaScriptProgramGenerator().generate(input);
-    generated.identity = identity;
-    await atomicWrite(path, generated.source);
+    generatedPreview.identity = identity;
+    await atomicWrite(path, generatedPreview.source);
     await atomicWrite(`${path}.ready.json`, `${JSON.stringify({
       identity,
-      hash: sha256(generated.source),
+      binding: bindingId,
+      hash: sha256(generatedPreview.source),
       abi: RUNTIME_ABI_VERSION,
       generator: GENERATOR_VERSION,
+      local: binding,
+      sourceMap: generatedPreview.sourceMap,
     })}\n`);
-    const valid = await readValidProgram(path, identity);
+    const valid = await readValidProgram(path, identity, binding);
     if (!valid) throw new Error(`Generated program '${identity}' failed validation`);
-    return { ...generated, path };
+    return { ...generatedPreview, path, sourceMap: valid.sourceMap };
   });
 }

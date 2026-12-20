@@ -80,9 +80,10 @@ orcell exec examples/jobs.xml --resume /path/to/resume.pdf --max-jobs 8 --limit-
 - `src/resources/manager.ts` — environment cache, lock, and prepared environment.
 - `src/builder/` — workflow cell and expression artifacts.
 - `src/generator/` — generated JavaScript workflow program.
-- `src/adapters/node/` — Node.js runtime, npm install, artifact compilation, and expression execution.
+- `src/adapters/node/` — Node.js runtime, npm install, artifact compilation, expression execution, and the local Node worker.
+- `src/workers/` — worker contract and run-scoped worker manager.
 
-Both languages use the same process worker. A code cell is an ES module and exports `default function (wf)`. A code cell stops after 120 seconds. The process is killed, and its pending context changes are not committed. No Docker and no other language runtimes in v0.0.0.
+Both languages use the same persistent worker for one run. A code cell is an ES module and exports `default function (wf)`. A code cell or expression stops after 120 seconds. The worker is killed, and pending context changes are not committed. No Docker and no other language runtimes in v0.0.0.
 
 The version after `@` is `major.minor.patch`. The XSD checks the language and that a version, when present, is nonempty; the loader requires `major.minor.patch`. Omit the version, or name the release that is already running Orcell, and that process is used. Any other release is downloaded from nodejs.org into `.workflow/runtimes/node/<version>/` on first use. The TypeScript compiler version is selected internally by the TypeScript loader and is not part of `env`. `dependencies` is a separate JSON object of npm package names to versions. A run prepares this environment before any step. A `<code>` cell does not set `env` or `dependencies`.
 
@@ -107,7 +108,7 @@ A workflow run stores environment and logs in the directory where `orcell` is ex
 ├── 2026-...-....log
 ├── runtimes/node/<version>/   # official Node.js build when env names another release
 ├── dependency-locks/<requirements-identity>/package-lock.json
-├── programs/<program-identity>/workflow.mjs
+├── programs/<semantic-identity>/<local-binding>/workflow.mjs
 ├── locks/<resource-name>/
 └── environments/
     └── <requirements-identity>/
@@ -118,7 +119,7 @@ A workflow run stores environment and logs in the directory where `orcell` is ex
         └── artifacts/<artifact-id>.mjs
 ```
 
-A workflow has one environment. It is reused when the Node.js version, platform, architecture, and normalized dependency specs match exactly. The first install stores `package-lock.json`; later installs of that same declaration reuse the lock with `npm ci`. JavaScript and TypeScript workflows can share that cache; TypeScript transpilation has its own code cache key. Each code cell and each expression still uses a fresh OS process, with that environment directory as its working directory. A relative file path inside a cell is resolved there.
+A workflow has one environment. It is reused when the Node.js version, platform, architecture, and normalized dependency specs match exactly. The first install stores `package-lock.json`; later installs of that same declaration reuse the lock with `npm ci`. JavaScript and TypeScript workflows can share that cache; TypeScript transpilation has its own code cache key. One run starts at most one Node worker, with that environment directory as its working directory. Code cells and expressions in that run share the worker. A relative file path inside a cell is resolved there. Module-level and global state can persist between invocations in the same run, and they are not part of workflow context commit.
 
 By default, Code Cells run with the invoking user's permissions. Only run trusted XML workflows and package dependencies.
 
