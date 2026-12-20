@@ -8,21 +8,32 @@ Four CLI commands: `orcell validate <path>`, `orcell exec <path> [arg...]`, `orc
 
 ```
 CLI
-  └─ XML + XSD validation
-     └─ XML Parser
-        └─ Orchestrator (sequential)
-           ├─ Workflow Context (per run)
-           ├─ Environment Cache (lazy) + js.ts / ts.ts language loaders
-           │  └─ Environment cache <cwd>/.workflow/environments/<sha256>/
-           │     ├─ package.json, optional package-lock.json, node_modules/
-           │     └─ cells/<code-sha256>.mjs
-           ├─ Code Runner (fresh child process per invocation)
-           │  ├─ stdin: context snapshot
-           │  ├─ stdout/stderr: user output and errors
-           │  └─ fd 3: return + state changes + context access events
-           ├─ LLM Runner (subscription CLI, or Vercel AI Gateway)
-           └─ <cwd>/.workflow/<timestamp>-<id>.log (JSON Lines)
+  └─ XML Structure Validation (schemas/workflow.xsd)
+     └─ XML Parser → hierarchical Workflow Model
+        └─ Semantic Validation (names, paths, scopes, goto targets)
+           └─ Orchestrator (temporary linear schedule over the hierarchical model)
+              ├─ Workflow Context (per run)
+              ├─ Environment Cache (lazy) + js.ts / ts.ts language loaders
+              │  └─ Environment cache <cwd>/.workflow/environments/<sha256>/
+              │     ├─ package.json, optional package-lock.json, node_modules/
+              │     └─ cells/<code-sha256>.mjs
+              ├─ Code Runner (fresh child process per invocation)
+              │  ├─ stdin: context snapshot
+              │  ├─ stdout/stderr: user output and errors
+              │  └─ fd 3: return + state changes + context access events
+              ├─ LLM Runner (subscription CLI, or Vercel AI Gateway)
+              └─ <cwd>/.workflow/<timestamp>-<id>.log (JSON Lines)
 ```
+
+## Workflow Model
+
+The core model is independent of XML, Node.js processes, and executor instances. `Workflow` is the root container. `Scope` is a recursive container with an execution mode; this version uses `sequential` only. `code` and `llm` map to one `Step`: `executor` is `code` or `llm`, `content` is the code source or the prompt, executor configuration is a typed object, an optional output contract holds the JSON Schema, and an optional retry policy holds extra LLM attempts. `input`, `goto`, and `exit` stay separate node types. `<description>` is a non-executable node. Comment markers are stripped from execution content and are not mixed into `content`, expressions, or schemas.
+
+Named nodes keep the existing scope path and node name. A step inside nested scopes is `/outer/inner/cell`. Unnamed `goto`, `exit`, and `description` nodes use the enclosing scope path. Identity may include the XML line number. It does not use a random id or a new XML id attribute.
+
+The parser preserves workflow and scope hierarchy and document order. It does not flatten scopes into a cell list. XML structure validation checks the XSD only. Semantic validation then checks path-segment names, scope relationships, goto target resolution through `src/core/path.ts`, and model consistency. `schemas/workflow.xsd` remains the external language specification.
+
+The current orchestrator still walks a temporary linear schedule so input-first order, goto, and exit keep their existing behavior. That schedule is not the workflow model. A later compiler stage will replace this orchestrator.
 
 ## Isolation and caching
 

@@ -1,10 +1,20 @@
-import { readFile } from "node:fs/promises";
-import { fileURLToPath } from "node:url";
-import { XmlCData, XmlDocument, XmlElement, XmlText, XsdValidator } from "libxml2-wasm";
-import { cellReturnPath, resolveReturnPath } from "../core/path.js";
-import type { CodeCell, ExitStep, GotoStep, InputStep, LlmCell, Workflow, WorkflowStep } from "../core/types.js";
-
-const SCHEMA_PATH = fileURLToPath(new URL("../../schemas/workflow.xsd", import.meta.url));
+import { XmlCData, XmlElement, XmlText } from "libxml2-wasm";
+import { cellReturnPath } from "../core/path.js";
+import { validateWorkflowSemantics } from "../core/semantic.js";
+import type {
+  DescriptionNode,
+  ExitNode,
+  GotoNode,
+  InputNode,
+  LlmExecutorConfig,
+  NodeIdentity,
+  Scope,
+  SourceLocation,
+  Step,
+  Workflow,
+  WorkflowNode,
+} from "../core/types.js";
+import { openValidatedDocument } from "./schema.js";
 
 function textWithoutAnnotations(element: XmlElement): string {
   let text = "";
@@ -31,24 +41,27 @@ function optional(element: XmlElement, name: string): string | undefined {
   return element.attr(name)?.value;
 }
 
-function segmentName(element: XmlElement): string {
-  const value = required(element, "name");
-  if (value.includes("/") || value === "." || value === "..") {
-    throw new Error(`<${element.name} name="${value}"> is not a valid path segment`);
-  }
-  return value;
+function flag(element: XmlElement, name: string): boolean {
+  const value = optional(element, name)?.trim();
+  return value === "true" || value === "1";
 }
 
-function assertPathNames(root: XmlElement): void {
-  const visit = (element: XmlElement): void => {
-    if ((element.name === "code" || element.name === "llm" || element.name === "scope" || element.name === "input") && element.attr("name")) {
-      segmentName(element);
-    }
-    for (let node = element.firstChild; node; node = node.next) {
-      if (node instanceof XmlElement) visit(node);
-    }
+function sourceOf(element: XmlElement): SourceLocation | undefined {
+  return element.line > 0 ? { line: element.line } : undefined;
+}
+
+function identity(scopes: readonly string[], index: number, element: XmlElement, name?: string): NodeIdentity {
+  const path = name === undefined
+    ? (scopes.length === 0 ? "/" : `/${scopes.join("/")}`)
+    : cellReturnPath(scopes, name);
+  const source = sourceOf(element);
+  return {
+    path,
+    scopes: [...scopes],
+    ...(name === undefined ? {} : { name }),
+    index,
+    ...(source ? { source } : {}),
   };
-  visit(root);
 }
 
 function singleLine(node: XmlElement, noun: string): string {
@@ -61,126 +74,114 @@ function singleLine(node: XmlElement, noun: string): string {
   return text;
 }
 
-function cellsFrom(root: XmlElement, scopes: readonly string[] = []): WorkflowStep[] {
-  const inputs: InputStep[] = [];
-  const cells: WorkflowStep[] = [];
+function parseStep(element: XmlElement, scopes: readonly string[], index: number): Step {
+  const name = required(element, "name");
+  if (element.name === "code") {
+    return {
+      type: "step",
+      identity: identity(scopes, index, element, name),
+      name,
+      executor: "code",
+      content: textWithoutAnnotations(element),
+      config: { executor: "code" },
+      static: flag(element, "static"),
+    };
+  }
+  const prompt = child(element, "prompt");
+  if (!prompt) throw new Error(`<llm name="${name}"> requires <prompt>`);
+  const output = child(element, "output");
+  const maxOutputTokens = optional(element, "max-output-tokens");
+  const temperature = optional(element, "temperature");
+  const retry = optional(element, "retry");
+  const key = optional(element, "key");
+  const reasoningEffort = optional(element, "reasoning-effort");
+  const config: LlmExecutorConfig = {
+    executor: "llm",
+    model: required(element, "model"),
+    ...(key !== undefined ? { key } : {}),
+    ...(maxOutputTokens !== undefined ? { maxOutputTokens: Number(maxOutputTokens) } : {}),
+    ...(temperature !== undefined ? { temperature: Number(temperature) } : {}),
+    ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+  };
+  return {
+    type: "step",
+    identity: identity(scopes, index, element, name),
+    name,
+    executor: "llm",
+    content: textWithoutAnnotations(prompt),
+    config,
+    ...(output ? { output: { schema: JSON.parse(textWithoutAnnotations(output)) as unknown } } : {}),
+    ...(retry !== undefined ? { retry: { retries: Number(retry) } } : {}),
+    static: flag(element, "static"),
+  };
+}
+
+function parseNodes(root: XmlElement, scopes: readonly string[]): WorkflowNode[] {
+  const nodes: WorkflowNode[] = [];
   for (let node = root.firstChild; node; node = node.next) {
     if (!(node instanceof XmlElement)) continue;
-    if (node.name === "description" || node.name === "comment-start" || node.name === "comment-end") continue;
-    if (node.name === "input") {
-      const step: InputStep = {
-        kind: "input",
-        name: segmentName(node),
-        expression: singleLine(node, "expression"),
-        scopes: [...scopes],
+    if (node.name === "comment-start" || node.name === "comment-end") continue;
+    const index = nodes.length;
+    if (node.name === "description") {
+      const description: DescriptionNode = {
+        type: "description",
+        identity: identity(scopes, index, node),
+        text: textWithoutAnnotations(node),
+        static: flag(node, "static"),
       };
-      inputs.push(step);
+      nodes.push(description);
+      continue;
+    }
+    if (node.name === "input") {
+      const input: InputNode = {
+        type: "input",
+        identity: identity(scopes, index, node, required(node, "name")),
+        name: required(node, "name"),
+        expression: singleLine(node, "expression"),
+      };
+      nodes.push(input);
       continue;
     }
     if (node.name === "scope") {
-      cells.push(...cellsFrom(node, [...scopes, segmentName(node)]));
+      const name = required(node, "name");
+      const scope: Scope = {
+        type: "scope",
+        identity: identity(scopes, index, node, name),
+        name,
+        mode: "sequential",
+        nodes: parseNodes(node, [...scopes, name]),
+      };
+      nodes.push(scope);
       continue;
     }
-    if (node.name === "goto" || node.name === "exit") {
-      const condition = singleLine(node, "condition");
-      if (node.name === "goto") {
-        const step: GotoStep = {
-          kind: "goto",
-          condition,
-          target: required(node, "target"),
-          scopes: [...scopes],
-        };
-        cells.push(step);
-      } else {
-        const stop = optional(node, "stop")?.trim() || "scope";
-        if (stop !== "scope" && stop !== "all") throw new Error(`<exit> has an invalid stop '${stop}'`);
-        const step: ExitStep = { kind: "exit", condition, stop, scopes: [...scopes] };
-        cells.push(step);
-      }
+    if (node.name === "goto") {
+      const goto: GotoNode = {
+        type: "goto",
+        identity: identity(scopes, index, node),
+        condition: singleLine(node, "condition"),
+        target: required(node, "target"),
+      };
+      nodes.push(goto);
+      continue;
+    }
+    if (node.name === "exit") {
+      const stop = optional(node, "stop")?.trim() || "scope";
+      if (stop !== "scope" && stop !== "all") throw new Error(`<exit> has an invalid stop '${stop}'`);
+      const exit: ExitNode = {
+        type: "exit",
+        identity: identity(scopes, index, node),
+        condition: singleLine(node, "condition"),
+        stop,
+      };
+      nodes.push(exit);
       continue;
     }
     if (node.name !== "code" && node.name !== "llm") {
       throw new Error(`Unsupported element <${node.name}> in <${root.name}>`);
     }
-    const name = segmentName(node);
-    if (node.name === "code") {
-      const cell: CodeCell = {
-        kind: "code",
-        name,
-        source: textWithoutAnnotations(node),
-        ...(scopes.length > 0 ? { scopes: [...scopes] } : {}),
-      };
-      cells.push(cell);
-    } else {
-      const prompt = child(node, "prompt");
-      if (!prompt) throw new Error(`<llm name="${name}"> requires <prompt>`);
-      const output = child(node, "output");
-      const maxOutputTokens = optional(node, "max-output-tokens");
-      const temperature = optional(node, "temperature");
-      const retry = optional(node, "retry");
-      const cell: LlmCell = {
-        kind: "llm",
-        name,
-        model: required(node, "model"),
-        key: optional(node, "key"),
-        prompt: textWithoutAnnotations(prompt),
-        outputSchema: output ? JSON.parse(textWithoutAnnotations(output)) as unknown : undefined,
-        maxOutputTokens: maxOutputTokens !== undefined ? Number(maxOutputTokens) : undefined,
-        temperature: temperature !== undefined ? Number(temperature) : undefined,
-        reasoningEffort: optional(node, "reasoning-effort"),
-        retry: retry !== undefined ? Number(retry) : undefined,
-        ...(scopes.length > 0 ? { scopes: [...scopes] } : {}),
-      };
-      cells.push(cell);
-    }
+    nodes.push(parseStep(node, scopes, index));
   }
-  return [...inputs, ...cells];
-}
-
-async function openValidated(path: string): Promise<XmlDocument> {
-  const [xmlSource, schemaSource] = await Promise.all([
-    readFile(path),
-    readFile(SCHEMA_PATH),
-  ]);
-  const schemaDocument = XmlDocument.fromBuffer(schemaSource);
-  let validator: XsdValidator | undefined;
-  let workflowDocument: XmlDocument | undefined;
-  try {
-    validator = XsdValidator.fromDoc(schemaDocument);
-    workflowDocument = XmlDocument.fromBuffer(xmlSource);
-    validator.validate(workflowDocument);
-    const document = workflowDocument;
-    workflowDocument = undefined;
-    return document;
-  } catch (error) {
-    workflowDocument?.dispose();
-    throw new Error(`XML/XSD validation failed for '${path}': ${error instanceof Error ? error.message : String(error)}`);
-  } finally {
-    validator?.dispose();
-    schemaDocument.dispose();
-  }
-}
-
-function assertGotoTargets(cells: readonly WorkflowStep[]): void {
-  const addresses = new Set(
-    cells.flatMap((cell) => cell.kind === "code" || cell.kind === "llm" ? [cellReturnPath(cell.scopes, cell.name)] : []),
-  );
-  for (const cell of cells) {
-    if (cell.kind !== "goto") continue;
-    const address = resolveReturnPath(cell.target, cell.scopes);
-    if (!addresses.has(address)) throw new Error(`Goto target '${cell.target}' was not found`);
-  }
-}
-
-/** Validate well-formedness and the v0.1.0 XSD contract. */
-export async function validateWorkflow(path: string): Promise<void> {
-  const document = await openValidated(path);
-  try {
-    assertPathNames(document.root);
-    assertGotoTargets(cellsFrom(document.root));
-  } finally {
-    document.dispose();
-  }
+  return nodes;
 }
 
 /** `javascript`, `typescript`, or either followed by `@major.minor.patch`. */
@@ -194,18 +195,37 @@ function workflowEnv(value: string | undefined): { lang: "javascript" | "typescr
   return { lang, version };
 }
 
-function workflowFrom(root: XmlElement): Workflow {
+/** Map a validated XML document onto the hierarchical workflow model. Document order is preserved. */
+export function parseWorkflow(root: XmlElement): Workflow {
   const { lang, version } = workflowEnv(optional(root, "env"));
-  const cells = cellsFrom(root);
-  assertGotoTargets(cells);
-  return { lang, version, dependencies: optional(root, "dependencies"), cells };
+  return {
+    type: "workflow",
+    identity: {
+      path: "/",
+      scopes: [],
+      index: 0,
+      ...(sourceOf(root) ? { source: sourceOf(root) } : {}),
+    },
+    lang,
+    version,
+    dependencies: optional(root, "dependencies"),
+    mode: "sequential",
+    nodes: parseNodes(root, []),
+  };
 }
 
-/** Validate, then project the workflow. Comment markers stay out of cell source. */
+/** Validate well-formedness and the v0.1.0 XSD contract, then semantic rules. */
+export async function validateWorkflow(path: string): Promise<void> {
+  await loadWorkflow(path);
+}
+
+/** Validate, parse, and check semantics. Comment markers stay out of step content. */
 export async function loadWorkflow(path: string): Promise<Workflow> {
-  const document = await openValidated(path);
+  const document = await openValidatedDocument(path);
   try {
-    return workflowFrom(document.root);
+    const workflow = parseWorkflow(document.root);
+    validateWorkflowSemantics(workflow);
+    return workflow;
   } finally {
     document.dispose();
   }

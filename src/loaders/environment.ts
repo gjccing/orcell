@@ -2,7 +2,6 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { access, mkdir, readFile, writeFile } from "node:fs/promises";
 import { delimiter, dirname, join, resolve } from "node:path";
-import type { CodeCell } from "../core/types.js";
 import { jsLoader } from "./js.js";
 import { workflowDir } from "../core/paths.js";
 import { nodeExecutable } from "./node-runtime.js";
@@ -164,14 +163,14 @@ export class EnvironmentLoader {
 }
 
 /** Each cell's compiled module lives under its environment, so Node can find node_modules. */
-export async function compileCell(cell: CodeCell, environment: PreparedEnvironment): Promise<string> {
-  const hash = sha256(canonicalJson({ source: cell.source, lang: environment.definition.lang, compiler: environment.definition.compiler }));
+export async function compileCell(source: string, name: string, environment: PreparedEnvironment): Promise<string> {
+  const hash = sha256(canonicalJson({ source, lang: environment.definition.lang, compiler: environment.definition.compiler }));
   const filePath = join(environment.path, "cells", `${hash}.mjs`);
   if (await fileExists(filePath)) return filePath;
   await mkdir(dirname(filePath), { recursive: true });
 
   const loader = selectLoader(environment.definition.lang);
-  const compiled = loader.compile(cell.source, cell.name);
+  const compiled = loader.compile(source, name);
   await writeFile(filePath, compiled);
   return filePath;
 }

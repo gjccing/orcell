@@ -150,7 +150,9 @@ test('scope requires a name and flattens its cells', async () => {
   await writeFile(prompt, `<workflow><llm name="ask" model="cursor"><prompt><![CDATA[Keep {{ wf.getReturn("/score").n < 80 }}]]></prompt></llm></workflow>`);
   assert.equal(invoke('validate', prompt, dir).status, 0);
   const loaded = await loadWorkflow(prompt);
-  assert.equal(loaded.cells[0].prompt, 'Keep {{ wf.getReturn("/score").n < 80 }}');
+  assert.equal(loaded.nodes[0].type, 'step');
+  assert.equal(loaded.nodes[0].executor, 'llm');
+  assert.equal(loaded.nodes[0].content, 'Keep {{ wf.getReturn("/score").n < 80 }}');
 });
 
 test('validate accepts a valid XML and rejects invalid schema', async () => {
@@ -363,15 +365,25 @@ test('input runs before the other steps in its scope', async () => {
     </scope>
   </workflow>`);
   const loaded = await loadWorkflow(file);
-  assert.deepEqual(loaded.cells.map((cell) => `${cell.kind}:${cell.name}`), [
+  assert.deepEqual(loaded.nodes.map((node) => `${node.type}:${node.name ?? ''}`), [
+    'step:root-cell',
     'input:first',
-    'code:root-cell',
+    'scope:box',
+  ]);
+  const box = loaded.nodes[2];
+  assert.equal(box.type, 'scope');
+  assert.deepEqual(box.nodes.map((node) => `${node.type}:${node.name ?? ''}`), [
+    'step:before-inner',
     'input:second',
-    'code:before-inner',
-    'code:box-cell',
+    'step:box-cell',
+    'scope:inner',
+    'step:after',
+  ]);
+  const inner = box.nodes[3];
+  assert.equal(inner.type, 'scope');
+  assert.deepEqual(inner.nodes.map((node) => `${node.type}:${node.name ?? ''}`), [
+    'step:inner-cell',
     'input:third',
-    'code:inner-cell',
-    'code:after',
   ]);
   const run = invoke('exec', file, dir);
   assert.equal(run.status, 0, run.stderr);
@@ -866,10 +878,13 @@ const logger = new RunLogger();
 let message = '';
 try {
   await runCodeCell({
-    kind: 'code',
+    type: 'step',
+    identity: { path: '/box/hang', scopes: ['box'], name: 'hang', index: 0 },
     name: 'hang',
-    scopes: ['box'],
-    source: 'export default function (wf) { wf.setState("n", 1); return new Promise(() => { setInterval(() => {}, 1000); }); }',
+    executor: 'code',
+    content: 'export default function (wf) { wf.setState("n", 1); return new Promise(() => { setInterval(() => {}, 1000); }); }',
+    config: { executor: 'code' },
+    static: false,
   }, wf, environment, logger, 200);
 } catch (error) {
   message = error.message;
