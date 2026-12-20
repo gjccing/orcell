@@ -2,11 +2,11 @@
 
 ## Intent
 
-Orcell is a cell-based XML workflow engine, not a visual editor. Each workflow is a sequence of isolated code and LLM cells. Version 0.0.0 exposes four CLI commands: `orcell validate <file>`, `orcell exec <file> [arg...]`, `orcell alias <name> <file>`, and `orcell run <name> [arg...]`.
+Orcell is a cell-based XML workflow engine, not a visual editor. Each workflow is a sequence of isolated code and LLM cells. Version 0.0.0 exposes `orcell validate <file>`, `orcell build <file>`, `orcell exec <file> [arg...]`, `orcell alias <name> <file>`, `orcell run <name> [arg...]`, and `orcell status <log-file>`. The project package manager is pnpm.
 
 ## Non-negotiable behavior
 
-- `exec` validates the input against `schemas/workflow.xsd` before execution. `alias <name> <file>` validates `<file>` and records `name` in `orcell.commands.json` in the current directory. A path inside that directory is stored relative to the file; a path outside it is stored absolute. `run <name> [arg...]` resolves `name` from that file and executes the recorded workflow with those arguments unchanged. `orcell run <name> [arg...]` is `orcell exec <recorded workflow> [arg...]`. A name is one token: no `/`, no whitespace, and not `.` or `..`.
+- `validate` checks XML, XSD, and semantic rules and does not download, install, build, or execute. `build` validates, prepares, compiles, and generates a program; stdout is only the absolute `workflow.mjs` path. `exec` builds and then executes. `alias <name> <file>` validates `<file>` and records `name` in `orcell.commands.json` in the current directory. The alias points at the workflow source. A path inside that directory is stored relative to the file; a path outside it is stored absolute. `run <name> [arg...]` resolves `name` from that file and executes the current recorded workflow with those arguments unchanged. `orcell run <name> [arg...]` is `orcell exec <recorded workflow> [arg...]`. A name is one token: no `/`, no whitespace, and not `.` or `..`. `status <log-file>` replays that log into a JSON snapshot and does not execute or rebuild. A log without a terminal event is the last observed state.
 - A run owns a distinct Workflow Context. Code cells interact through `wf.getState`, `wf.setState`, `wf.getReturn`, `wf.getReturns`, `wf.env`, `wf.arg`, `wf.args`, `wf.input`. `wf.arg(index)` reads one command-line argument after the workflow filename. Index 0 is the first, and a missing index is undefined. A negative index or an index that is not an integer throws. `wf.args()` returns every argument. `wf.input(name)` reads an `<input>` value. A missing name is undefined. `wf` is the root scope. State and return paths use `/`: a leading `/` starts at `wf`, `./` is the current scope, and `../` walks toward `wf`. A cell inside `<scope>` is addressed as `/scope/cell`, and a cell inside nested scopes as `/outer/inner/cell`. `wf.setState` writes the current scope. `wf.getState("key")` reads the nearest key on the current scope or an ancestor. An explicit path reads that scope's own key. A parent scope cannot read a child scope's state. `wf.getReturn` reads the latest visit of a cell whose path resolves. `wf.getReturns` reads every visit of that cell, in order. A cell with no visit is undefined from `getReturn` and an empty list from `getReturns`.
 - The workflow and each scope run their own `<input>` steps first, in document order. The other steps then run in document order. A `<goto>` on the workflow continues at a code or LLM cell when its condition is truthy, and a falsy condition continues with the next step. A backward `<goto>` repeats until its condition is falsy. A `<goto>`, `<exit>`, or prompt expression that returns undefined fails the run. `<workflow env dependencies>` selects one environment for every code cell and expression. `env` is `javascript` or `typescript`, optionally `language@major.minor.patch`. A `<code>` cell does not set those. One workflow run uses one persistent Node worker whose working directory is that environment; the environment is reused when the Node.js version, platform, architecture, and dependency specs match exactly. Code cells and expressions in the same run share that worker. A code cell or expression stops after 120 seconds. The worker is killed, and pending context changes are not committed. A later invocation starts a new worker. A code cell exports `default function (wf)`. Persistent workers do not isolate module-level or global state between invocations in the same run.
 - `stdout` and `stderr` remain user-facing streams. Function return and pending state changes travel separately over worker IPC. `exec` and `run` then write the last cell return: a string as text, any other value as JSON.
@@ -18,7 +18,8 @@ Orcell is a cell-based XML workflow engine, not a visual editor. Each workflow i
 ## Architecture boundaries
 
 - `src/xml`: parse and validate input.
-- `src/core`: workflow model, semantic validation, and run assembly. `src/runtime/path.ts` is the only state and return path resolver. `<goto target>` uses that same function.
+- `src/app.ts`: application API for validate, build, execute, run, and status.
+- `src/core`: workflow model and semantic validation. `src/runtime/path.ts` is the only state and return path resolver. `<goto target>` uses that same function.
 - `src/runtime`: workflow context, invocation, bootstrap, and lifecycle helpers.
 - `src/events`: execution event contract, publisher, JSONL sink, run state projector, and replay.
 - `src/loaders/js.ts`: JavaScript loader; `src/loaders/ts.ts`: TypeScript loader.
@@ -33,14 +34,14 @@ Orcell is a cell-based XML workflow engine, not a visual editor. Each workflow i
 
 ## Acceptance criteria
 
-After `npm install && npm run build`:
+After `pnpm install && pnpm run build`:
 
 1. `orcell validate examples/hello.xml` exits 0.
 2. Invalid XML or invalid XSD attribute exits nonzero without executing code.
 3. `orcell exec examples/hello.xml` prints a count of 2.
 4. `orcell exec examples/dependencies.xml` installs the workflow dependencies once (npm network required first time).
 5. A run creates `.workflow/<timestamp>-<id>.log` in the current working directory and reuses `.workflow/environments/<hash>/` on subsequent executions.
-6. `npm test` passes.
+6. `pnpm test` passes.
 
 ## Known gaps
 

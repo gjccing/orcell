@@ -24,7 +24,11 @@ function step(overrides = {}) {
 }
 
 function events() {
-  return new EventPublisher('runtime-test');
+  const publisher = new EventPublisher('runtime-test');
+  const collected = [];
+  publisher.subscribe((event) => { collected.push(event); });
+  publisher.events = collected;
+  return publisher;
 }
 
 test('executor registry registers and resolves executors', () => {
@@ -38,7 +42,7 @@ test('executor registry registers and resolves executors', () => {
 });
 
 test('generated programs invoke steps through the runtime without executor branches', async () => {
-  const run = await readFile(resolve('src/core/run.ts'), 'utf8');
+  const run = await readFile(resolve('src/app.ts'), 'utf8');
   const generator = await readFile(resolve('src/generator/javascript.ts'), 'utf8');
   assert.match(run, /execute/);
   assert.doesNotMatch(run, /schedule\(|runtime\.invokeStep|for \(let index/);

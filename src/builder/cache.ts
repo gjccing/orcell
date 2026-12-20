@@ -67,7 +67,6 @@ async function readValidArtifact(
     if (record.format !== builder.format || record.entryPoint !== paths.entryPoint) return null;
     if (record.compiler !== builder.compilerIdentity() || record.environmentIdentity !== environment.resolvedIdentity) return null;
     if (record.contentHash !== sha256(content)) return null;
-    await builder.validateArtifact(paths.file);
     return {
       id,
       kind,

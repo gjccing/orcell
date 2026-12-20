@@ -2,12 +2,14 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import type { ExitNode, GotoNode, InputNode, Step, Workflow, WorkflowNode } from "../core/types.js";
 import { nodeKey } from "../builder/collect.js";
 import type { BuildResult } from "../builder/types.js";
+import { loggedScope, stableNodeId } from "../events/identity.js";
+import type { NodeCatalogEntry } from "../events/types.js";
 import type { PreparedEnvironment } from "../resources/types.js";
 import { cellReturnPath, resolveReturnPath } from "../runtime/path.js";
 import type { GeneratedProgram, ProgramGenerator } from "./types.js";
+import { GENERATOR_VERSION, RUNTIME_ABI_VERSION } from "./version.js";
 
-export const GENERATOR_VERSION = "3";
-export const RUNTIME_ABI_VERSION = "2";
+export { GENERATOR_VERSION, RUNTIME_ABI_VERSION };
 
 interface ScheduledNode {
   node: Step | InputNode | GotoNode | ExitNode;
@@ -63,6 +65,23 @@ export function runtimeBootstrapUrl(): string {
   return moduleUrl("../runtime/bootstrap.js");
 }
 
+function nodeKind(node: Step | InputNode | GotoNode | ExitNode): string {
+  return node.type === "step" ? node.executor : node.type;
+}
+
+function catalog(steps: readonly ScheduledNode[]): NodeCatalogEntry[] {
+  return steps.map(({ node, scopes }) => {
+    const kind = nodeKind(node);
+    return {
+      nodeId: stableNodeId(node.identity, kind),
+      kind,
+      scope: loggedScope(scopes),
+      ...("name" in node && node.name ? { name: node.name } : {}),
+      ...(node.type === "step" ? { cell: node.name } : {}),
+    };
+  });
+}
+
 function nodeMeta(node: { type: string; identity: unknown; name?: string }, scopes: readonly string[], extra: Record<string, unknown> = {}): string {
   return literal({
     kind: node.type === "step" ? (node as Step).executor : node.type,
@@ -71,6 +90,22 @@ function nodeMeta(node: { type: string; identity: unknown; name?: string }, scop
     ...(node.name ? { name: node.name } : {}),
     ...extra,
   });
+}
+
+/** Lightweight program metadata. It does not generate program source. */
+export function describeProgram(workflow: Workflow): {
+  sourceMap: GeneratedProgram["sourceMap"];
+  nodes: NodeCatalogEntry[];
+} {
+  const steps = schedule(workflow.nodes, []);
+  return {
+    sourceMap: steps.map((entry, pc) => ({
+      path: entry.node.identity.path,
+      line: entry.node.identity.source?.line,
+      pc,
+    })),
+    nodes: catalog(steps),
+  };
 }
 
 /** Generate an ESM workflow program with resolved control flow. */
@@ -84,19 +119,19 @@ export class JavaScriptProgramGenerator implements ProgramGenerator {
     environment: PreparedEnvironment;
     workflowPath: string;
     version: string | null;
+    identity?: string;
   }): GeneratedProgram {
     const steps = schedule(input.workflow.nodes, []);
+    const described = describeProgram(input.workflow);
     const targets = new Map<string, number>();
     steps.forEach((entry, index) => {
       if (entry.node.type === "step") targets.set(cellReturnPath(entry.scopes, entry.node.name), index);
     });
 
     const cases: string[] = [];
-    const sourceMap: GeneratedProgram["sourceMap"] = [];
     for (let index = 0; index < steps.length; index += 1) {
       const { node, scopes } = steps[index];
       const next = index + 1;
-      sourceMap.push({ path: node.identity.path, line: node.identity.source?.line, pc: index });
       if (node.type === "input") {
         cases.push(`    case ${index}: { // ${comment(`input ${node.identity.path}${node.identity.source ? ` line ${node.identity.source.line}` : ""}`)}
       await runtime.runNode(${nodeMeta(node, scopes)}, async () => {
@@ -159,6 +194,9 @@ export class JavaScriptProgramGenerator implements ProgramGenerator {
       environment: input.environment,
       build: input.build,
       version: input.version,
+      programIdentity: input.identity ?? "",
+      runtimeAbi: RUNTIME_ABI_VERSION,
+      nodes: described.nodes,
     };
 
     const source = `import { realpathSync } from "node:fs";
@@ -181,8 +219,8 @@ ${cases.join("\n")}
   return result;
 }
 
-export async function execute(args = []) {
-  return executeGeneratedProgram(payload, args, run);
+export async function execute(args = [], options = {}) {
+  return executeGeneratedProgram(payload, args, run, options);
 }
 
 function isDirectEntry() {
@@ -208,10 +246,10 @@ if (isDirectEntry()) {
 `;
 
     return {
-      identity: "",
+      identity: input.identity ?? "",
       source,
       artifacts: input.build.artifacts.map((artifact) => artifact.entryPoint),
-      sourceMap,
+      sourceMap: described.sourceMap,
     };
   }
 }

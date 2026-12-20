@@ -30,8 +30,24 @@ export interface RunEnvironmentInfo {
   hash: string;
 }
 
+/** Executable node listed by a generated program. It is not used to choose control flow. */
+export interface NodeCatalogEntry {
+  nodeId: string;
+  kind: string;
+  scope: string;
+  name?: string;
+  cell?: string;
+}
+
 export type ExecutionEvent =
-  | Envelope<"run-start", { workflow: string; cells: number; environment: RunEnvironmentInfo; programIdentity?: string }>
+  | Envelope<"run-start", {
+    workflow: string;
+    cells: number;
+    environment: RunEnvironmentInfo;
+    programIdentity?: string;
+    runtimeAbi?: string;
+    nodes?: NodeCatalogEntry[];
+  }>
   | Envelope<"run-end", { status: "succeeded"; result?: unknown }>
   | Envelope<"run-error", { status: "failed"; message: string }>
   | Envelope<"run-cancelled", { status: "cancelled"; message: string }>

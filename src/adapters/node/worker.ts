@@ -105,8 +105,11 @@ export class NodeWorker implements Worker {
           this.failAndClose(new Error("Worker IPC send failed"));
           return;
         }
-        const sent = this.child.send({ type: "invoke", ...request });
-        if (sent === false) this.failAndClose(new Error("Worker IPC send failed"));
+        this.child.send({ type: "invoke", ...request }, (error) => {
+          if (!error) return;
+          if (this.current?.request.requestId !== request.requestId) return;
+          this.failAndClose(error instanceof Error ? error : new Error(String(error)));
+        });
       } catch (error) {
         this.failAndClose(error instanceof Error ? error : new Error(String(error)));
       }
@@ -132,9 +135,14 @@ export class NodeWorker implements Worker {
       if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
       await this.waitForExit(child, CLOSE_TIMEOUT_MS);
     }
+    const stillRunning = Boolean(child && child.exitCode === null && child.signalCode === null);
     this.detach(child);
     this.child = undefined;
     this.identities.clear();
+    if (stillRunning) {
+      this.state = "failed";
+      throw new Error("Worker did not terminate");
+    }
     this.state = "closed";
   }
 

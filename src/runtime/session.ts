@@ -28,7 +28,7 @@ export class Runtime {
   }
 
   getRunSnapshot(): RunSnapshot {
-    return this.projector?.snapshot() ?? { status: "unknown", nodes: [] };
+    return this.projector?.snapshot() ?? { status: "unknown", observed: true, nodes: [] };
   }
 
   runNode(call: NodeCall, body: () => Promise<void>): Promise<void> {

@@ -8,7 +8,8 @@ import { canonicalJson, sha256 } from "../resources/identity.js";
 import { lockPath, withResourceLock } from "../resources/lock.js";
 import type { PreparedEnvironment } from "../resources/types.js";
 import { workflowDir } from "../runtime/paths.js";
-import { GENERATOR_VERSION, JavaScriptProgramGenerator, RUNTIME_ABI_VERSION, runtimeBootstrapUrl } from "./javascript.js";
+import { describeProgram, JavaScriptProgramGenerator, runtimeBootstrapUrl } from "./javascript.js";
+import { GENERATOR_VERSION, RUNTIME_ABI_VERSION } from "./version.js";
 import type { GeneratedProgram } from "./types.js";
 
 interface ProgramBinding {
@@ -161,12 +162,12 @@ export async function loadOrGenerateProgram(input: {
 }): Promise<GeneratedProgram & { path: string }> {
   const root = input.cacheRoot ?? workflowDir();
   const identity = programIdentity(input);
-  const generatedPreview = new JavaScriptProgramGenerator().generate(input);
+  const described = describeProgram(input.workflow);
   const binding = programBinding({
     workflowPath: input.workflowPath,
     environment: input.environment,
     build: input.build,
-    sourceMap: generatedPreview.sourceMap,
+    sourceMap: described.sourceMap,
   });
   const bindingId = programBindingIdentity(binding);
   const dir = join(root, "programs", identity, bindingId);
@@ -192,19 +193,19 @@ export async function loadOrGenerateProgram(input: {
         sourceMap: again.sourceMap,
       };
     }
-    generatedPreview.identity = identity;
-    await atomicWrite(path, generatedPreview.source);
+    const generated = new JavaScriptProgramGenerator().generate({ ...input, identity });
+    await atomicWrite(path, generated.source);
     await atomicWrite(`${path}.ready.json`, `${JSON.stringify({
       identity,
       binding: bindingId,
-      hash: sha256(generatedPreview.source),
+      hash: sha256(generated.source),
       abi: RUNTIME_ABI_VERSION,
       generator: GENERATOR_VERSION,
       local: binding,
-      sourceMap: generatedPreview.sourceMap,
+      sourceMap: generated.sourceMap,
     })}\n`);
     const valid = await readValidProgram(path, identity, binding);
     if (!valid) throw new Error(`Generated program '${identity}' failed validation`);
-    return { ...generatedPreview, path, sourceMap: valid.sourceMap };
+    return { ...generated, path, sourceMap: valid.sourceMap };
   });
 }

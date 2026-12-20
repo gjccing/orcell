@@ -2,13 +2,16 @@
 
 ## Scope
 
-Four CLI commands: `orcell validate <path>`, `orcell exec <path> [arg...]`, `orcell alias <name> <path>`, and `orcell run <name> [arg...]`. `exec` validates and executes a workflow file. Arguments after that file are available as `wf.arg` and `wf.args`. The workflow interprets them. The CLI does not define flags of its own. `alias` validates `<path>` and records `<name>` in `orcell.commands.json` in the current directory. A path inside that directory is stored relative to the file; a path outside it is stored absolute. `run` resolves `<name>` and executes the recorded workflow with the same arguments `exec` would take after the filename. A name is one token: no `/`, no whitespace, and not `.` or `..`.
+CLI commands: `orcell validate <path>`, `orcell build <path>`, `orcell exec <path> [arg...]`, `orcell alias <name> <path>`, `orcell run <name> [arg...]`, and `orcell status <log-file>`. `validate` checks XML, XSD, and semantic rules. `build` prepares, compiles, and generates a program, then prints only that program path. `exec` builds and executes a workflow file. Arguments after that file are available as `wf.arg` and `wf.args`. The workflow interprets them. The CLI does not define flags of its own. `alias` validates `<path>` and records `<name>` in `orcell.commands.json` in the current directory. The alias stores the workflow source, not a build product. A path inside that directory is stored relative to the file; a path outside it is stored absolute. `run` resolves `<name>` and executes the current recorded workflow through the same application API as `exec`. A name is one token: no `/`, no whitespace, and not `.` or `..`. `status` replays an execution log into a JSON snapshot and does not execute, rebuild, or start a worker.
+
+The application API is `validateWorkflow`, `buildWorkflowFile`, `executeBuiltProgram`, `runWorkflow`, and `readRunStatus`. `runWorkflow` is build followed by execute. A build product records program identity, program path, prepared environment identity, artifact references, source map, and runtime ABI. It does not hold a runtime, worker, executor, or live context.
 
 ## Execution
 
 ```
 CLI
-  └─ XML Structure Validation (schemas/workflow.xsd)
+  └─ Application API
+     └─ XML Structure Validation (schemas/workflow.xsd)
      └─ XML Parser → hierarchical Workflow Model
         └─ Semantic Validation (names, paths, scopes, goto targets)
            └─ Resource Resolver → Resource Requirements
@@ -64,9 +67,9 @@ The artifact builder chooses the format, file extension, and whether the artifac
 
 Goto targets and scope exits are resolved while the program is generated. The generated program uses a static program counter and `switch`. It calls `runtime.invokeStep` and `runtime.evaluate`. Description nodes produce no instructions. Input-first order, nested scopes, forward and backward goto, exit scope, exit all, and the last successful cell return stay as they are.
 
-`src/runtime/bootstrap.ts` creates the context, event publisher, executor registry, and runtime for one run. It writes one terminal run event after execution and worker cleanup. It does not interpret a workflow.
+`src/runtime/bootstrap.ts` creates the context, event publisher, executor registry, and runtime for one run. Callers can subscribe and obtain a run handle before the first event. It writes one terminal run event after execution and worker cleanup. It does not interpret a workflow. A generated program that names an incompatible runtime ABI, a missing environment, or a missing artifact fails with a clear error. Runtime does not rebuild, download, or reinstall.
 
-Generated programs are cached at `.workflow/programs/<semantic-identity>/<local-binding>/workflow.mjs`. The semantic identity covers execution-relevant workflow content, artifact references, resolved environment identity, generator version, and runtime ABI version. It does not include a machine-absolute path. The local binding records the workflow source path, prepared environment location, runtime bootstrap location, source map, and artifact references. Cache reuse requires both identities to match, so two workflow files with the same content do not share the wrong local paths. A cache hit keeps the stored source map. Generated strings and comments are serialized so workflow text cannot break the program. An unchanged workflow reuses the program. A control-flow edit regenerates the program and leaves unrelated cell artifacts in place. `node workflow.mjs arg...` runs that program with the prepared environment and artifacts, without the CLI, the original XML, or another build.
+Generated programs are cached at `.workflow/programs/<semantic-identity>/<local-binding>/workflow.mjs`. The semantic identity covers execution-relevant workflow content, artifact references, resolved environment identity, generator version, and runtime ABI version. It does not include a machine-absolute path. The local binding records the workflow source path, prepared environment location, runtime bootstrap location, source map, and artifact references. Cache reuse requires both identities to match, so two workflow files with the same content do not share the wrong local paths. Metadata and binding are computed without generating program source. A valid cache hit keeps the stored source and source map. Generated strings and comments are serialized so workflow text cannot break the program. An unchanged workflow reuses the environment, artifacts, and program. Changing one cell rebuilds that artifact and regenerates the program. A control-flow edit regenerates the program and leaves unrelated cell artifacts in place. A dependency change prepares a new environment and rebuilds incompatible artifacts. A runtime ABI change invalidates the program cache. An artifact that already passed content-hash and compatibility checks is reused without another `node --check`. `node workflow.mjs arg...` runs that program with the prepared environment and artifacts, without the CLI, the original XML, or another build.
 
 ## Workers
 
@@ -88,7 +91,7 @@ The code executor looks up a built artifact and invokes it through the run worke
 
 ## Resources and environments
 
-A run follows this order: load the workflow, resolve resource requirements, prepare one environment, build artifacts, generate the program, initialize the runtime, then execute that program. Resource resolution and environment materialization are separate. `validate` still performs only the existing validation and does not prepare an environment, build artifacts, or generate a program.
+A run follows this order: load the workflow, resolve resource requirements, prepare one environment, build artifacts, generate the program, initialize the runtime, then execute that program. Resource resolution and environment materialization are separate. `validate` still performs only the existing validation and does not prepare an environment, build artifacts, or generate a program. `build` prepares, compiles, and generates without executing.
 
 `src/resources/resolver.ts` reads the workflow language, runtime version, and dependency declaration, selects a language adapter, and returns standardized `ResourceRequirements` plus a repeatable identity. It does not download a runtime, install dependencies, compile a cell, or start a process.
 
@@ -144,15 +147,26 @@ Runtime, executors, and workers publish typed execution events. They do not writ
 
 Node identity is stable for one workflow revision. Named nodes use their path. Unnamed control nodes use structural position. Each entry into a node creates a visit id. Each attempt in that visit creates an attempt id. Each worker request creates a request id. Prompt expressions keep the LLM node, visit, attempt, and expression occurrence.
 
-The projector derives run and node status from events only. It returns a read-only snapshot. Replay reads a JSONL log, ignores a trailing incomplete line, checks schema version, run id, and sequence order, and rebuilds the same observability snapshot. A log without a terminal event stays `running`. Replay does not execute the workflow or restore business context.
+The generated program lists every executable node. At run start the projector records those nodes as `not-run`. Later updates use visit id and attempt id. A new visit starts without the previous visit's error or attempt state. The projector derives run and node status from events only. It returns a read-only snapshot. Replay reads a JSONL log, ignores a trailing incomplete line, checks schema version, run id, and sequence order, and rebuilds the same observability snapshot. A log without a terminal event stays `running`. That status is the last observation, not proof that a process is still alive. Replay does not execute the workflow or restore business context.
+
+The publisher does not keep an unbounded event history. Published events are frozen. A sink write, flush, or close failure is reported as an observability error and does not replace the workflow result.
 
 ```js
+import { buildWorkflowFile, executeBuiltProgram } from "./dist/app.js";
 import { replayRunEvents } from "./dist/events/index.js";
 
-runtime.subscribe((event) => {
-  // live execution event
+const product = await buildWorkflowFile("examples/hello.xml");
+await executeBuiltProgram(product, [], {
+  subscribe(event) {
+    // live execution event
+  },
+  onReady(handle) {
+    handle.subscribe((event) => {
+      // subscription is available before the first event
+    });
+    const snapshot = handle.getRunSnapshot();
+  },
 });
-const snapshot = runtime.getRunSnapshot();
 const historical = await replayRunEvents(".workflow/<timestamp>-<id>.log");
 ```
 

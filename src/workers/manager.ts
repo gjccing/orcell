@@ -141,12 +141,20 @@ export class WorkerManager {
         payload: { pid: live.worker.pid },
       });
     }
-    await live.worker.close().catch(() => undefined);
-    await this.events?.publish({
-      type: "worker-closed",
-      workerId: live.workerId,
-      payload: { pid: live.worker.pid },
-    });
+    let terminated = false;
+    try {
+      await live.worker.close();
+      terminated = live.worker.state === "closed";
+    } catch {
+      terminated = live.worker.state === "closed";
+    }
+    if (terminated) {
+      await this.events?.publish({
+        type: "worker-closed",
+        workerId: live.workerId,
+        payload: { pid: live.worker.pid },
+      });
+    }
     if (this.live === live) this.live = undefined;
   }
 

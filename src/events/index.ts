@@ -1,5 +1,5 @@
 export { EVENT_SCHEMA_VERSION } from "./types.js";
-export type { EventSink, EventType, ExecutionEvent, NodeStatus, RunStatus } from "./types.js";
+export type { EventSink, EventType, ExecutionEvent, NodeCatalogEntry, NodeStatus, RunStatus } from "./types.js";
 export { loggedScope, newAttemptId, newRunId, newVisitId, newWorkerId, stableNodeId } from "./identity.js";
 export { EventPublisher } from "./publisher.js";
 export { JsonlEventSink } from "./jsonl.js";

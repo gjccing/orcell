@@ -17,6 +17,13 @@ import { WorkerManager } from '../dist/workers/manager.js';
 
 const cli = resolve('dist/cli.js');
 
+function collect(publisher) {
+  const collected = [];
+  publisher.subscribe((event) => { collected.push(event); });
+  publisher.events = collected;
+  return publisher;
+}
+
 async function logs(dir) {
   const names = (await readdir(join(dir, '.workflow'))).filter((name) => name.endsWith('.log'));
   const events = [];
@@ -93,7 +100,7 @@ test('retry creates a new attempt and commits state once', async () => {
     },
   });
   const wf = new WorkflowContext([]);
-  const events = new EventPublisher('retry-run');
+  const events = collect(new EventPublisher('retry-run'));
   const projector = new RunStateProjector();
   events.addSink(projector);
   const runtime = new Runtime(wf, events, registry, { evaluate: async () => undefined });
@@ -199,7 +206,7 @@ test('timeout and crash publish worker failure events and clean up before recove
     mode: 'sequential',
     nodes: [hang, next],
   }, environment, new NodeArtifactBuilder(environment), join(recover, '.workflow'));
-  const events = new EventPublisher('recover-run');
+  const events = collect(new EventPublisher('recover-run'));
   const workers = new WorkerManager(() => createNodeWorker(environment), events);
   const registry = new ExecutorRegistry();
   registry.register(new CodeExecutor(environment, build, workers, 200));
@@ -230,7 +237,7 @@ test('run cancellation stops later cells and does not retry or commit', async ()
     },
   });
   const wf = new WorkflowContext([]);
-  const events = new EventPublisher('cancel-run');
+  const events = collect(new EventPublisher('cancel-run'));
   await assert.rejects(
     () => invokeStep({
       type: 'step',
@@ -363,4 +370,110 @@ test('jsonl sink flushes accepted events and subscribers can unsubscribe', async
   const replayed = await replayRunEvents(path);
   assert.equal(replayed.status, 'succeeded');
   assert.equal(projector.snapshot().status, 'succeeded');
+});
+
+test('run start lists every node as not-run and later visits do not inherit earlier errors', async () => {
+  const projector = new RunStateProjector();
+  projector.apply({
+    schemaVersion: '1',
+    runId: 'seed-run',
+    type: 'run-start',
+    sequence: 1,
+    timestamp: '2026-01-01T00:00:00.000Z',
+    payload: {
+      workflow: 'x',
+      cells: 2,
+      environment: { lang: 'javascript', version: null, runtime: 'node@22.0.0', hash: 'h' },
+      nodes: [
+        { nodeId: '/work', kind: 'code', scope: '/', name: 'work', cell: 'work' },
+        { nodeId: '/later', kind: 'code', scope: '/', name: 'later', cell: 'later' },
+      ],
+    },
+  });
+  assert.equal(projector.nodeStatus('/work').status, 'not-run');
+  assert.equal(projector.nodeStatus('/later').status, 'not-run');
+  assert.equal(projector.snapshot().nodes.length, 2);
+
+  projector.apply({
+    schemaVersion: '1', runId: 'seed-run', type: 'cell-start', sequence: 2,
+    timestamp: '2026-01-01T00:00:01.000Z', nodeId: '/work', visitId: 'visit-1',
+    payload: { kind: 'code', scope: '/', name: 'work', cell: 'work' },
+  });
+  projector.apply({
+    schemaVersion: '1', runId: 'seed-run', type: 'attempt-start', sequence: 3,
+    timestamp: '2026-01-01T00:00:01.100Z', nodeId: '/work', visitId: 'visit-1', attemptId: 'attempt-1',
+    payload: { cell: 'work', attempt: 1 },
+  });
+  projector.apply({
+    schemaVersion: '1', runId: 'seed-run', type: 'attempt-end', sequence: 4,
+    timestamp: '2026-01-01T00:00:01.200Z', nodeId: '/work', visitId: 'visit-1', attemptId: 'attempt-1',
+    payload: { cell: 'work', attempt: 1, status: 'failed', message: 'first failed' },
+  });
+  projector.apply({
+    schemaVersion: '1', runId: 'seed-run', type: 'cell-end', sequence: 5,
+    timestamp: '2026-01-01T00:00:01.300Z', nodeId: '/work', visitId: 'visit-1',
+    payload: { kind: 'code', scope: '/', name: 'work', cell: 'work', status: 'failed', duration: 300, message: 'first failed' },
+  });
+  projector.apply({
+    schemaVersion: '1', runId: 'seed-run', type: 'cell-start', sequence: 6,
+    timestamp: '2026-01-01T00:00:02.000Z', nodeId: '/work', visitId: 'visit-2',
+    payload: { kind: 'code', scope: '/', name: 'work', cell: 'work' },
+  });
+  const current = projector.nodeStatus('/work');
+  assert.equal(current.visitCount, 2);
+  assert.equal(current.status, 'running');
+  assert.equal(current.latestError, undefined);
+  assert.equal(current.currentAttempt, undefined);
+  assert.equal(current.visits[0].error, 'first failed');
+  assert.equal(current.visits[1].visitId, 'visit-2');
+  assert.equal(current.visits[1].error, undefined);
+
+  projector.apply({
+    schemaVersion: '1', runId: 'seed-run', type: 'cell-end', sequence: 7,
+    timestamp: '2026-01-01T00:00:02.100Z', nodeId: '/work', visitId: 'visit-1',
+    payload: { kind: 'code', scope: '/', name: 'work', cell: 'work', status: 'failed', duration: 1, message: 'late first visit' },
+  });
+  assert.equal(projector.nodeStatus('/work').status, 'running');
+  assert.equal(projector.nodeStatus('/work').visits[0].error, 'late first visit');
+  assert.equal(projector.nodeStatus('/work').visits[1].status, 'running');
+});
+
+test('published events are frozen and sink close failure does not throw', async () => {
+  const publisher = new EventPublisher('freeze-run');
+  publisher.addSink({
+    async write() {},
+    async flush() {},
+    async close() { throw new Error('close failed'); },
+  });
+  const event = await publisher.publish({
+    type: 'run-start',
+    payload: { workflow: 'x', cells: 1, environment: { lang: 'javascript', version: null, runtime: 'node@22.0.0', hash: 'h' } },
+  });
+  assert.equal(Object.isFrozen(event), true);
+  assert.equal(Object.isFrozen(event.payload), true);
+  assert.throws(() => { event.payload.workflow = 'changed'; });
+  await publisher.close();
+});
+
+test('generated programs embed program identity and node metadata', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'orcell-events-id-'));
+  const file = join(dir, 'hello.xml');
+  await writeFile(file, `<workflow>
+    <code name="n">export default () => 1</code>
+    <code name="later">export default () => 2</code>
+  </workflow>`);
+  const run = spawnSync(process.execPath, [cli, 'exec', file], { encoding: 'utf8', cwd: dir, timeout: 20000 });
+  assert.equal(run.status, 0, run.stderr);
+  const events = await logs(dir);
+  const start = events.find((event) => event.type === 'run-start');
+  assert.equal(typeof start.programIdentity, 'string');
+  assert.equal(start.programIdentity.length > 0, true);
+  assert.equal(start.payload.programIdentity, start.programIdentity);
+  assert.equal(start.payload.nodes.some((node) => node.nodeId === '/n'), true);
+  assert.equal(start.payload.nodes.some((node) => node.nodeId === '/later'), true);
+  const generated = (await readdir(join(dir, '.workflow', 'programs'), { recursive: true }))
+    .map((name) => join(dir, '.workflow', 'programs', String(name)))
+    .find((name) => name.endsWith('workflow.mjs'));
+  const source = await readFile(generated, 'utf8');
+  assert.match(source, new RegExp(start.programIdentity));
 });

@@ -4,18 +4,19 @@ XML-defined workflows made of independent **Code Cells** and **LLM Cells**. Type
 
 ## Requirements
 
-- Node.js **22+** and npm
+- Node.js **22+** and pnpm
 - API key for LLM Cell examples (optional)
-- Internet access for `npm install`, including environment-local dependencies when declared
+- Internet access for `pnpm install`, including environment-local npm dependencies when a workflow declares them
 
 ## Get started
 
 ```bash
-npm install
-npm run build
+pnpm install
+pnpm run build
 npm link
 
 orcell validate examples/hello.xml
+orcell build examples/hello.xml
 orcell exec examples/hello.xml
 ```
 
@@ -25,14 +26,18 @@ Run without global CLI linking: `node dist/cli.js exec examples/hello.xml`.
 
 | Command | Meaning |
 | --- | --- |
-| `orcell validate path/to/workflow.xml` | XML syntax + `schemas/workflow.xsd` validation; no execution |
-| `orcell exec path/to/workflow.xml [arg...]` | Validate, then execute. Each scope runs its `<input>` steps first. A `<goto>` can continue at an earlier cell |
-| `orcell alias <name> path/to/workflow.xml` | Record `name` in `orcell.commands.json` in the current directory. The workflow is validated first |
-| `orcell run <name> [arg...]` | Execute the workflow recorded for `name`. Arguments after the name are passed through as `wf.arg` |
+| `orcell validate path/to/workflow.xml` | XML syntax, `schemas/workflow.xsd`, and semantic validation; no download, install, build, or execution |
+| `orcell build path/to/workflow.xml` | Validate, prepare the environment, build artifacts, and generate `workflow.mjs`. stdout is only that absolute program path |
+| `orcell exec path/to/workflow.xml [arg...]` | Build, then execute. Each scope runs its `<input>` steps first. A `<goto>` can continue at an earlier cell |
+| `orcell alias <name> path/to/workflow.xml` | Record `name` in `orcell.commands.json` in the current directory. The workflow is validated first. The alias points at the workflow source |
+| `orcell run <name> [arg...]` | Execute the latest workflow source recorded for `name`. Arguments after the name are passed through as `wf.arg` |
+| `orcell status path/to/run.log` | Replay an execution event log and print the last observed run snapshot as JSON |
 
 `orcell run check examples/jobs.xml extra` is `orcell exec commands/check.xml examples/jobs.xml extra` when `check` is recorded as `commands/check.xml`. Those arguments stay as written. The recorded workflow decides what they mean. A name is one token: it cannot contain `/` or whitespace, and it cannot be `.` or `..`. A path inside the current directory is stored relative to `orcell.commands.json`. A path outside it is stored absolute. Recording the same name again replaces that entry.
 
-CLI usage errors return exit code 2; validation/execution errors return 1; success returns 0. `validate` prints `Valid XML/XSD:` and the absolute path. `alias` prints `Alias <name>:` and the stored path. `exec` and `run` stream cell output, then write the last cell return: a string as text, any other value as JSON. A last return of `undefined` adds no final line. Validation rejects a `<goto>` whose target does not resolve to a code or LLM cell.
+CLI usage errors return exit code 2; validation, resource, build, and execution errors return 1; cancellation returns 130; success returns 0. `validate` prints `Valid XML/XSD:` and the absolute path. `build` writes progress to stderr and the generated program path to stdout. `alias` prints `Alias <name>:` and the stored path. `exec` and `run` stream cell output, then write the last cell return: a string as text, any other value as JSON. A last return of `undefined` adds no final line. `status` prints a JSON snapshot of the last observed run and node state. A log without a terminal event is that last observation; it does not prove a process is still running. Validation rejects a `<goto>` whose target does not resolve to a code or LLM cell.
+
+`node <generated-program-path> [arg...]` runs a previously built program. It does not read the XML, rebuild, download a runtime, or reinstall dependencies. The local runtime library and prepared environment must still be present.
 
 ## Examples
 
@@ -126,16 +131,16 @@ By default, Code Cells run with the invoking user's permissions. Only run truste
 ## Development
 
 ```bash
-npm run typecheck
-npm test
-npm run build
+pnpm run typecheck
+pnpm test
+pnpm run build
 ```
 
 Detailed architecture and IPC: [docs/architecture.md](docs/architecture.md).
 
 ## v0.0.0
 
-`orcell run <file>` is now `orcell exec <file>`. `orcell alias <name> <workflow.xml>` records a name in `orcell.commands.json`. `orcell run <name> [arg...]` executes that workflow and passes the arguments through.
+`orcell run <file>` is now `orcell exec <file>`. `orcell alias <name> <workflow.xml>` records a name in `orcell.commands.json`. `orcell run <name> [arg...]` executes that workflow and passes the arguments through. `orcell build` writes a generated program. `orcell status` replays an execution log.
 
 v0.1.0 froze the XSD, `wf`, and the environment rules. Those stay as they are.
 

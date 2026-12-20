@@ -12,14 +12,26 @@ export interface PublishInput<T extends EventType = EventType> {
   artifactId?: string;
 }
 
-function safeClone<T>(value: T): T {
-  return JSON.parse(JSON.stringify(value)) as T;
+function freeze<T>(value: T): T {
+  if (value && typeof value === "object") {
+    Object.freeze(value);
+    for (const item of Object.values(value as object)) freeze(item);
+  }
+  return value;
+}
+
+function reportObservability(error: unknown): void {
+  const message = error instanceof Error ? error.message : String(error);
+  try {
+    process.stderr.write(`Observability error: ${message}\n`);
+  } catch {
+    /* Observability failure must not replace the workflow result. */
+  }
 }
 
 /** Run-scoped publisher. It assigns envelopes and does not execute cells or control workers. */
 export class EventPublisher {
   readonly runId: string;
-  readonly events: ExecutionEvent[] = [];
   private sequence = 0;
   private readonly sinks: EventSink[] = [];
   private readonly listeners = new Set<EventListener>();
@@ -41,10 +53,10 @@ export class EventPublisher {
     };
   }
 
-  publish<T extends EventType>(input: PublishInput<T>): Promise<ExecutionEvent> {
-    if (this.closed) return Promise.resolve(this.events.at(-1) as ExecutionEvent);
+  publish<T extends EventType>(input: PublishInput<T>): Promise<ExecutionEvent | undefined> {
+    if (this.closed) return Promise.resolve(undefined);
     this.sequence += 1;
-    const event = Object.freeze(safeClone({
+    const event = freeze({
       schemaVersion: EVENT_SCHEMA_VERSION,
       runId: this.runId,
       type: input.type,
@@ -58,22 +70,33 @@ export class EventPublisher {
       ...(input.requestId ? { requestId: input.requestId } : {}),
       ...(input.artifactId ? { artifactId: input.artifactId } : {}),
       payload: input.payload,
-    })) as ExecutionEvent;
-    this.events.push(event);
-    this.chain = this.chain.then(() => this.dispatch(event));
+    }) as ExecutionEvent;
+    this.chain = this.chain.then(() => this.dispatch(event)).catch(reportObservability);
     return this.chain.then(() => event);
   }
 
   flush(): Promise<void> {
     return this.chain.then(async () => {
-      for (const sink of this.sinks) await sink.flush();
-    });
+      for (const sink of this.sinks) {
+        try {
+          await sink.flush();
+        } catch (error) {
+          reportObservability(error);
+        }
+      }
+    }).catch(reportObservability);
   }
 
   async close(): Promise<void> {
     this.closed = true;
     await this.flush();
-    for (const sink of this.sinks) await sink.close?.();
+    for (const sink of this.sinks) {
+      try {
+        await sink.close?.();
+      } catch (error) {
+        reportObservability(error);
+      }
+    }
   }
 
   private async dispatch(event: ExecutionEvent): Promise<void> {
@@ -81,16 +104,14 @@ export class EventPublisher {
       try {
         await sink.write(event);
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        process.stderr.write(`Observability error: ${message}\n`);
+        reportObservability(error);
       }
     }
-    for (const listener of this.listeners) {
+    for (const listener of [...this.listeners]) {
       try {
         await listener(event);
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        process.stderr.write(`Observability error: ${message}\n`);
+        reportObservability(error);
       }
     }
   }

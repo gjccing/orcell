@@ -1,4 +1,4 @@
-import type { EventSink, ExecutionEvent, NodeStatus, RunStatus, TerminalStatus } from "./types.js";
+import type { EventSink, ExecutionEvent, NodeCatalogEntry, NodeStatus, RunStatus, TerminalStatus } from "./types.js";
 
 export interface AttemptRecord {
   attemptId?: string;
@@ -22,6 +22,10 @@ export interface VisitRecord {
 
 export interface NodeRecord {
   nodeId: string;
+  kind?: string;
+  scope?: string;
+  name?: string;
+  cell?: string;
   status: NodeStatus;
   visitCount: number;
   currentAttempt?: number;
@@ -36,6 +40,8 @@ export interface NodeRecord {
 export interface RunSnapshot {
   runId?: string;
   status: RunStatus | "unknown";
+  /** Last observed status. A running snapshot does not mean a process is still alive. */
+  observed: true;
   terminal?: TerminalStatus;
   nodes: NodeRecord[];
 }
@@ -62,7 +68,10 @@ export class RunStateProjector implements EventSink {
 
   apply(event: ExecutionEvent): void {
     this.runId ??= event.runId;
-    if (event.type === "run-start") this.status = "running";
+    if (event.type === "run-start") {
+      this.status = "running";
+      for (const entry of event.payload.nodes ?? []) this.seed(entry);
+    }
     if (event.type === "run-end" && !this.terminal) {
       this.status = "succeeded";
       this.terminal = "succeeded";
@@ -79,10 +88,6 @@ export class RunStateProjector implements EventSink {
     if (!nodeId) return;
     const node = this.node(nodeId);
     if (event.type === "cell-start") {
-      node.status = "running";
-      node.startedAt = event.timestamp;
-      node.finishedAt = undefined;
-      node.duration = undefined;
       node.visitCount += 1;
       node.visits.push({
         visitId: event.visitId,
@@ -90,45 +95,45 @@ export class RunStateProjector implements EventSink {
         startedAt: event.timestamp,
         attempts: [],
       });
+      this.refresh(node);
+      return;
     }
+    const visit = this.visit(node, event.visitId);
     if (event.type === "cell-end") {
-      const visit = node.visits.at(-1);
-      node.status = event.payload.status;
-      node.finishedAt = event.timestamp;
-      node.duration = event.payload.duration;
-      if (event.payload.message) node.latestError = event.payload.message;
-      if (visit) {
-        visit.status = event.payload.status;
-        visit.finishedAt = event.timestamp;
-        visit.duration = event.payload.duration;
-        if (event.payload.message) visit.error = event.payload.message;
-      }
+      if (!visit) return;
+      visit.status = event.payload.status;
+      visit.finishedAt = event.timestamp;
+      visit.duration = event.payload.duration;
+      if (event.payload.message) visit.error = event.payload.message;
+      this.refresh(node);
+      return;
     }
     if (event.type === "attempt-start") {
-      node.status = "running";
-      node.currentAttempt = event.payload.attempt;
-      const visit = node.visits.at(-1);
-      visit?.attempts.push({
-        attemptId: event.attemptId,
-        attempt: event.payload.attempt,
-        status: "running",
-        startedAt: event.timestamp,
-      });
+      if (!visit || !event.attemptId) return;
+      if (!visit.attempts.some((attempt) => attempt.attemptId === event.attemptId)) {
+        visit.attempts.push({
+          attemptId: event.attemptId,
+          attempt: event.payload.attempt,
+          status: "running",
+          startedAt: event.timestamp,
+        });
+      }
+      this.refresh(node);
+      return;
     }
     if (event.type === "attempt-end") {
-      const visit = node.visits.at(-1);
-      const attempt = visit?.attempts.at(-1);
-      if (attempt && attempt.status === "running") {
-        attempt.status = event.payload.status;
-        attempt.finishedAt = event.timestamp;
-        if (event.payload.message) attempt.error = event.payload.message;
-      }
-      if (event.payload.status === "failed" && event.payload.message) node.latestError = event.payload.message;
+      const attempt = visit?.attempts.find((item) => item.attemptId === event.attemptId);
+      if (!attempt || attempt.status !== "running") return;
+      attempt.status = event.payload.status;
+      attempt.finishedAt = event.timestamp;
+      if (event.payload.message) attempt.error = event.payload.message;
+      this.refresh(node);
+      return;
     }
     if (event.type === "return") {
-      node.latestReturn = event.payload.value;
-      const visit = node.visits.at(-1);
-      if (visit) visit.returnValue = event.payload.value;
+      if (!visit) return;
+      visit.returnValue = event.payload.value;
+      this.refresh(node);
     }
   }
 
@@ -136,6 +141,7 @@ export class RunStateProjector implements EventSink {
     return clone({
       runId: this.runId,
       status: this.status,
+      observed: true,
       terminal: this.terminal,
       nodes: [...this.nodes.values()],
     });
@@ -150,6 +156,14 @@ export class RunStateProjector implements EventSink {
     });
   }
 
+  private seed(entry: NodeCatalogEntry): void {
+    const record = this.node(entry.nodeId);
+    record.kind ??= entry.kind;
+    record.scope ??= entry.scope;
+    if (entry.name) record.name ??= entry.name;
+    if (entry.cell) record.cell ??= entry.cell;
+  }
+
   private node(nodeId: string): NodeRecord {
     let record = this.nodes.get(nodeId);
     if (!record) {
@@ -157,5 +171,29 @@ export class RunStateProjector implements EventSink {
       this.nodes.set(nodeId, record);
     }
     return record;
+  }
+
+  private visit(node: NodeRecord, visitId: string | undefined): VisitRecord | undefined {
+    if (!visitId) return undefined;
+    return node.visits.find((visit) => visit.visitId === visitId);
+  }
+
+  /** Node summary follows the open visit, identified by visit id, not by event arrival order. */
+  private refresh(node: NodeRecord): void {
+    const current = [...node.visits].reverse().find((visit) => visit.status === "running") ?? node.visits.at(-1);
+    if (!current) {
+      node.status = "not-run";
+      node.currentAttempt = undefined;
+      node.latestError = undefined;
+      return;
+    }
+    node.status = current.status;
+    node.startedAt = current.startedAt;
+    node.finishedAt = current.finishedAt;
+    node.duration = current.duration;
+    node.latestError = current.error;
+    node.latestReturn = current.returnValue;
+    const attempt = [...current.attempts].reverse().find((item) => item.status === "running") ?? current.attempts.at(-1);
+    node.currentAttempt = attempt?.attempt;
   }
 }

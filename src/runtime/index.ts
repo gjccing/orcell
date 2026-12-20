@@ -17,6 +17,7 @@ export { ExecutorRegistry } from "./registry.js";
 export { invokeStep } from "./invoke.js";
 export { Runtime } from "./session.js";
 export { executeGeneratedProgram } from "./bootstrap.js";
+export type { RunHandle, RunOptions } from "./bootstrap.js";
 export { loggedScope, runNode } from "./lifecycle.js";
 export type { NodeCall } from "./lifecycle.js";
 export type {
