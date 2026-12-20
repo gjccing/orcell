@@ -40,10 +40,13 @@ test('executor registry registers and resolves executors', () => {
   assert.throws(() => registry.resolve('missing'), /not registered/);
 });
 
-test('orchestrator invokes steps through the runtime without executor branches', async () => {
-  const source = await readFile(resolve('src/core/run.ts'), 'utf8');
-  assert.match(source, /runtime\.invokeStep/);
-  assert.doesNotMatch(source, /runCodeCell|runLlmCell|executor === ["']code["']|executor === ["']llm["']/);
+test('generated programs invoke steps through the runtime without executor branches', async () => {
+  const run = await readFile(resolve('src/core/run.ts'), 'utf8');
+  const generator = await readFile(resolve('src/generator/javascript.ts'), 'utf8');
+  assert.match(run, /execute/);
+  assert.doesNotMatch(run, /schedule\(|runtime\.invokeStep|for \(let index/);
+  assert.match(generator, /runtime\.invokeStep/);
+  assert.doesNotMatch(generator, /runCodeCell|runLlmCell|executor === ["']code["']|executor === ["']llm["']/);
 });
 
 test('executor contract stays independent of a Node.js environment', async () => {

@@ -18,10 +18,12 @@ Orcell is a cell-based XML workflow engine, not a visual editor. Each workflow i
 ## Architecture boundaries
 
 - `src/xml`: parse and validate input.
-- `src/core`: run context, orchestration, expression resolver, logging. `src/core/path.ts` is the only state and return path resolver. `<goto target>` uses that same function.
+- `src/core`: workflow model, semantic validation, and run assembly. `src/runtime/path.ts` is the only state and return path resolver. `<goto target>` uses that same function.
+- `src/runtime`: workflow context, invocation, logging, bootstrap, and lifecycle helpers.
 - `src/loaders/js.ts`: JavaScript loader; `src/loaders/ts.ts`: TypeScript loader.
 - `src/resources`: resource requirement resolution and environment cache.
 - `src/builder`: workflow artifact collection, cache, and build result.
+- `src/generator`: JavaScript program generation and program cache.
 - `src/adapters/node`: Node.js runtime, npm install, artifact compilation, and expression execution.
 - Do not introduce Docker or other language runtimes into v0.0.0.
 - `src/runners`: execute code in child processes, call a subscription CLI or the AI Gateway.

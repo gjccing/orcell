@@ -578,6 +578,9 @@ test('an explicit Node.js version is the process that runs the cell', async () =
   await mkdir(binDir, { recursive: true });
   const nodePath = join(binDir, 'node');
   await writeFile(nodePath, `#!/bin/sh
+if [ "$1" = "--check" ]; then
+  exec "${process.execPath}" "$@"
+fi
 exec "${process.execPath}" -e 'require("node:fs").writeSync(3, JSON.stringify({ value: "node@${version}" }))'
 `);
   await chmod(nodePath, 0o755);

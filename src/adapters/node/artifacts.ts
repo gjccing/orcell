@@ -1,7 +1,7 @@
-import ts from "typescript";
+import { spawn } from "node:child_process";
 import { selectLoader } from "../../loaders/select.js";
 import { tsCompilerOptions } from "../../loaders/ts.js";
-import type { ArtifactBuilder, ArtifactCompileInput } from "../../builder/types.js";
+import type { ArtifactBuilder, ArtifactCompileInput, ArtifactContent } from "../../builder/types.js";
 import type { PreparedEnvironment } from "../../resources/types.js";
 
 const BUILD_FORMAT_VERSION = "1";
@@ -11,27 +11,17 @@ function sourceFor(language: string, expression: string): string {
   return `export default function (wf) {\n  return (${expression});\n}\n`;
 }
 
-function checkJavaScript(source: string, name: string): void {
-  const compiled = ts.transpileModule(source, {
-    compilerOptions: {
-      allowJs: true,
-      checkJs: false,
-      module: ts.ModuleKind.ESNext,
-      target: ts.ScriptTarget.ES2022,
-    },
-    fileName: "cell.mjs",
-    reportDiagnostics: true,
+function checkWithNode(executable: string, path: string, name: string): Promise<void> {
+  return new Promise((resolvePromise, reject) => {
+    const child = spawn(executable, ["--check", path], { stdio: ["ignore", "pipe", "pipe"] });
+    let stderr = "";
+    child.stderr.on("data", (chunk: Buffer) => { stderr += chunk.toString("utf8"); });
+    child.once("error", reject);
+    child.once("close", (code) => {
+      if (code === 0) resolvePromise();
+      else reject(new Error(`Cell '${name}' failed syntax check: ${stderr.trim() || `exit ${code}`}`));
+    });
   });
-  const failures = compiled.diagnostics?.filter(
-    (diagnostic) => diagnostic.category === ts.DiagnosticCategory.Error,
-  ) ?? [];
-  if (failures.length) {
-    throw new Error(
-      `Cell '${name}' failed syntax check: ${failures
-        .map((diagnostic) => ts.flattenDiagnosticMessageText(diagnostic.messageText, " "))
-        .join("; ")}`,
-    );
-  }
 }
 
 /** JavaScript and TypeScript artifact builder. Compilation does not execute user code. */
@@ -42,6 +32,14 @@ export class NodeArtifactBuilder implements ArtifactBuilder {
 
   get language(): string {
     return this.environment.language;
+  }
+
+  fileExtension(): string {
+    return ".mjs";
+  }
+
+  contentKind(): "text" | "binary" {
+    return "text";
   }
 
   compilerIdentity(): string | null {
@@ -57,21 +55,20 @@ export class NodeArtifactBuilder implements ArtifactBuilder {
         verbatimModuleSyntax: tsCompilerOptions.verbatimModuleSyntax,
       };
     }
-    return { syntaxCheck: true };
+    return { syntaxCheck: "node --check" };
   }
 
   buildFormatVersion(): string {
     return BUILD_FORMAT_VERSION;
   }
 
-  compile(input: ArtifactCompileInput): string {
+  compile(input: ArtifactCompileInput): ArtifactContent {
     if (input.kind === "expression") {
       if (!input.source || /[\r\n]/.test(input.source)) {
         throw new Error(`Expression must be a single line: ${input.source}`);
       }
       const source = sourceFor(this.environment.language, input.source);
       try {
-        if (this.environment.language === "javascript") checkJavaScript(source, "expression");
         return selectLoader(this.environment.language).compile(source, "expression");
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
@@ -79,10 +76,12 @@ export class NodeArtifactBuilder implements ArtifactBuilder {
         throw new Error(message.startsWith(prefix) ? `Expression failed to transpile: ${message.slice(prefix.length)}` : message);
       }
     }
-    if (this.environment.language === "javascript") {
-      checkJavaScript(input.source, input.name);
-      return input.source;
-    }
+    if (this.environment.language === "javascript") return input.source;
     return selectLoader(this.environment.language).compile(input.source, input.name);
+  }
+
+  async validateArtifact(path: string): Promise<void> {
+    if (!this.environment.executable) throw new Error("Artifact syntax check has no Node.js binary");
+    await checkWithNode(this.environment.executable, path, "artifact");
   }
 }

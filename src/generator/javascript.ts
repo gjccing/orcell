@@ -1,0 +1,197 @@
+import { fileURLToPath, pathToFileURL } from "node:url";
+import type { ExitNode, GotoNode, InputNode, Step, Workflow, WorkflowNode } from "../core/types.js";
+import { nodeKey } from "../builder/collect.js";
+import type { BuildResult } from "../builder/types.js";
+import type { PreparedEnvironment } from "../resources/types.js";
+import { cellReturnPath, resolveReturnPath } from "../runtime/path.js";
+import type { GeneratedProgram, ProgramGenerator } from "./types.js";
+
+export const GENERATOR_VERSION = "1";
+export const RUNTIME_ABI_VERSION = "1";
+
+interface ScheduledNode {
+  node: Step | InputNode | GotoNode | ExitNode;
+  scopes: readonly string[];
+}
+
+function schedule(nodes: readonly WorkflowNode[], scopes: readonly string[]): ScheduledNode[] {
+  const inputs: ScheduledNode[] = [];
+  const rest: ScheduledNode[] = [];
+  for (const node of nodes) {
+    if (node.type === "description") continue;
+    if (node.type === "input") {
+      inputs.push({ node, scopes });
+      continue;
+    }
+    if (node.type === "scope") {
+      rest.push(...schedule(node.nodes, [...scopes, node.name]));
+      continue;
+    }
+    rest.push({ node, scopes });
+  }
+  return [...inputs, ...rest];
+}
+
+function insideScope(scopes: readonly string[], boundary: readonly string[]): boolean {
+  if (boundary.length === 0) return true;
+  return scopes.length >= boundary.length && boundary.every((name, index) => scopes[index] === name);
+}
+
+function indexAfterScope(scheduleList: readonly ScheduledNode[], from: number, boundary: readonly string[]): number {
+  for (let index = from + 1; index < scheduleList.length; index += 1) {
+    if (!insideScope(scheduleList[index].scopes, boundary)) return index;
+  }
+  return scheduleList.length;
+}
+
+function moduleUrl(relative: string): string {
+  return pathToFileURL(fileURLToPath(new URL(relative, import.meta.url))).href;
+}
+
+function literal(value: unknown): string {
+  return JSON.stringify(value);
+}
+
+/** Generate an ESM workflow program with resolved control flow. */
+export class JavaScriptProgramGenerator implements ProgramGenerator {
+  readonly target = "javascript-esm";
+  readonly version = GENERATOR_VERSION;
+
+  generate(input: {
+    workflow: Workflow;
+    build: BuildResult;
+    environment: PreparedEnvironment;
+    workflowPath: string;
+    version: string | null;
+  }): GeneratedProgram {
+    const steps = schedule(input.workflow.nodes, []);
+    const targets = new Map<string, number>();
+    steps.forEach((entry, index) => {
+      if (entry.node.type === "step") targets.set(cellReturnPath(entry.scopes, entry.node.name), index);
+    });
+
+    const cases: string[] = [];
+    const sourceMap: GeneratedProgram["sourceMap"] = [];
+    for (let index = 0; index < steps.length; index += 1) {
+      const { node, scopes } = steps[index];
+      const next = index + 1;
+      sourceMap.push({ path: node.identity.path, line: node.identity.source?.line, pc: index });
+      if (node.type === "input") {
+        cases.push(`    case ${index}: { // input ${node.identity.path}${node.identity.source ? ` line ${node.identity.source.line}` : ""}
+      await runLoggedStep(logger, { kind: "input", scope: loggedScope(${literal(scopes)}), name: ${literal(node.name)} }, async () => {
+        const value = await runtime.evaluate(${literal(node.expression)}, ${literal(scopes)});
+        runtime.wf.recordInput(${literal(node.name)}, value);
+        await logger.write("input", { scope: loggedScope(${literal(scopes)}), name: ${literal(node.name)}, value });
+      });
+      pc = ${next};
+      break;
+    }`);
+        continue;
+      }
+      if (node.type === "goto") {
+        const targetPath = resolveReturnPath(node.target, scopes);
+        const target = targets.get(targetPath);
+        if (target === undefined) throw new Error(`Goto target '${node.target}' was not found`);
+        cases.push(`    case ${index}: { // goto ${node.identity.path}${node.identity.source ? ` line ${node.identity.source.line}` : ""}
+      await runLoggedStep(logger, { kind: "goto", scope: loggedScope(${literal(scopes)}), target: ${literal(node.target)} }, async () => {
+        const value = await runtime.evaluate(${literal(node.condition)}, ${literal(scopes)});
+        if (value === undefined) throw new Error(${literal(`Goto condition returned undefined: ${node.condition}`)});
+        const jump = Boolean(value);
+        await logger.write("goto", { scope: loggedScope(${literal(scopes)}), target: ${literal(node.target)}, jump, value });
+        pc = jump ? ${target} : ${next};
+      });
+      break;
+    }`);
+        continue;
+      }
+      if (node.type === "exit") {
+        const boundary = node.stop === "all" ? [] : scopes;
+        const leaveTo = indexAfterScope(steps, index, boundary);
+        cases.push(`    case ${index}: { // exit ${node.identity.path}${node.identity.source ? ` line ${node.identity.source.line}` : ""}
+      await runLoggedStep(logger, { kind: "exit", scope: loggedScope(${literal(scopes)}), stop: ${literal(node.stop)} }, async () => {
+        const value = await runtime.evaluate(${literal(node.condition)}, ${literal(scopes)});
+        if (value === undefined) throw new Error(${literal(`Exit condition returned undefined: ${node.condition}`)});
+        const leave = Boolean(value);
+        await logger.write("exit", { scope: loggedScope(${literal(scopes)}), stop: ${literal(node.stop)}, leave, value });
+        pc = leave ? ${leaveTo} : ${next};
+      });
+      break;
+    }`);
+        continue;
+      }
+      const artifact = input.build.code.find((item) => item.key === nodeKey(node.identity) || item.identity.path === node.identity.path);
+      const artifactNote = artifact
+        ? ` artifact ${input.build.artifacts.find((item) => item.id === artifact.artifactId)?.entryPoint ?? artifact.artifactId}`
+        : "";
+      cases.push(`    case ${index}: { // ${node.executor} ${node.identity.path}${artifactNote}${node.identity.source ? ` line ${node.identity.source.line}` : ""}
+      await runLoggedStep(logger, { cell: ${literal(node.name)}, kind: ${literal(node.executor)}, scope: loggedScope(${literal(scopes)}) }, async () => {
+        result = await runtime.invokeStep(${literal(node)});
+      });
+      pc = ${next};
+      break;
+    }`);
+    }
+
+    const payload = {
+      workflow: input.workflowPath,
+      cells: steps.length,
+      environment: input.environment,
+      build: input.build,
+      version: input.version,
+    };
+
+    const source = `import { realpathSync } from "node:fs";
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { executeGeneratedProgram } from ${literal(moduleUrl("../runtime/bootstrap.js"))};
+import { loggedScope, runLoggedStep } from ${literal(moduleUrl("../runtime/lifecycle.js"))};
+
+const payload = ${literal(payload)};
+
+async function run(runtime, logger) {
+  let result;
+  let pc = 0;
+  while (pc >= 0 && pc < ${steps.length}) {
+    switch (pc) {
+${cases.join("\n")}
+      default:
+        pc = -1;
+    }
+  }
+  return result;
+}
+
+export async function execute(args = []) {
+  return executeGeneratedProgram(payload, args, run);
+}
+
+function isDirectEntry() {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return pathToFileURL(realpathSync(resolve(entry))).href === import.meta.url;
+  } catch {
+    return false;
+  }
+}
+if (isDirectEntry()) {
+  try {
+    const result = await execute(process.argv.slice(2));
+    if (result !== undefined) {
+      process.stdout.write((typeof result === "string" ? result : JSON.stringify(result, null, 2)) + "\\n");
+    }
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
+  }
+}
+`;
+
+    return {
+      identity: "",
+      source,
+      artifacts: input.build.artifacts.map((artifact) => artifact.entryPoint),
+      sourceMap,
+    };
+  }
+}

@@ -14,7 +14,7 @@ CLI
            └─ Resource Resolver → Resource Requirements
               └─ Environment Manager → Prepared Environment
                  └─ Workflow Builder → Build Result
-                    └─ Orchestrator (temporary linear schedule over the hierarchical model)
+                    └─ Code Generator → Generated JavaScript Program
                        └─ Runtime Library
                           ├─ Workflow Context (per run)
                           ├─ Step Invocation (registry, retry, output validation, state commit)
@@ -35,11 +35,11 @@ Named nodes keep the existing scope path and node name. A step inside nested sco
 
 The parser preserves workflow and scope hierarchy and document order. It does not flatten scopes into a cell list. XML structure validation checks the XSD only. Semantic validation then checks path-segment names, scope relationships, goto target resolution through `src/runtime/path.ts`, and model consistency. `schemas/workflow.xsd` remains the external language specification.
 
-The current orchestrator still walks a temporary linear schedule so input-first order, goto, and exit keep their existing behavior. That schedule is not the workflow model. After the environment is prepared, the workflow builder compiles every code cell and every expression into artifacts. A later code generator will replace this orchestrator. Every `Step` is invoked through the runtime library.
+After the environment is prepared, the workflow builder compiles every code cell and every expression into artifacts. The code generator then turns the hierarchical model into a JavaScript program. That program owns control flow and calls the runtime library for each step. There is no runtime workflow interpreter.
 
 ## Runtime Library
 
-`src/runtime` is the shared execution library for the current orchestrator and a future generated JavaScript program. It owns workflow context, scope state, inputs, returns, path resolution, expression evaluation, step invocation, output validation, retry, and logging. It does not parse XML, read a workflow file, or walk the workflow tree.
+`src/runtime` is the shared execution library for the generated JavaScript program. It owns workflow context, scope state, inputs, returns, path resolution, expression evaluation, step invocation, output validation, retry, and logging. It does not parse XML, read a workflow file, or walk the workflow tree.
 
 The public surface is `Runtime`, `WorkflowContext`, `ExecutorRegistry`, `invokeStep`, `validateOutput`, path helpers, `interpolatePrompt`, and the `ExpressionEvaluator` contract. A `Runtime` session holds the context, logger, registry, and expression evaluator. `invokeStep` resolves `step.executor`, runs the retry lifecycle, validates `step.output` when present, and only then commits state changes and records the return. `InvocationContext` carries workflow context, logger, scope, attempt, and the previous error. It does not carry a Node.js environment. Prompt interpolation evaluates `{{ }}` through `ExpressionEvaluator`. The runtime library does not provision a runtime, install dependencies, or import a language adapter.
 
@@ -53,17 +53,27 @@ Artifact identity hashes kind, source, language, compiler version, compiler opti
 
 `BuildResult` is serializable: environment identity, artifacts, code-node mapping, and expression mapping, including nested scopes and unnamed control nodes. It does not contain a process, executor, or runtime instance. Workflow structure remains the workflow model.
 
-JavaScript is syntax-checked without executing the cell. TypeScript keeps the existing transpile-only behavior. A compile failure reports cell name, node identity, and source location, and the run stops before any cell executes. Executors look up built artifacts and do not compile. A missing artifact is an error.
+The artifact builder chooses the format, file extension, and whether the artifact is text or binary. The Node builder emits ESM and checks it with the workflow's Node binary through `node --check`. TypeScript keeps the existing transpile-only behavior before that check. A compile failure reports cell name, node identity, and source location, and the run stops before any cell executes. Executors look up built artifacts and do not compile. Lookup checks environment identity, artifact kind, and that the entry point stays inside the artifact root. A missing artifact is an error.
+
+## Code generator
+
+`src/generator` turns a validated workflow and a build result into an executable ESM program. It does not parse XML, install a runtime, install dependencies, compile cells, execute cells, call an LLM, or change workflow context. The current target is JavaScript. The program target is separate from the cell language, so a later Python, Go, or Rust cell can still be scheduled by a JavaScript program.
+
+Goto targets and scope exits are resolved while the program is generated. The generated program uses a static program counter and `switch`. It calls `runtime.invokeStep` and `runtime.evaluate`. Description nodes produce no instructions. Input-first order, nested scopes, forward and backward goto, exit scope, exit all, and the last successful cell return stay as they are.
+
+`src/runtime/bootstrap.ts` creates the context, logger, executor registry, and runtime for one run. It writes `run-start`, `run-end`, and `run-error` once. It does not interpret a workflow.
+
+Generated programs are cached at `.workflow/programs/<identity>/workflow.mjs`. The identity covers execution-relevant workflow content, artifact references, resolved environment identity, generator version, and runtime ABI version. It does not include a machine-absolute path. An unchanged workflow reuses the program. A control-flow edit regenerates the program and leaves unrelated cell artifacts in place. `node workflow.mjs arg...` runs that program with the prepared environment and artifacts, without the CLI, the original XML, or another build.
 
 ## Executors
 
-An executor implements `kind`, `validate`, and `execute`. `execute` returns an invocation result: the data value plus any pending state changes. The code executor holds the prepared environment it needs. The LLM executor holds an `ExpressionEvaluator` for prompt interpolation. The composition root in `src/executors/defaults.ts` registers the code and LLM executors and the current Node expression evaluator. Adding a Python, Go, or Rust executor registers that executor and, if needed, another expression evaluator; `src/core/run.ts` keeps calling `runtime.invokeStep` and `runtime.evaluate`.
+An executor implements `kind`, `validate`, and `execute`. `execute` returns an invocation result: the data value plus any pending state changes. The code executor holds the prepared environment it needs. The LLM executor holds an `ExpressionEvaluator` for prompt interpolation. The composition root in `src/executors/defaults.ts` registers the code and LLM executors and the current Node expression evaluator. Adding a Python, Go, or Rust executor registers that executor and, if needed, another expression evaluator. The generated program keeps calling `runtime.invokeStep` and `runtime.evaluate`.
 
 The code executor still launches a fresh worker process and returns pending state changes. The LLM executor calls the model, records token usage, and converts JSON, a markdown fence, or JSON wrapped in prose into a data value. Schema validation is not LLM-specific. Retry is part of step invocation. An executor reports a non-retryable failure with `ExecutorError`, including a missing API key or an unfinished login. A failed attempt does not commit state.
 
 ## Resources and environments
 
-A run follows this order: load the workflow, resolve resource requirements, prepare one environment, build artifacts, initialize the runtime, then execute. Resource resolution and environment materialization are separate. `validate` still performs only the existing validation and does not prepare an environment or run the builder.
+A run follows this order: load the workflow, resolve resource requirements, prepare one environment, build artifacts, generate the program, initialize the runtime, then execute that program. Resource resolution and environment materialization are separate. `validate` still performs only the existing validation and does not prepare an environment, build artifacts, or generate a program.
 
 `src/resources/resolver.ts` reads the workflow language, runtime version, and dependency declaration, selects a language adapter, and returns standardized `ResourceRequirements` plus a repeatable identity. It does not download a runtime, install dependencies, compile a cell, or start a process.
 
@@ -89,12 +99,13 @@ Cache layout under the current directory:
 │   ├── node_modules/
 │   └── artifacts/<artifact-id>.mjs
 ├── dependency-locks/<requirements-identity>/<adapter-lock-file>
+├── programs/<program-identity>/workflow.mjs
 ├── locks/<resource-name>/
 ├── staging/<requirements-identity>-<pid>-<nonce>/
 └── runtimes/node/<version>/
 ```
 
-A cross-process lock is an atomic `mkdir` of `.workflow/locks/<name>/` with an owner pid and token. Only one process prepares a given resource. Other processes wait and then reuse the published result. A stale lock is reclaimed by renaming it first, so two processes recovering the same dead lock cannot delete a newly acquired lock. Resources are built in a staging directory and published only after validation. An incomplete or damaged cache entry is not reused. A valid published environment is left in place while it is being reused. Node.js downloads use a private staging directory and still verify the official SHA-256 checksum before the runtime directory is published.
+A cross-process lock is an atomic `mkdir` of `.workflow/locks/<name>/` with an owner pid and token. Only one process prepares a given resource. Other processes wait and then reuse the published result. A stale lock is removed only while a reclaim lock is held and the owner is still dead. A stale reclaim lock is reported as an error instead of being restored over a live lock. Resources are built in a staging directory and published only after validation. An incomplete or damaged cache entry is not reused. A valid published environment is left in place while it is being reused. Node.js downloads use a private staging directory and still verify the official SHA-256 checksum before the runtime directory is published.
 
 - `<workflow env dependencies>` selects the one environment for every code cell and expression. `env` is `javascript` or `typescript`, optionally `language@major.minor.patch`. Omitted `env` means JavaScript on the Node running Orcell. `dependencies` is a JSON object of package names to versions, and omitted means none. A `<code>` cell does not set these.
 - Code and expression compilation happens in the builder and is cached by artifact identity. Changing one cell rebuilds that artifact and leaves the environment install untouched.

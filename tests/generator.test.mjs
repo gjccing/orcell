@@ -1,0 +1,188 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { access, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { NodeArtifactBuilder } from '../dist/adapters/node/artifacts.js';
+import { buildWorkflow } from '../dist/builder/builder.js';
+import { loadOrGenerateProgram } from '../dist/generator/cache.js';
+import { JavaScriptProgramGenerator } from '../dist/generator/javascript.js';
+import { EnvironmentManager } from '../dist/resources/manager.js';
+import { loadWorkflow } from '../dist/xml/workflow.js';
+import { resolveResources } from '../dist/resources/resolver.js';
+
+const cli = resolve('dist/cli.js');
+
+async function prepared(dir, workflow) {
+  const environment = await new EnvironmentManager(undefined, join(dir, '.workflow')).prepare(resolveResources(workflow));
+  const build = await buildWorkflow(workflow, environment, new NodeArtifactBuilder(environment), join(dir, '.workflow'));
+  return { environment, build };
+}
+
+test('code generator does not execute cells and emits a program without an interpreter', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'orcell-gen-'));
+  const marker = join(dir, 'ran');
+  const workflowPath = join(dir, 'flow.xml');
+  await writeFile(workflowPath, `<workflow>
+    <code name="touch"><![CDATA[export default () => { process.getBuiltinModule('fs').writeFileSync(${JSON.stringify(marker)}, 'ran'); return 1; }]]></code>
+  </workflow>`);
+  const workflow = await loadWorkflow(workflowPath);
+  const { environment, build } = await prepared(dir, workflow);
+  const program = new JavaScriptProgramGenerator().generate({
+    workflow, build, environment, workflowPath, version: null,
+  });
+  assert.match(program.source, /switch \(pc\)/);
+  assert.match(program.source, /runtime\.invokeStep/);
+  assert.doesNotMatch(program.source, /function schedule|scheduledWorkflow|for \(const node of/);
+  await assert.rejects(() => access(marker));
+  const programPath = join(dir, 'workflow.mjs');
+  await writeFile(programPath, program.source);
+  const checked = spawnSync(process.execPath, ['--check', programPath], { encoding: 'utf8' });
+  assert.equal(checked.status, 0, checked.stderr);
+});
+
+test('input priority, backward goto, and exit all keep the previous execution order', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'orcell-gen-order-'));
+  const file = join(dir, 'order.xml');
+  await writeFile(file, `<workflow>
+    <code name="inc"><![CDATA[export default (wf) => { const n = (wf.getState("n") ?? 0) + 1; wf.setState("n", n); return n; }]]></code>
+    <goto target="/inc"><![CDATA[(wf.getState("n") ?? 0) < 3]]></goto>
+    <input name="label">"first"</input>
+    <scope name="box">
+      <code name="keep"><![CDATA[export default (wf) => wf.input("label") + wf.getReturn("/inc")]]></code>
+      <exit stop="all">true</exit>
+      <code name="skip">export default () => { throw new Error("inner") }</code>
+    </scope>
+    <code name="after">export default () => { throw new Error("after") }</code>
+  </workflow>`);
+  const run = spawnSync(process.execPath, [cli, 'exec', file], { encoding: 'utf8', cwd: dir, timeout: 20000 });
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stdout, 'first3\n');
+});
+
+test('generated programs keep LLM prompt, model, retry, and output contract', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'orcell-gen-llm-'));
+  const workflowPath = join(dir, 'llm.xml');
+  await writeFile(workflowPath, `<workflow>
+    <llm name="ask" model="openai/gpt-4.1-mini" retry="2">
+      <prompt>hello {{ wf.getState("n") }}</prompt>
+      <output>{"type":"string"}</output>
+    </llm>
+  </workflow>`);
+  const workflow = await loadWorkflow(workflowPath);
+  const { environment, build } = await prepared(dir, workflow);
+  const program = new JavaScriptProgramGenerator().generate({
+    workflow, build, environment, workflowPath, version: null,
+  });
+  assert.match(program.source, /runtime\.invokeStep/);
+  assert.match(program.source, /"executor":"llm"/);
+  assert.match(program.source, /openai\/gpt-4.1-mini/);
+  assert.match(program.source, /hello \{\{ wf\.getState\(\\"n\\"\) \}\}/);
+  assert.match(program.source, /"retries":2/);
+  assert.match(program.source, /"type":"string"/);
+  assert.doesNotMatch(program.source, /function schedule|workflow\.nodes/);
+});
+
+test('changing one cell does not reinstall the environment', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'orcell-gen-deps-'));
+  const file = join(dir, 'deps.xml');
+  await writeFile(file, `<workflow>
+    <code name="a">export default () => 1</code>
+  </workflow>`);
+  const first = spawnSync(process.execPath, [cli, 'exec', file], { encoding: 'utf8', cwd: dir, timeout: 20000 });
+  assert.equal(first.status, 0, first.stderr);
+  const envRoot = join(dir, '.workflow', 'environments');
+  const envName = (await readdir(envRoot))[0];
+  const marker = join(envRoot, envName, 'package.json');
+  const before = await stat(marker);
+  await writeFile(file, `<workflow>
+    <code name="a">export default () => 2</code>
+  </workflow>`);
+  const second = spawnSync(process.execPath, [cli, 'exec', file], { encoding: 'utf8', cwd: dir, timeout: 20000 });
+  assert.equal(second.status, 0, second.stderr);
+  assert.equal(second.stdout, '2\n');
+  assert.equal((await stat(marker)).mtimeMs, before.mtimeMs);
+});
+
+test('generated program preserves nested scopes, inputs, goto, and exit', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'orcell-gen-flow-'));
+  const file = join(dir, 'flow.xml');
+  await writeFile(file, `<workflow>
+    <code name="before">export default () => 1</code>
+    <goto target="/box/inside">false</goto>
+    <scope name="box">
+      <code name="inside"><![CDATA[export default (wf) => wf.input("label")]]></code>
+      <input name="label">"kept"</input>
+      <exit>true</exit>
+      <code name="after-exit">export default () => { throw new Error("after") }</code>
+    </scope>
+    <goto target="/done">true</goto>
+    <code name="unused">export default () => { throw new Error("unused") }</code>
+    <code name="done"><![CDATA[export default (wf) => wf.getReturn("/box/inside")]]></code>
+  </workflow>`);
+  const run = spawnSync(process.execPath, [cli, 'exec', file], { encoding: 'utf8', cwd: dir, timeout: 20000 });
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stdout, 'kept\n');
+});
+
+test('an unchanged workflow reuses the generated program and a control-flow edit does not rebuild unrelated cells', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'orcell-gen-cache-'));
+  const file = join(dir, 'flow.xml');
+  await writeFile(file, `<workflow>
+    <code name="a">export default () => 1</code>
+    <code name="b">export default () => 2</code>
+    <goto target="/a">false</goto>
+  </workflow>`);
+  const workflow = await loadWorkflow(file);
+  const { environment, build } = await prepared(dir, workflow);
+  const first = await loadOrGenerateProgram({
+    workflow, build, environment, workflowPath: file, version: null, cacheRoot: join(dir, '.workflow'),
+  });
+  const second = await loadOrGenerateProgram({
+    workflow, build, environment, workflowPath: file, version: null, cacheRoot: join(dir, '.workflow'),
+  });
+  assert.equal(first.path, second.path);
+  assert.equal((await stat(first.path)).mtimeMs, (await stat(second.path)).mtimeMs);
+
+  const artifact = build.code.find((item) => item.identity.path === '/a').artifactId;
+  const artifactPath = join(environment.path, 'artifacts', `${artifact}.mjs`);
+  const before = (await stat(artifactPath)).mtimeMs;
+  await writeFile(file, `<workflow>
+    <code name="a">export default () => 1</code>
+    <code name="b">export default () => 2</code>
+    <goto target="/b">false</goto>
+  </workflow>`);
+  const edited = await loadWorkflow(file);
+  const editedBuild = await buildWorkflow(edited, environment, new NodeArtifactBuilder(environment), join(dir, '.workflow'));
+  const regenerated = await loadOrGenerateProgram({
+    workflow: edited, build: editedBuild, environment, workflowPath: file, version: null, cacheRoot: join(dir, '.workflow'),
+  });
+  assert.notEqual(regenerated.identity, first.identity);
+  assert.equal((await stat(artifactPath)).mtimeMs, before);
+});
+
+test('node can run the generated program after the workflow xml is removed', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'orcell-gen-direct-'));
+  const file = join(dir, 'args.xml');
+  await writeFile(file, `<workflow>
+    <code name="show"><![CDATA[export default (wf) => wf.args().join(",") || "none"]]></code>
+  </workflow>`);
+  const first = spawnSync(process.execPath, [cli, 'exec', file, 'hello'], { encoding: 'utf8', cwd: dir, timeout: 20000 });
+  assert.equal(first.status, 0, first.stderr);
+  assert.equal(first.stdout, 'hello\n');
+  const programs = join(dir, '.workflow', 'programs');
+  const names = await readdir(programs);
+  const program = join(programs, names[0], 'workflow.mjs');
+  await rm(file);
+  const direct = spawnSync(process.execPath, [program, 'direct'], { encoding: 'utf8', cwd: dir, timeout: 20000 });
+  assert.equal(direct.status, 0, direct.stderr);
+  assert.equal(direct.stdout, 'direct\n');
+});
+
+test('generated program source does not embed a workflow interpreter', async () => {
+  const source = await readFile(resolve('src/generator/javascript.ts'), 'utf8');
+  const bootstrap = await readFile(resolve('src/runtime/bootstrap.ts'), 'utf8');
+  assert.match(source, /switch \(pc\)/);
+  assert.doesNotMatch(bootstrap, /schedule|workflow\.nodes|invokeStep/);
+});

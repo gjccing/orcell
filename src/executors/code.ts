@@ -34,7 +34,7 @@ export class CodeExecutor implements Executor {
   async execute(step: Step, context: InvocationContext): Promise<InvocationResult> {
     this.validate(step);
     const scopes = context.scopes;
-    const modulePath = artifactModulePath(this.environment, codeArtifact(this.build, step));
+    const modulePath = artifactModulePath(this.environment, codeArtifact(this.build, step, this.environment));
     await context.logger.write("environment", { cell: step.name, hash: this.environment.requirementsIdentity, path: this.environment.path });
     const worker = fileURLToPath(new URL("../runners/code-worker.js", import.meta.url));
 

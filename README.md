@@ -79,6 +79,7 @@ orcell exec examples/jobs.xml --resume /path/to/resume.pdf --max-jobs 8 --limit-
 - `src/resources/resolver.ts` — workflow language, runtime version, and dependency requirements.
 - `src/resources/manager.ts` — environment cache, lock, and prepared environment.
 - `src/builder/` — workflow cell and expression artifacts.
+- `src/generator/` — generated JavaScript workflow program.
 - `src/adapters/node/` — Node.js runtime, npm install, artifact compilation, and expression execution.
 
 Both languages use the same process worker. A code cell is an ES module and exports `default function (wf)`. A code cell stops after 120 seconds. The process is killed, and its pending context changes are not committed. No Docker and no other language runtimes in v0.0.0.
@@ -106,6 +107,7 @@ A workflow run stores environment and logs in the directory where `orcell` is ex
 ├── 2026-...-....log
 ├── runtimes/node/<version>/   # official Node.js build when env names another release
 ├── dependency-locks/<requirements-identity>/package-lock.json
+├── programs/<program-identity>/workflow.mjs
 ├── locks/<resource-name>/
 └── environments/
     └── <requirements-identity>/

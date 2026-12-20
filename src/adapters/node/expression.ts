@@ -16,7 +16,7 @@ export async function evaluateExpressionArtifact(
   scopes: readonly string[] = [],
 ): Promise<unknown> {
   if (!environment.executable) throw new Error("Expression environment has no Node.js binary");
-  const artifact = expressionArtifact(build, expression);
+  const artifact = expressionArtifact(build, expression, environment);
   const filePath = artifactModulePath(environment, artifact);
   const worker = fileURLToPath(new URL("../../runners/expression-worker.js", import.meta.url));
   return new Promise((resolvePromise, reject) => {

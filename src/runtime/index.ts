@@ -17,6 +17,8 @@ export { ExecutorError, isRetryable } from "./errors.js";
 export { ExecutorRegistry } from "./registry.js";
 export { invokeStep } from "./invoke.js";
 export { Runtime } from "./session.js";
+export { executeGeneratedProgram } from "./bootstrap.js";
+export { loggedScope, runLoggedStep } from "./lifecycle.js";
 export type {
   ContextOperation,
   Executor,

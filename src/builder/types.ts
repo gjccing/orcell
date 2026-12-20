@@ -43,12 +43,17 @@ export interface ArtifactCompileInput {
   name: string;
 }
 
+export type ArtifactContent = string | Uint8Array;
+
 /** Language-specific artifact production. The workflow builder does not compile source itself. */
 export interface ArtifactBuilder {
   readonly language: string;
   readonly format: string;
+  fileExtension(): string;
+  contentKind(): "text" | "binary";
   compilerIdentity(): string | null;
   compilerOptions(): Record<string, unknown>;
   buildFormatVersion(): string;
-  compile(input: ArtifactCompileInput): string;
+  compile(input: ArtifactCompileInput): ArtifactContent;
+  validateArtifact(path: string): Promise<void>;
 }

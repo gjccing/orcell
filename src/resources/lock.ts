@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
 const OWNER_GRACE_MS = 2_000;
@@ -41,31 +41,30 @@ async function sleep(ms: number): Promise<void> {
 }
 
 /**
- * Reclaim a stale lock by renaming it first. A rename succeeds for only one process,
- * and a mismatched owner token is restored so a newly acquired lock is left alone.
+ * Reclaim a stale lock only while holding a reclaim mutex.
+ * The live lock directory is never renamed away and restored later.
  */
 async function reclaimStale(lockDir: string): Promise<void> {
   if (!(await stale(lockDir))) return;
-  const observed = await readOwner(lockDir);
-  const observedToken = observed?.token;
-  const trash = `${lockDir}.reclaim-${process.pid}-${randomBytes(6).toString("hex")}`;
+  const reclaimDir = `${lockDir}.reclaiming`;
   try {
-    await rename(lockDir, trash);
-  } catch {
-    return;
-  }
-  const moved = await readOwner(trash);
-  const stolenLive = Boolean(moved?.pid && alive(moved.pid));
-  const tokenChanged = Boolean(observedToken && moved?.token && observedToken !== moved.token);
-  if (stolenLive || tokenChanged) {
-    try {
-      await rename(trash, lockDir);
-    } catch {
-      // Another process already created a replacement lock; leave that lock in place.
+    await mkdir(reclaimDir);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    if (await stale(reclaimDir)) {
+      throw new Error(`Stale reclaim lock '${reclaimDir}' cannot be recovered safely`);
     }
     return;
   }
-  await rm(trash, { recursive: true, force: true });
+  try {
+    await writeFile(join(reclaimDir, "owner.json"), JSON.stringify({ pid: process.pid, token: randomBytes(8).toString("hex"), at: Date.now() }));
+    if (!(await stale(lockDir))) return;
+    const owner = await readOwner(lockDir);
+    if (owner?.pid && alive(owner.pid)) return;
+    await rm(lockDir, { recursive: true, force: true });
+  } finally {
+    await rm(reclaimDir, { recursive: true, force: true });
+  }
 }
 
 async function releaseIfOwned(lockDir: string, token: string): Promise<void> {

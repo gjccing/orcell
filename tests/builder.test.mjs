@@ -204,6 +204,43 @@ test('builder failure does not execute the workflow', async () => {
   await assert.rejects(() => access(marker));
 });
 
+test('artifact lookup rejects a mismatched environment and an escaping entry point', async () => {
+  const { artifactModulePath, codeArtifact } = await import('../dist/builder/lookup.js');
+  const environment = {
+    requirementsIdentity: 'req',
+    resolvedIdentity: 'env-a',
+    path: '/tmp/orcell-art-root',
+    language: 'javascript',
+    runtime: 'node',
+    runtimeVersion: '22.0.0',
+    executable: process.execPath,
+    compiler: null,
+  };
+  const artifact = {
+    id: 'abc',
+    kind: 'code',
+    language: 'javascript',
+    format: 'esm',
+    environmentIdentity: 'env-a',
+    entryPoint: 'artifacts/abc.mjs',
+    contentHash: 'hash',
+    compiler: null,
+  };
+  const build = {
+    environmentIdentity: 'env-a',
+    artifacts: [artifact],
+    code: [{ key: '/a', identity: { path: '/a', scopes: [], name: 'a', index: 0 }, artifactId: 'abc' }],
+    expressions: [],
+  };
+  const step = { type: 'step', identity: { path: '/a', scopes: [], name: 'a', index: 0 }, name: 'a', executor: 'code', content: '', config: { executor: 'code' }, static: false };
+  assert.equal(codeArtifact(build, step, environment).id, 'abc');
+  assert.throws(() => codeArtifact(build, step, { ...environment, resolvedIdentity: 'env-b' }), /does not match the prepared environment/);
+  assert.throws(() => codeArtifact({ ...build, artifacts: [{ ...artifact, kind: 'expression' }] }, step, environment), /not a code artifact/);
+  assert.throws(() => artifactModulePath(environment, { ...artifact, environmentIdentity: 'env-b' }), /does not match the prepared environment/);
+  assert.throws(() => artifactModulePath(environment, { ...artifact, entryPoint: '../escape.mjs' }), /escapes the artifact root/);
+  assert.throws(() => artifactModulePath(environment, { ...artifact, entryPoint: '/tmp/escape.mjs' }), /must be relative/);
+});
+
 test('executors no longer compile cells or expressions', async () => {
   const code = await readFile(resolve('src/executors/code.ts'), 'utf8');
   const expression = await readFile(resolve('src/adapters/node/expression.ts'), 'utf8');
