@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { access, mkdir, writeFile } from "node:fs/promises";
 import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { WorkflowContext } from "../core/context.js";
+import type { WorkflowContext } from "./context.js";
 import { selectLoader, type PreparedEnvironment } from "../loaders/environment.js";
 
 function sourceFor(lang: string, expr: string): string {
@@ -45,7 +45,7 @@ export async function evaluateExpressionLine(
     throw new Error(message.startsWith(prefix) ? `Expression failed to transpile: ${message.slice(prefix.length)}` : message);
   }
   const filePath = await modulePath(environment, source, compiled);
-  const worker = fileURLToPath(new URL("./expression-worker.js", import.meta.url));
+  const worker = fileURLToPath(new URL("../runners/expression-worker.js", import.meta.url));
   return new Promise((resolvePromise, reject) => {
     const env = environment.execPath === process.execPath
       ? process.env

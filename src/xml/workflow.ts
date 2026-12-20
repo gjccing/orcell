@@ -1,5 +1,5 @@
 import { XmlCData, XmlElement, XmlText } from "libxml2-wasm";
-import { cellReturnPath } from "../core/path.js";
+import { cellReturnPath } from "../runtime/path.js";
 import { validateWorkflowSemantics } from "../core/semantic.js";
 import type {
   DescriptionNode,

@@ -21,14 +21,20 @@ export interface NodeIdentity {
 /** Current scopes execute in document order. Other modes can be added later. */
 export type ExecutionMode = "sequential";
 
-export type ExecutorKind = "code" | "llm";
+/** Open executor name. Current XML maps `code` and `llm`; other executors can add their own kind. */
+export type ExecutorKind = string;
+
+/** Executor-specific settings. Each executor validates the fields it needs. */
+export interface ExecutorConfig {
+  executor: string;
+}
 
 /** Code cells use the workflow environment. This stage has no per-cell executor settings. */
-export interface CodeExecutorConfig {
+export interface CodeExecutorConfig extends ExecutorConfig {
   executor: "code";
 }
 
-export interface LlmExecutorConfig {
+export interface LlmExecutorConfig extends ExecutorConfig {
   executor: "llm";
   model: string;
   key?: string;
@@ -36,8 +42,6 @@ export interface LlmExecutorConfig {
   temperature?: number;
   reasoningEffort?: string;
 }
-
-export type ExecutorConfig = CodeExecutorConfig | LlmExecutorConfig;
 
 /** Structured result expected from a step. XML `<output>` maps here as a JSON Schema. */
 export interface OutputContract {
@@ -54,7 +58,7 @@ export interface Step {
   identity: NodeIdentity;
   name: string;
   executor: ExecutorKind;
-  /** Code source, or the LLM prompt. Comment markers are excluded. */
+  /** Executor payload: code source, LLM prompt, or another executor's content. Comment markers are excluded. */
   content: string;
   config: ExecutorConfig;
   output?: OutputContract;

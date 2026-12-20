@@ -1,7 +1,7 @@
 import { readFileSync, writeSync } from "node:fs";
 import { pathToFileURL } from "node:url";
-import { argumentAt, readInput } from "../core/context.js";
-import { readReturn, readReturns, readState, writableStateKey } from "../core/path.js";
+import { argumentAt, readInput } from "../runtime/context.js";
+import { readReturn, readReturns, readState, writableStateKey } from "../runtime/path.js";
 
 interface WorkerInput {
   scopes: string[];

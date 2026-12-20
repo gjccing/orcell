@@ -1,12 +1,11 @@
 import { resolve } from "node:path";
-import { WorkflowContext } from "./context.js";
-import { RunLogger } from "./logger.js";
+import { WorkflowContext } from "../runtime/context.js";
+import { RunLogger } from "../runtime/logger.js";
 import { EnvironmentLoader, environmentDefinition } from "../loaders/environment.js";
 import { loadWorkflow } from "../xml/workflow.js";
-import { runCodeCell } from "../runners/code.js";
-import { evaluateExpressionLine } from "../runners/expression.js";
-import { runLlmCell } from "../runners/llm.js";
-import { cellReturnPath, resolveReturnPath } from "./path.js";
+import { createDefaultRuntime } from "../executors/defaults.js";
+import { cellReturnPath, resolveReturnPath } from "../runtime/path.js";
+import type { Runtime } from "../runtime/session.js";
 import type { ExitNode, GotoNode, InputNode, Step, Workflow, WorkflowNode } from "./types.js";
 
 /** Temporary orchestrator entry. The hierarchical model stays the source of truth. */
@@ -31,10 +30,6 @@ function schedule(nodes: readonly WorkflowNode[], scopes: readonly string[]): Sc
     rest.push({ node, scopes });
   }
   return [...inputs, ...rest];
-}
-
-function returnName(step: Step, scopes: readonly string[]): string {
-  return cellReturnPath(scopes, step.name);
 }
 
 /** `/` at the workflow, `/outer/inner` inside nested scopes. */
@@ -85,6 +80,7 @@ export async function runWorkflow(path: string, commandArgs: readonly string[] =
   let result: unknown;
   try {
     const environment = await loader.prepareDefinition(definition);
+    const runtime: Runtime = createDefaultRuntime(wf, environment, logger);
     await logger.write("run-start", {
       workflow: workflowPath,
       cells: steps.length,
@@ -106,7 +102,7 @@ export async function runWorkflow(path: string, commandArgs: readonly string[] =
         const scope = loggedScope(scopes);
         const boundary = node.stop === "all" ? [] : scopes;
         await runStep(logger, { kind: "exit", scope, stop: node.stop }, async () => {
-          const value = await evaluateExpressionLine(node.condition, wf, environment, scopes);
+          const value = await runtime.evaluate(node.condition, scopes);
           if (value === undefined) throw new Error(`Exit condition returned undefined: ${node.condition}`);
           const leave = Boolean(value);
           await logger.write("exit", { scope, stop: node.stop, leave, value });
@@ -118,7 +114,7 @@ export async function runWorkflow(path: string, commandArgs: readonly string[] =
       if (node.type === "goto") {
         const scope = loggedScope(scopes);
         await runStep(logger, { kind: "goto", scope, target: node.target }, async () => {
-          const value = await evaluateExpressionLine(node.condition, wf, environment, scopes);
+          const value = await runtime.evaluate(node.condition, scopes);
           if (value === undefined) throw new Error(`Goto condition returned undefined: ${node.condition}`);
           const jump = Boolean(value);
           await logger.write("goto", { scope, target: node.target, jump, value });
@@ -133,7 +129,7 @@ export async function runWorkflow(path: string, commandArgs: readonly string[] =
       if (node.type === "input") {
         const scope = loggedScope(scopes);
         await runStep(logger, { kind: "input", scope, name: node.name }, async () => {
-          const value = await evaluateExpressionLine(node.expression, wf, environment, scopes);
+          const value = await runtime.evaluate(node.expression, scopes);
           wf.recordInput(node.name, value);
           await logger.write("input", { scope, name: node.name, value });
         });
@@ -142,11 +138,7 @@ export async function runWorkflow(path: string, commandArgs: readonly string[] =
       }
       const scope = loggedScope(scopes);
       await runStep(logger, { cell: node.name, kind: node.executor, scope }, async () => {
-        result = node.executor === "code"
-          ? await runCodeCell(node, wf, environment, logger)
-          : await runLlmCell(node, wf, logger, environment);
-        wf.recordReturn(returnName(node, scopes), result);
-        if (node.executor === "llm") await logger.write("return", { cell: node.name, scope, value: result });
+        result = await runtime.invokeStep(node);
       });
       index = next;
     }

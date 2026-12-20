@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { access, mkdir, readFile, rm, writeFile, rename } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { workflowDir } from "../core/paths.js";
+import { workflowDir } from "../runtime/paths.js";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);

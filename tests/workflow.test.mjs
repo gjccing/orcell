@@ -239,8 +239,8 @@ test('a single-line expression runs in the workflow environment', async () => {
   await chmod(nodePath, 0o755);
   const script = `
 import { EnvironmentLoader, environmentDefinition } from ${JSON.stringify(resolve('dist/loaders/environment.js'))};
-import { WorkflowContext } from ${JSON.stringify(resolve('dist/core/context.js'))};
-import { interpolatePrompt } from ${JSON.stringify(resolve('dist/core/expressions.js'))};
+import { WorkflowContext } from ${JSON.stringify(resolve('dist/runtime/context.js'))};
+import { interpolatePrompt } from ${JSON.stringify(resolve('dist/runtime/expressions.js'))};
 const loader = new EnvironmentLoader();
 const js = await loader.prepareDefinition(environmentDefinition('javascript', ${JSON.stringify(version)}));
 const ts = await loader.prepareDefinition(environmentDefinition('typescript'));
@@ -869,15 +869,20 @@ test('a code cell stops at its timeout without committing state', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'orcell-timeout-'));
   const script = `
 import { EnvironmentLoader, environmentDefinition } from ${JSON.stringify(resolve('dist/loaders/environment.js'))};
-import { WorkflowContext } from ${JSON.stringify(resolve('dist/core/context.js'))};
-import { RunLogger } from ${JSON.stringify(resolve('dist/core/logger.js'))};
-import { runCodeCell } from ${JSON.stringify(resolve('dist/runners/code.js'))};
+import { WorkflowContext } from ${JSON.stringify(resolve('dist/runtime/context.js'))};
+import { RunLogger } from ${JSON.stringify(resolve('dist/runtime/logger.js'))};
+import { ExecutorRegistry } from ${JSON.stringify(resolve('dist/runtime/registry.js'))};
+import { Runtime } from ${JSON.stringify(resolve('dist/runtime/session.js'))};
+import { CodeExecutor } from ${JSON.stringify(resolve('dist/executors/code.js'))};
 const environment = await new EnvironmentLoader().prepareDefinition(environmentDefinition('javascript'));
 const wf = new WorkflowContext([]);
 const logger = new RunLogger();
+const registry = new ExecutorRegistry();
+registry.register(new CodeExecutor(environment, 200));
+const runtime = new Runtime(wf, logger, registry, { evaluate: async () => undefined });
 let message = '';
 try {
-  await runCodeCell({
+  await runtime.invokeStep({
     type: 'step',
     identity: { path: '/box/hang', scopes: ['box'], name: 'hang', index: 0 },
     name: 'hang',
@@ -885,7 +890,7 @@ try {
     content: 'export default function (wf) { wf.setState("n", 1); return new Promise(() => { setInterval(() => {}, 1000); }); }',
     config: { executor: 'code' },
     static: false,
-  }, wf, environment, logger, 200);
+  });
 } catch (error) {
   message = error.message;
 }

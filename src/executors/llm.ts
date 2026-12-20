@@ -1,12 +1,11 @@
-import { Ajv } from "ajv";
+import type { ExecutorConfig, LlmExecutorConfig, Step } from "../core/types.js";
 import type { PreparedEnvironment } from "../loaders/environment.js";
-import type { WorkflowContext } from "../core/context.js";
-import type { RunLogger } from "../core/logger.js";
-import type { LlmExecutorConfig, Step } from "../core/types.js";
-import { interpolatePrompt } from "../core/expressions.js";
-import { parseLlmModel } from "./llm-model.js";
-import { runSubscriptionCli } from "./subscription-cli.js";
-import { tokenUsageFromGateway, type TokenUsage } from "./token-usage.js";
+import { interpolatePrompt } from "../runtime/expressions.js";
+import { ExecutorError } from "../runtime/errors.js";
+import type { Executor, InvocationContext, InvocationResult, RuntimeLogger } from "../runtime/executor.js";
+import { parseLlmModel } from "../runners/llm-model.js";
+import { runSubscriptionCli } from "../runners/subscription-cli.js";
+import { tokenUsageFromGateway, type TokenUsage } from "../runners/token-usage.js";
 
 function extractJsonValue(text: string): string | undefined {
   const start = text.search(/[{[]/);
@@ -47,9 +46,9 @@ function parseModelJson(cellName: string, content: string): unknown {
   throw new Error(`LLM cell '${cellName}' returned invalid JSON: ${trimmed.slice(0, 300)}`);
 }
 
-function canRetry(error: unknown): boolean {
+function isNonRetryable(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
-  return !message.startsWith("Missing API key") && !message.includes("not signed in") && !message.includes("login did not finish");
+  return message.startsWith("Missing API key") || message.includes("not signed in") || message.includes("login did not finish");
 }
 
 interface LlmText {
@@ -57,24 +56,30 @@ interface LlmText {
   usage?: TokenUsage;
 }
 
+function isLlmConfig(config: ExecutorConfig): config is LlmExecutorConfig {
+  return config.executor === "llm" && "model" in config && typeof config.model === "string";
+}
+
 function llmConfig(step: Step): LlmExecutorConfig {
-  if (step.executor !== "llm" || step.config.executor !== "llm") {
+  if (step.executor !== "llm" || !isLlmConfig(step.config)) {
     throw new Error(`Step '${step.name}' is not an LLM executor`);
   }
   return step.config;
 }
 
-function outputSchema(step: Step): unknown {
-  return step.output?.schema;
+function retryNote(step: Step, previousError: Error | undefined): string {
+  if (!previousError) return "";
+  if (step.output === undefined) return "";
+  return `\n\nThe previous reply was rejected: ${previousError.message.slice(0, 500)}\nReturn only a JSON value that matches the schema.`;
 }
 
-async function runGateway(step: Step, wf: WorkflowContext, prompt: string): Promise<LlmText> {
+async function runGateway(step: Step, context: InvocationContext, prompt: string): Promise<LlmText> {
   const config = llmConfig(step);
   const keyName = config.key?.startsWith("env:") ? config.key.slice(4) : (config.key ?? "AI_GATEWAY_API_KEY");
-  const key = wf.env(keyName);
-  if (!key) throw new Error(`Missing API key environment variable: ${keyName}`);
+  const key = context.wf.env(keyName);
+  if (!key) throw new ExecutorError(`Missing API key environment variable: ${keyName}`, false);
 
-  const schema = outputSchema(step);
+  const schema = step.output?.schema;
   const payload: Record<string, unknown> = {
     model: config.model,
     messages: [{ role: "user", content: prompt }],
@@ -105,61 +110,57 @@ async function runGateway(step: Step, wf: WorkflowContext, prompt: string): Prom
   return { text: content, usage: tokenUsageFromGateway(body.usage) };
 }
 
-function readOutput(step: Step, content: string): unknown {
-  const schema = outputSchema(step);
-  if (schema === undefined) return content;
-  const parsed = parseModelJson(step.name, content);
-  const validate = new Ajv({ allErrors: true }).compile(schema as object);
-  if (!validate(parsed)) throw new Error(`LLM cell '${step.name}' output does not match schema: ${JSON.stringify(validate.errors)}`);
-  return parsed;
-}
+/** LLM executor. It turns a model reply into a data value. Schema checks belong to the runtime. */
+export class LlmExecutor implements Executor {
+  readonly kind = "llm";
 
-async function reportRetry(step: Step, logger: RunLogger, attempt: number, error: Error): Promise<void> {
-  const message = error.message.slice(0, 300);
-  process.stderr.write(`LLM cell '${step.name}' retry ${attempt}: ${message}\n`);
-  await logger.write("llm-retry", { cell: step.name, attempt, message });
-}
+  constructor(private readonly environment: PreparedEnvironment) {}
 
-export async function runLlmCell(step: Step, wf: WorkflowContext, logger: RunLogger, environment: PreparedEnvironment): Promise<unknown> {
-  const config = llmConfig(step);
-  const schema = outputSchema(step);
-  const prompt = await interpolatePrompt(step.content, wf, environment, step.identity.scopes);
-  const target = parseLlmModel(config.model);
-  const attempts = (step.retry?.retries ?? 0) + 1;
-  let note = "";
-  let lastError: Error | undefined;
-  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+  validate(step: Step): void {
+    const config = llmConfig(step);
+    if (!config.model) throw new Error(`<llm name="${step.name}"> requires @model`);
+  }
+
+  async execute(step: Step, context: InvocationContext): Promise<InvocationResult> {
+    this.validate(step);
+    const config = llmConfig(step);
+    let prompt: string;
+    try {
+      prompt = await interpolatePrompt(step.content, context.wf, this.environment, context.scopes);
+    } catch (error) {
+      throw new ExecutorError(error instanceof Error ? error.message : String(error), false);
+    }
+    const target = parseLlmModel(config.model);
+    const note = retryNote(step, context.previousError);
     let completion: LlmText;
     try {
       completion = target.kind === "cli"
-        ? await runSubscriptionCli(target.cli, target.model, prompt + note, schema)
-        : await runGateway(step, wf, prompt + note);
+        ? await runSubscriptionCli(target.cli, target.model, prompt + note, step.output?.schema)
+        : await runGateway(step, context, prompt + note);
     } catch (error) {
-      lastError = error instanceof Error ? error : new Error(String(error));
-      if (attempt === attempts || !canRetry(lastError)) throw lastError;
-      await reportRetry(step, logger, attempt, lastError);
-      note = schema === undefined ? "" : `\n\nThe previous reply was rejected: ${lastError.message.slice(0, 500)}\nReturn only a JSON value that matches the schema.`;
-      continue;
+      if (isNonRetryable(error)) {
+        throw error instanceof ExecutorError ? error : new ExecutorError(error instanceof Error ? error.message : String(error), false);
+      }
+      throw error;
     }
     const usage = completion.usage;
-    await logger.write("usage", {
+    await context.logger.write("usage", {
       cell: step.name,
       model: config.model,
-      attempt,
+      attempt: context.attempt,
       inputTokens: usage?.inputTokens ?? null,
       outputTokens: usage?.outputTokens ?? null,
       totalTokens: usage?.totalTokens ?? null,
       ...(usage?.cachedInputTokens !== undefined ? { cachedInputTokens: usage.cachedInputTokens } : {}),
       ...(usage?.reasoningTokens !== undefined ? { reasoningTokens: usage.reasoningTokens } : {}),
     });
-    try {
-      return readOutput(step, completion.text);
-    } catch (error) {
-      lastError = error instanceof Error ? error : new Error(String(error));
-      if (attempt === attempts) break;
-      await reportRetry(step, logger, attempt, lastError);
-      note = `\n\nThe previous reply was rejected: ${lastError.message.slice(0, 500)}\nReturn only a JSON value that matches the schema.`;
-    }
+    const value = step.output === undefined ? completion.text : parseModelJson(step.name, completion.text);
+    return { value };
   }
-  throw lastError ?? new Error(`LLM cell '${step.name}' failed`);
+
+  async reportRetry(step: Step, logger: RuntimeLogger, attempt: number, error: Error): Promise<void> {
+    const message = error.message.slice(0, 300);
+    process.stderr.write(`LLM cell '${step.name}' retry ${attempt}: ${message}\n`);
+    await logger.write("llm-retry", { cell: step.name, attempt, message });
+  }
 }

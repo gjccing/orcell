@@ -12,17 +12,19 @@ CLI
      └─ XML Parser → hierarchical Workflow Model
         └─ Semantic Validation (names, paths, scopes, goto targets)
            └─ Orchestrator (temporary linear schedule over the hierarchical model)
-              ├─ Workflow Context (per run)
-              ├─ Environment Cache (lazy) + js.ts / ts.ts language loaders
-              │  └─ Environment cache <cwd>/.workflow/environments/<sha256>/
-              │     ├─ package.json, optional package-lock.json, node_modules/
-              │     └─ cells/<code-sha256>.mjs
-              ├─ Code Runner (fresh child process per invocation)
-              │  ├─ stdin: context snapshot
-              │  ├─ stdout/stderr: user output and errors
-              │  └─ fd 3: return + state changes + context access events
-              ├─ LLM Runner (subscription CLI, or Vercel AI Gateway)
-              └─ <cwd>/.workflow/<timestamp>-<id>.log (JSON Lines)
+              └─ Runtime Library
+                 ├─ Workflow Context (per run)
+                 ├─ Step Invocation (registry, retry, output validation, state commit)
+                 ├─ Environment Cache (lazy) + js.ts / ts.ts language loaders
+                 │  └─ Environment cache <cwd>/.workflow/environments/<sha256>/
+                 │     ├─ package.json, optional package-lock.json, node_modules/
+                 │     └─ cells/<code-sha256>.mjs
+                 ├─ Code Executor (fresh child process per invocation)
+                 │  ├─ stdin: context snapshot
+                 │  ├─ stdout/stderr: user output and errors
+                 │  └─ fd 3: return + state changes + context access events
+                 ├─ LLM Executor (subscription CLI, or Vercel AI Gateway)
+                 └─ <cwd>/.workflow/<timestamp>-<id>.log (JSON Lines)
 ```
 
 ## Workflow Model
@@ -31,9 +33,21 @@ The core model is independent of XML, Node.js processes, and executor instances.
 
 Named nodes keep the existing scope path and node name. A step inside nested scopes is `/outer/inner/cell`. Unnamed `goto`, `exit`, and `description` nodes use the enclosing scope path. Identity may include the XML line number. It does not use a random id or a new XML id attribute.
 
-The parser preserves workflow and scope hierarchy and document order. It does not flatten scopes into a cell list. XML structure validation checks the XSD only. Semantic validation then checks path-segment names, scope relationships, goto target resolution through `src/core/path.ts`, and model consistency. `schemas/workflow.xsd` remains the external language specification.
+The parser preserves workflow and scope hierarchy and document order. It does not flatten scopes into a cell list. XML structure validation checks the XSD only. Semantic validation then checks path-segment names, scope relationships, goto target resolution through `src/runtime/path.ts`, and model consistency. `schemas/workflow.xsd` remains the external language specification.
 
-The current orchestrator still walks a temporary linear schedule so input-first order, goto, and exit keep their existing behavior. That schedule is not the workflow model. A later compiler stage will replace this orchestrator.
+The current orchestrator still walks a temporary linear schedule so input-first order, goto, and exit keep their existing behavior. That schedule is not the workflow model. A later compiler stage will replace this orchestrator. Every `Step` is invoked through the runtime library.
+
+## Runtime Library
+
+`src/runtime` is the shared execution library for the current orchestrator and a future generated JavaScript program. It owns workflow context, scope state, inputs, returns, path resolution, expression evaluation, step invocation, output validation, retry, and logging. It does not parse XML, read a workflow file, or walk the workflow tree.
+
+The public surface is `Runtime`, `WorkflowContext`, `ExecutorRegistry`, `invokeStep`, `validateOutput`, path helpers, and the `ExpressionEvaluator` contract. A `Runtime` session holds the context, logger, registry, and expression evaluator. `invokeStep` resolves `step.executor`, runs the retry lifecycle, validates `step.output` when present, and only then commits state changes and records the return. `InvocationContext` carries workflow context, logger, scope, attempt, and the previous error. It does not carry a Node.js environment.
+
+## Executors
+
+An executor implements `kind`, `validate`, and `execute`. `execute` returns an invocation result: the data value plus any pending state changes. Each executor holds the execution environment it needs. The composition root in `src/executors/defaults.ts` registers the code and LLM executors and the current Node expression evaluator. Adding a Python, Go, or Rust executor registers that executor and, if needed, another expression evaluator; `src/core/run.ts` keeps calling `runtime.invokeStep` and `runtime.evaluate`.
+
+The code executor still launches a fresh worker process and returns pending state changes. The LLM executor calls the model, records token usage, and converts JSON, a markdown fence, or JSON wrapped in prose into a data value. Schema validation is not LLM-specific. Retry is part of step invocation. An executor reports a non-retryable failure with `ExecutorError`, including a missing API key or an unfinished login. A failed attempt does not commit state.
 
 ## Isolation and caching
 

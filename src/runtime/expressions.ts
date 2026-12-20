@@ -1,5 +1,5 @@
 import type { PreparedEnvironment } from "../loaders/environment.js";
-import { evaluateExpressionLine } from "../runners/expression.js";
+import { evaluateExpressionLine } from "./expression.js";
 import type { WorkflowContext } from "./context.js";
 
 async function resolveExpression(

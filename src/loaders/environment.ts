@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { access, mkdir, readFile, writeFile } from "node:fs/promises";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { jsLoader } from "./js.js";
-import { workflowDir } from "../core/paths.js";
+import { workflowDir } from "../runtime/paths.js";
 import { nodeExecutable } from "./node-runtime.js";
 import { tsLoader } from "./ts.js";
 import type { CodeLanguageLoader } from "./types.js";

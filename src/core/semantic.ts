@@ -1,4 +1,4 @@
-import { cellReturnPath, resolveReturnPath } from "./path.js";
+import { cellReturnPath, resolveReturnPath } from "../runtime/path.js";
 import type { Scope, Step, Workflow, WorkflowNode } from "./types.js";
 
 function segmentName(kind: string, name: string): void {
@@ -16,15 +16,12 @@ function singleLine(kind: string, noun: string, text: string): void {
 }
 
 function assertStep(step: Step): void {
-  segmentName(step.executor === "code" ? "code" : "llm", step.name);
+  segmentName(step.executor, step.name);
   if (step.config.executor !== step.executor) {
     throw new Error(`Step '${step.name}' executor '${step.executor}' does not match its configuration`);
   }
-  if (step.executor === "llm" && step.config.executor === "llm" && !step.config.model) {
+  if (step.executor === "llm" && !("model" in step.config && typeof step.config.model === "string" && step.config.model)) {
     throw new Error(`<llm name="${step.name}"> requires @model`);
-  }
-  if (step.executor === "code" && (step.output !== undefined || step.retry !== undefined)) {
-    throw new Error(`Step '${step.name}' cannot declare an LLM output contract or retry policy`);
   }
 }
 
