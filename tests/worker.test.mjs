@@ -14,6 +14,7 @@ import { WorkflowContext } from '../dist/runtime/context.js';
 import { ExecutorRegistry } from '../dist/runtime/registry.js';
 import { Runtime } from '../dist/runtime/session.js';
 import { WorkerManager } from '../dist/workers/manager.js';
+import { EventPublisher } from '../dist/events/publisher.js';
 
 const cli = resolve('dist/cli.js');
 
@@ -65,7 +66,7 @@ test('goto reuse keeps the same worker and different runs use different workers'
   assert.ok(firstPid > 0);
   assert.notEqual(firstPid, secondPid);
   const logs = await events(dir);
-  const pids = logs.filter((event) => event.event === 'worker-ready').map((event) => event.pid);
+  const pids = logs.filter((event) => event.type === 'worker-ready').map((event) => event.payload.pid);
   assert.equal(pids.length, 2);
   assert.equal(new Set(pids).size, 2);
 });
@@ -94,7 +95,7 @@ test('a pure LLM workflow does not start a Node worker', async () => {
   const run = spawnSync(process.execPath, [cli, 'exec', file], { encoding: 'utf8', cwd: dir, timeout: 20000 });
   assert.notEqual(run.status, 0);
   const logs = await events(dir);
-  assert.equal(logs.some((event) => event.event === 'worker-start' || event.event === 'worker-ready'), false);
+  assert.equal(logs.some((event) => event.type === 'worker-start' || event.type === 'worker-ready'), false);
 });
 
 test('stdout and stderr stay separate from the IPC result', async () => {
@@ -122,8 +123,8 @@ test('a finished or failed run leaves no worker process', async () => {
   const failed = spawnSync(process.execPath, [cli, 'exec', bad], { encoding: 'utf8', cwd: dir, timeout: 20000 });
   assert.notEqual(failed.status, 0);
   const logs = await events(dir);
-  for (const event of logs.filter((item) => item.event === 'worker-ready')) {
-    assert.equal(alive(event.pid), false);
+  for (const event of logs.filter((item) => item.type === 'worker-ready')) {
+    assert.equal(alive(event.payload.pid), false);
   }
 });
 
@@ -158,7 +159,7 @@ test('timeout kills the worker and a later invocation starts a new one', async (
   const workers = new WorkerManager(() => createNodeWorker(environment));
   const registry = new ExecutorRegistry();
   registry.register(new CodeExecutor(environment, build, workers, 200));
-  const runtime = new Runtime(new WorkflowContext([]), { write: async () => undefined }, registry, { evaluate: async () => undefined });
+  const runtime = new Runtime(new WorkflowContext([]), new EventPublisher('timeout-run'), registry, { evaluate: async () => undefined });
   await assert.rejects(() => runtime.invokeStep(hang), /timed out after 200ms/);
   const pid = await runtime.invokeStep(next);
   assert.equal(typeof pid, 'number');
@@ -243,7 +244,7 @@ test('a failed invocation does not commit state through the worker', async () =>
   const registry = new ExecutorRegistry();
   registry.register(new CodeExecutor(environment, build, workers));
   const wf = new WorkflowContext([]);
-  const runtime = new Runtime(wf, { write: async () => undefined }, registry, { evaluate: async () => undefined });
+  const runtime = new Runtime(wf, new EventPublisher('commit-run'), registry, { evaluate: async () => undefined });
   await assert.rejects(() => runtime.invokeStep(step), /does not match schema/);
   assert.equal(wf.getState('n'), undefined);
   await workers.close();

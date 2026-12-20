@@ -1,7 +1,8 @@
 import type { ExecutorConfig, LlmExecutorConfig, Step } from "../core/types.js";
 import { interpolatePrompt } from "../runtime/expressions.js";
-import { ExecutorError } from "../runtime/errors.js";
-import type { Executor, ExpressionEvaluator, InvocationContext, InvocationResult, RuntimeLogger } from "../runtime/executor.js";
+import { CancelledError, ExecutorError, throwIfAborted } from "../runtime/errors.js";
+import type { Executor, ExpressionEvaluator, InvocationContext, InvocationResult } from "../runtime/executor.js";
+import type { EventPublisher } from "../events/publisher.js";
 import { parseLlmModel } from "../runners/llm-model.js";
 import { runSubscriptionCli } from "../runners/subscription-cli.js";
 import { tokenUsageFromGateway, type TokenUsage } from "../runners/token-usage.js";
@@ -96,11 +97,13 @@ async function runGateway(step: Step, context: InvocationContext, prompt: string
   if (config.temperature !== undefined) payload.temperature = config.temperature;
   if (config.reasoningEffort !== undefined) payload.reasoning_effort = config.reasoningEffort;
 
+  const timeout = AbortSignal.timeout(120_000);
+  const signal = context.signal ? AbortSignal.any([timeout, context.signal]) : timeout;
   const response = await fetch("https://ai-gateway.vercel.sh/v1/chat/completions", {
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
     body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(120_000),
+    signal,
   });
   if (!response.ok) throw new Error(`AI Gateway returned HTTP ${response.status}: ${(await response.text()).slice(0, 500)}`);
   const body = await response.json() as { choices?: { message?: { content?: string } }[]; usage?: unknown };
@@ -122,11 +125,17 @@ export class LlmExecutor implements Executor {
 
   async execute(step: Step, context: InvocationContext): Promise<InvocationResult> {
     this.validate(step);
+    throwIfAborted(context.signal);
     const config = llmConfig(step);
     let prompt: string;
     try {
-      prompt = await interpolatePrompt(step.content, context.wf, this.expressions, context.scopes);
+      prompt = await interpolatePrompt(step.content, context.wf, this.expressions, context.scopes, {
+        nodeId: context.nodeId,
+        visitId: context.visitId,
+        attemptId: context.attemptId,
+      });
     } catch (error) {
+      if (context.signal?.aborted) throw new CancelledError();
       throw new ExecutorError(error instanceof Error ? error.message : String(error), false);
     }
     const target = parseLlmModel(config.model);
@@ -134,32 +143,45 @@ export class LlmExecutor implements Executor {
     let completion: LlmText;
     try {
       completion = target.kind === "cli"
-        ? await runSubscriptionCli(target.cli, target.model, prompt + note, step.output?.schema)
+        ? await runSubscriptionCli(target.cli, target.model, prompt + note, step.output?.schema, context.signal)
         : await runGateway(step, context, prompt + note);
     } catch (error) {
+      if (context.signal?.aborted) throw new CancelledError();
       if (isNonRetryable(error)) {
         throw error instanceof ExecutorError ? error : new ExecutorError(error instanceof Error ? error.message : String(error), false);
       }
       throw error;
     }
     const usage = completion.usage;
-    await context.logger.write("usage", {
-      cell: step.name,
-      model: config.model,
-      attempt: context.attempt,
-      inputTokens: usage?.inputTokens ?? null,
-      outputTokens: usage?.outputTokens ?? null,
-      totalTokens: usage?.totalTokens ?? null,
-      ...(usage?.cachedInputTokens !== undefined ? { cachedInputTokens: usage.cachedInputTokens } : {}),
-      ...(usage?.reasoningTokens !== undefined ? { reasoningTokens: usage.reasoningTokens } : {}),
+    await context.events.publish({
+      type: "usage",
+      nodeId: context.nodeId,
+      visitId: context.visitId,
+      attemptId: context.attemptId,
+      payload: {
+        cell: step.name,
+        model: config.model,
+        attempt: context.attempt,
+        inputTokens: usage?.inputTokens ?? null,
+        outputTokens: usage?.outputTokens ?? null,
+        totalTokens: usage?.totalTokens ?? null,
+        ...(usage?.cachedInputTokens !== undefined ? { cachedInputTokens: usage.cachedInputTokens } : {}),
+        ...(usage?.reasoningTokens !== undefined ? { reasoningTokens: usage.reasoningTokens } : {}),
+      },
     });
     const value = step.output === undefined ? completion.text : parseModelJson(step.name, completion.text);
     return { value };
   }
 
-  async reportRetry(step: Step, logger: RuntimeLogger, attempt: number, error: Error): Promise<void> {
+  async reportRetry(step: Step, events: EventPublisher, attempt: number, error: Error, context: InvocationContext): Promise<void> {
     const message = error.message.slice(0, 300);
     process.stderr.write(`LLM cell '${step.name}' retry ${attempt}: ${message}\n`);
-    await logger.write("llm-retry", { cell: step.name, attempt, message });
+    await events.publish({
+      type: "retry",
+      nodeId: context.nodeId,
+      visitId: context.visitId,
+      attemptId: context.attemptId,
+      payload: { cell: step.name, attempt, message },
+    });
   }
 }

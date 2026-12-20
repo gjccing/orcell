@@ -20,11 +20,14 @@ CLI
                           ├─ Step Invocation (registry, retry, output validation, state commit)
                           ├─ ExpressionEvaluator (injected; current host is the Node adapter)
                           ├─ Worker Manager (one persistent local worker per run)
-                          │  ├─ IPC: request id, artifact, snapshot, result
+                          │  ├─ IPC: request id, artifact, snapshot, result, tagged output
                           │  └─ stdout/stderr: user output and errors
                           ├─ Code Executor (artifact invocation through the worker)
                           ├─ LLM Executor (subscription CLI, or Vercel AI Gateway)
-                          └─ <cwd>/.workflow/<timestamp>-<id>.log (JSON Lines)
+                          └─ Execution Event Publisher
+                             ├─ JSONL Event Sink: <cwd>/.workflow/<timestamp>-<id>.log
+                             ├─ Run State Projector
+                             └─ local subscribers
 ```
 
 ## Workflow Model
@@ -39,9 +42,9 @@ After the environment is prepared, the workflow builder compiles every code cell
 
 ## Runtime Library
 
-`src/runtime` is the shared execution library for the generated JavaScript program. It owns workflow context, scope state, inputs, returns, path resolution, expression evaluation, step invocation, output validation, retry, and logging. It does not parse XML, read a workflow file, or walk the workflow tree.
+`src/runtime` is the shared execution library for the generated JavaScript program. It owns workflow context, scope state, inputs, returns, path resolution, expression evaluation, step invocation, output validation, retry, and run lifecycle. It does not parse XML, read a workflow file, or walk the workflow tree.
 
-The public surface is `Runtime`, `WorkflowContext`, `ExecutorRegistry`, `invokeStep`, `validateOutput`, path helpers, `interpolatePrompt`, and the `ExpressionEvaluator` contract. A `Runtime` session holds the context, logger, registry, and expression evaluator. `invokeStep` resolves `step.executor`, runs the retry lifecycle, validates `step.output` when present, and only then commits state changes and records the return. `InvocationContext` carries workflow context, logger, scope, attempt, and the previous error. It does not carry a Node.js environment. Prompt interpolation evaluates `{{ }}` through `ExpressionEvaluator`. The runtime library does not provision a runtime, install dependencies, or import a language adapter.
+The public surface is `Runtime`, `WorkflowContext`, `ExecutorRegistry`, `invokeStep`, `validateOutput`, path helpers, `interpolatePrompt`, the `ExpressionEvaluator` contract, and the local observability API: `subscribe`, `getRunSnapshot`, and `replayRunEvents`. A `Runtime` session holds the context, event publisher, registry, and expression evaluator. `invokeStep` resolves `step.executor`, runs the retry lifecycle, validates `step.output` when present, and only then commits state changes and records the return. `InvocationContext` carries workflow context, event publisher, scope, attempt, visit identity, and the previous error. It does not carry a Node.js environment. Prompt interpolation evaluates `{{ }}` through `ExpressionEvaluator`. The runtime library does not provision a runtime, install dependencies, or import a language adapter.
 
 ## Builder and artifacts
 
@@ -61,7 +64,7 @@ The artifact builder chooses the format, file extension, and whether the artifac
 
 Goto targets and scope exits are resolved while the program is generated. The generated program uses a static program counter and `switch`. It calls `runtime.invokeStep` and `runtime.evaluate`. Description nodes produce no instructions. Input-first order, nested scopes, forward and backward goto, exit scope, exit all, and the last successful cell return stay as they are.
 
-`src/runtime/bootstrap.ts` creates the context, logger, executor registry, and runtime for one run. It writes `run-start`, `run-end`, and `run-error` once. It does not interpret a workflow.
+`src/runtime/bootstrap.ts` creates the context, event publisher, executor registry, and runtime for one run. It writes one terminal run event after execution and worker cleanup. It does not interpret a workflow.
 
 Generated programs are cached at `.workflow/programs/<semantic-identity>/<local-binding>/workflow.mjs`. The semantic identity covers execution-relevant workflow content, artifact references, resolved environment identity, generator version, and runtime ABI version. It does not include a machine-absolute path. The local binding records the workflow source path, prepared environment location, runtime bootstrap location, source map, and artifact references. Cache reuse requires both identities to match, so two workflow files with the same content do not share the wrong local paths. A cache hit keeps the stored source map. Generated strings and comments are serialized so workflow text cannot break the program. An unchanged workflow reuses the program. A control-flow edit regenerates the program and leaves unrelated cell artifacts in place. `node workflow.mjs arg...` runs that program with the prepared environment and artifacts, without the CLI, the original XML, or another build.
 
@@ -69,9 +72,9 @@ Generated programs are cached at `.workflow/programs/<semantic-identity>/<local-
 
 `src/workers` defines a language- and transport-neutral worker contract: `start`, `invoke`, and `close`. A request carries a request id, protocol version, artifact reference, invocation kind, context snapshot, and invocation identity. A response carries the same request id, the result, pending context changes, context operations, or a structured error. The worker does not know XML, the workflow model, goto, exit, retry, or output validation.
 
-A run-scoped `WorkerManager` owns one worker session. It starts the worker on the first code or expression invocation, reuses it for later invocations in that run, and closes it when the run ends. A pure LLM workflow with no expressions does not start a Node worker. Different runs never share a worker. One worker handles one invocation at a time. The manager does not retry a cell; retry stays in the runtime invocation lifecycle.
+A run-scoped `WorkerManager` owns one worker session. It starts the worker on the first code or expression invocation, reuses it for later invocations in that run, and closes it when the run ends. A failed worker is terminated, its pending request is rejected, and its timers and listeners are removed before the manager drops that worker or starts a replacement. A pure LLM workflow with no expressions does not start a Node worker. Different runs never share a worker. One worker handles one invocation at a time. The manager does not retry a cell; retry stays in the runtime invocation lifecycle. Worker identity is a run-local id, not a process id.
 
-The local Node worker is a persistent process started with the prepared environment's Node executable. Parent and worker talk over `child_process` IPC. stdout and stderr stay user-facing and are not used to parse results. Each invocation receives a fresh snapshot, builds a fresh `wf`, and returns pending changes. Only the runtime commits state. The same run may share the Node module cache. A later run starts a new process, so module cache and global state do not cross runs. Working directory is reset at each invocation boundary.
+The local Node worker is a persistent process started with the prepared environment's Node executable. Parent and worker talk over `child_process` IPC. stdout and stderr stay user-facing and are not used to parse results. Attributable output carries the request id of the invocation that produced it, including delayed output from that invocation. Output that cannot be tied to a request is recorded as worker-level output. Each invocation receives a fresh snapshot, builds a fresh `wf`, and returns pending changes. Only the runtime commits state. The same run may share the Node module cache. A later run starts a new process, so module cache and global state do not cross runs. Working directory is reset at each invocation boundary.
 
 This persistent worker no longer gives each invocation its own process. Module-level state, global state, files, and external services are outside the workflow context transaction and are not rolled back.
 
@@ -135,6 +138,24 @@ A cross-process lock is an atomic `mkdir` of `.workflow/locks/<name>/` with an o
 - `stdout` and `stderr` stream to the terminal. IPC carries the protocol messages.
 - A code cell can access the entire invoking user's OS environment and files. Only run trusted workflows.
 
+## Observability
+
+Runtime, executors, and workers publish typed execution events. They do not write log lines themselves. A run-scoped `EventPublisher` assigns the envelope, sequence number, and timestamp, then dispatches each event to sinks and local subscribers. The current sinks are a JSONL event sink and a run state projector. The publisher does not schedule cells, retry, commit state, or control workers. A sink or subscriber failure is reported as an observability error and does not re-execute a cell.
+
+Node identity is stable for one workflow revision. Named nodes use their path. Unnamed control nodes use structural position. Each entry into a node creates a visit id. Each attempt in that visit creates an attempt id. Each worker request creates a request id. Prompt expressions keep the LLM node, visit, attempt, and expression occurrence.
+
+The projector derives run and node status from events only. It returns a read-only snapshot. Replay reads a JSONL log, ignores a trailing incomplete line, checks schema version, run id, and sequence order, and rebuilds the same observability snapshot. A log without a terminal event stays `running`. Replay does not execute the workflow or restore business context.
+
+```js
+import { replayRunEvents } from "./dist/events/index.js";
+
+runtime.subscribe((event) => {
+  // live execution event
+});
+const snapshot = runtime.getRunSnapshot();
+const historical = await replayRunEvents(".workflow/<timestamp>-<id>.log");
+```
+
 ## MVP limitations
 
 - `<goto target>` evaluates its element text as one expression line. CDATA can hold `<`, and surrounding whitespace is removed. `target` is resolved by the same path function as `wf.getReturn`, from the scope that contains the `<goto>`. Validation rejects a target that does not resolve to a code or LLM cell. A truthy result continues at that cell. A falsy result continues with the next element. A condition that returns undefined fails the run. A backward goto repeats until its condition becomes falsy. `<goto>` stays on the workflow. `<exit>` evaluates the same kind of line in the scope that contains it, and an undefined result fails the run the same way. `stop="scope"`, the default, skips the rest of that scope and continues after it. `stop="all"` ends the run. On the workflow, either value ends the run. The workflow and each scope run their own `<input>` steps first. One `<llm>` visit calls the model once. `retry` is an optional positive integer of extra calls after a rejected schema reply or a failed call; omitted means no retry. `retry="0"` fails validation. A missing API key, a signed-out CLI, or a login that does not finish stops that cell on the current attempt.
@@ -142,9 +163,9 @@ A cross-process lock is an atomic `mkdir` of `.workflow/locks/<name>/` with an o
 - Workflow dependency install uses npm and needs access to the npm registry (unless packages are cached). Install scripts run with the invoking user's permissions.
 - No TypeScript full type-check of cell source, no automatic transpilation of imported TS files.
 - No cross-run persistent State, scheduling, parallelism, or sandbox. A failed run is not started over. A code cell or expression stops after 120 seconds: the worker is killed, pending context changes are not committed, and a later invocation starts a new worker. An LLM call, whether AI Gateway or a subscription CLI, stops after 120 seconds.
-- Each step writes `cell-start` and `cell-end`. Both include `scope`: `/` at the workflow, and `/outer/inner` inside nested scopes. `cell-end` includes `duration`, the elapsed milliseconds. `at` remains an ISO timestamp. v0.1.0 freezes the XSD, `wf`, these log events, and the environment rules. v0.0.0 keeps that freeze and changes the CLI commands.
+- Each run has one run id. Execution events are a typed JSON Lines log. Each event has `schemaVersion`, `runId`, `type`, `sequence`, `timestamp`, and a payload. `timestamp` is set when the event is created. Each step writes `cell-start` and `cell-end`. Both include `scope`: `/` at the workflow, and `/outer/inner` inside nested scopes. `cell-end` includes `duration`, the elapsed milliseconds, and a terminal status. A visit is one entry into a node. A retry keeps that visit and starts a new attempt. Ctrl-C cancels the run, stops later cells, and does not commit the cancelled invocation. v0.1.0 freezes the XSD, `wf`, and the environment rules. v0.0.0 keeps that freeze and changes the CLI commands.
 - No transactional rollback of file/DB/network side effects.
 - `<description>` and comment markers are non-executable; `static` is planner metadata only. `<comment-start id>` and `<comment-end id>` may appear anywhere an element can, and inside text content. They are excluded from code, prompts, schemas, and expression lines. They cannot be placed inside a start tag. `<scope name>` may contain `<code>`, `<llm>`, `<description>`, `<input>`, `<exit>`, `<scope>`, and comment markers. Entering a scope runs its `<input>` steps first, in document order. The other steps still run in document order until a truthy `<exit>` ends that scope. State written in a scope stays in that scope.
 - An LLM cell calls Cursor Agent, Claude Code, or Codex when `model` is `cursor`, `claude`, or `codex` (optionally `cursor/name` and the same for the other two). Those cells leave `key`, `temperature`, `max-output-tokens`, and `reasoning-effort` unused. The Cursor Agent workspace is the directory where `orcell` was started. If that CLI is not signed in, a terminal run starts its login and continues afterward. Any other `provider/model` calls Vercel AI Gateway. `key` names the environment variable for the API key; a `env:` prefix is removed, and an omitted `key` reads `AI_GATEWAY_API_KEY`. `temperature` is from 0 through 2. A cell with `<output>` accepts JSON in prose or a markdown fence, then checks it against the schema. A finished call writes a `usage` event with `attempt`, input, output, and total tokens, plus cached or reasoning tokens when the backend reports them.
-- Logs contain Context values and output. Do not commit `.workflow/`.
+- Local logs can contain Context values, cell output, and other sensitive business data. Do not commit `.workflow/`.
 - Local relative JS/TS module imports from the original XML directory are not remapped in this MVP; package imports from the environment's `node_modules` work through standard Node resolution.

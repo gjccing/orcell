@@ -1,6 +1,6 @@
 import type { ContextOperation } from "../runtime/executor.js";
 
-export const WORKER_PROTOCOL_VERSION = "1";
+export const WORKER_PROTOCOL_VERSION = "2";
 
 export type WorkerState = "created" | "starting" | "ready" | "busy" | "closing" | "closed" | "failed";
 
@@ -25,6 +25,10 @@ export interface InvocationIdentity {
   name: string;
   scopes: string[];
   attempt?: number;
+  nodeId?: string;
+  visitId?: string;
+  attemptId?: string;
+  occurrence?: number;
 }
 
 export interface WorkerRequest {
@@ -56,12 +60,13 @@ export interface Worker {
   readonly state: WorkerState;
   readonly pid: number | undefined;
   start(): Promise<void>;
-  invoke(request: WorkerRequest): Promise<WorkerResponse>;
+  invoke(request: WorkerRequest, signal?: AbortSignal): Promise<WorkerResponse>;
   close(): Promise<void>;
 }
 
 export interface WorkerOutput {
   stream: "stdout" | "stderr";
   text: string;
+  requestId?: string;
   identity?: InvocationIdentity;
 }

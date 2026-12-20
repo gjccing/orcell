@@ -8,6 +8,7 @@ import { WorkflowContext } from '../dist/runtime/context.js';
 import { validateOutput } from '../dist/runtime/output.js';
 import { ExecutorError } from '../dist/runtime/errors.js';
 import { invokeStep } from '../dist/runtime/invoke.js';
+import { EventPublisher } from '../dist/events/publisher.js';
 
 function step(overrides = {}) {
   return {
@@ -22,12 +23,8 @@ function step(overrides = {}) {
   };
 }
 
-function logger() {
-  const events = [];
-  return {
-    events,
-    write: async (event, details = {}) => { events.push({ event, ...details }); },
-  };
+function events() {
+  return new EventPublisher('runtime-test');
 }
 
 test('executor registry registers and resolves executors', () => {
@@ -64,7 +61,7 @@ test('executor contract stays independent of a Node.js environment', async () =>
     },
   });
   const wf = new WorkflowContext([]);
-  const runtime = new Runtime(wf, logger(), registry, { evaluate: async () => undefined });
+  const runtime = new Runtime(wf, events(), registry, { evaluate: async () => undefined });
   assert.equal(await runtime.invokeStep(step({ executor: 'python', config: { executor: 'python' } })), 'py:1');
 });
 
@@ -89,15 +86,15 @@ test('retry policy runs each attempt once', async () => {
     },
   });
   const wf = new WorkflowContext([]);
-  const log = logger();
+  const log = events();
   const value = await invokeStep(step({ retry: { retries: 2 } }), {
     wf,
-    logger: log,
+    events: log,
     registry,
   });
   assert.equal(value, 'ok');
   assert.deepEqual(calls, [1, 2, 3]);
-  assert.equal(log.events.filter((event) => event.event === 'retry').length, 2);
+  assert.equal(log.events.filter((event) => event.type === 'retry').length, 2);
 });
 
 test('a non-retryable executor error stops without another attempt', async () => {
@@ -114,7 +111,7 @@ test('a non-retryable executor error stops without another attempt', async () =>
   await assert.rejects(
     () => invokeStep(step({ retry: { retries: 3 } }), {
       wf: new WorkflowContext([]),
-      logger: logger(),
+      events: events(),
       registry,
     }),
     /Missing API key/,
@@ -135,7 +132,7 @@ test('a failed invocation does not commit state', async () => {
   await assert.rejects(
     () => invokeStep(step({ output: { schema: { type: 'string' } } }), {
       wf,
-      logger: logger(),
+      events: events(),
       registry,
     }),
     /does not match schema/,
@@ -153,7 +150,7 @@ test('a failed invocation does not commit state', async () => {
   await assert.rejects(
     () => invokeStep(step({ executor: 'boom', identity: { path: '/boom', scopes: [], name: 'boom', index: 0 }, name: 'boom' }), {
       wf,
-      logger: logger(),
+      events: events(),
       registry,
     }),
     /executor failed/,
@@ -171,7 +168,7 @@ test('a successful invocation commits state and records the return', async () =>
     },
   });
   const wf = new WorkflowContext([]);
-  const runtime = new Runtime(wf, logger(), registry, { evaluate: async () => undefined });
+  const runtime = new Runtime(wf, events(), registry, { evaluate: async () => undefined });
   assert.equal(await runtime.invokeStep(step()), 'done');
   assert.equal(wf.getState('n'), 4);
   assert.equal(wf.getReturn('/work'), 'done');

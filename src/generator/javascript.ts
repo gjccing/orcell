@@ -6,8 +6,8 @@ import type { PreparedEnvironment } from "../resources/types.js";
 import { cellReturnPath, resolveReturnPath } from "../runtime/path.js";
 import type { GeneratedProgram, ProgramGenerator } from "./types.js";
 
-export const GENERATOR_VERSION = "2";
-export const RUNTIME_ABI_VERSION = "1";
+export const GENERATOR_VERSION = "3";
+export const RUNTIME_ABI_VERSION = "2";
 
 interface ScheduledNode {
   node: Step | InputNode | GotoNode | ExitNode;
@@ -63,6 +63,16 @@ export function runtimeBootstrapUrl(): string {
   return moduleUrl("../runtime/bootstrap.js");
 }
 
+function nodeMeta(node: { type: string; identity: unknown; name?: string }, scopes: readonly string[], extra: Record<string, unknown> = {}): string {
+  return literal({
+    kind: node.type === "step" ? (node as Step).executor : node.type,
+    identity: node.identity,
+    scopes,
+    ...(node.name ? { name: node.name } : {}),
+    ...extra,
+  });
+}
+
 /** Generate an ESM workflow program with resolved control flow. */
 export class JavaScriptProgramGenerator implements ProgramGenerator {
   readonly target = "javascript-esm";
@@ -89,10 +99,10 @@ export class JavaScriptProgramGenerator implements ProgramGenerator {
       sourceMap.push({ path: node.identity.path, line: node.identity.source?.line, pc: index });
       if (node.type === "input") {
         cases.push(`    case ${index}: { // ${comment(`input ${node.identity.path}${node.identity.source ? ` line ${node.identity.source.line}` : ""}`)}
-      await runLoggedStep(logger, { kind: "input", scope: loggedScope(${literal(scopes)}), name: ${literal(node.name)} }, async () => {
+      await runtime.runNode(${nodeMeta(node, scopes)}, async () => {
         const value = await runtime.evaluate(${literal(node.expression)}, ${literal(scopes)});
         runtime.wf.recordInput(${literal(node.name)}, value);
-        await logger.write("input", { scope: loggedScope(${literal(scopes)}), name: ${literal(node.name)}, value });
+        await runtime.recordInput(${literal(node.name)}, value, ${literal(scopes)});
       });
       pc = ${next};
       break;
@@ -104,11 +114,11 @@ export class JavaScriptProgramGenerator implements ProgramGenerator {
         const target = targets.get(targetPath);
         if (target === undefined) throw new Error(`Goto target '${node.target}' was not found`);
         cases.push(`    case ${index}: { // ${comment(`goto ${node.identity.path}${node.identity.source ? ` line ${node.identity.source.line}` : ""}`)}
-      await runLoggedStep(logger, { kind: "goto", scope: loggedScope(${literal(scopes)}), target: ${literal(node.target)} }, async () => {
+      await runtime.runNode(${nodeMeta(node, scopes)}, async () => {
         const value = await runtime.evaluate(${literal(node.condition)}, ${literal(scopes)});
         if (value === undefined) throw new Error(${literal(`Goto condition returned undefined: ${node.condition}`)});
         const jump = Boolean(value);
-        await logger.write("goto", { scope: loggedScope(${literal(scopes)}), target: ${literal(node.target)}, jump, value });
+        await runtime.recordGoto(${literal(node.target)}, jump, value, ${literal(scopes)});
         pc = jump ? ${target} : ${next};
       });
       break;
@@ -119,11 +129,11 @@ export class JavaScriptProgramGenerator implements ProgramGenerator {
         const boundary = node.stop === "all" ? [] : scopes;
         const leaveTo = indexAfterScope(steps, index, boundary);
         cases.push(`    case ${index}: { // ${comment(`exit ${node.identity.path}${node.identity.source ? ` line ${node.identity.source.line}` : ""}`)}
-      await runLoggedStep(logger, { kind: "exit", scope: loggedScope(${literal(scopes)}), stop: ${literal(node.stop)} }, async () => {
+      await runtime.runNode(${nodeMeta(node, scopes)}, async () => {
         const value = await runtime.evaluate(${literal(node.condition)}, ${literal(scopes)});
         if (value === undefined) throw new Error(${literal(`Exit condition returned undefined: ${node.condition}`)});
         const leave = Boolean(value);
-        await logger.write("exit", { scope: loggedScope(${literal(scopes)}), stop: ${literal(node.stop)}, leave, value });
+        await runtime.recordExit(${literal(node.stop)}, leave, value, ${literal(scopes)});
         pc = leave ? ${leaveTo} : ${next};
       });
       break;
@@ -135,7 +145,7 @@ export class JavaScriptProgramGenerator implements ProgramGenerator {
         ? ` artifact ${input.build.artifacts.find((item) => item.id === artifact.artifactId)?.entryPoint ?? artifact.artifactId}`
         : "";
       cases.push(`    case ${index}: { // ${comment(`${node.executor} ${node.identity.path}${artifactNote}${node.identity.source ? ` line ${node.identity.source.line}` : ""}`)}
-      await runLoggedStep(logger, { cell: ${literal(node.name)}, kind: ${literal(node.executor)}, scope: loggedScope(${literal(scopes)}) }, async () => {
+      await runtime.runNode(${nodeMeta(node, scopes, { cell: node.name })}, async () => {
         result = await runtime.invokeStep(${literal(node)});
       });
       pc = ${next};
@@ -155,11 +165,10 @@ export class JavaScriptProgramGenerator implements ProgramGenerator {
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { executeGeneratedProgram } from ${literal(runtimeBootstrapUrl())};
-import { loggedScope, runLoggedStep } from ${literal(moduleUrl("../runtime/lifecycle.js"))};
 
 const payload = ${literal(payload)};
 
-async function run(runtime, logger) {
+async function run(runtime) {
   let result;
   let pc = 0;
   while (pc >= 0 && pc < ${steps.length}) {

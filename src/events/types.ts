@@ -1,0 +1,80 @@
+export const EVENT_SCHEMA_VERSION = "1";
+
+export type RunStatus = "running" | "succeeded" | "failed" | "cancelled";
+export type NodeStatus = "not-run" | "running" | "succeeded" | "failed" | "cancelled";
+export type TerminalStatus = "succeeded" | "failed" | "cancelled";
+
+export interface EventIdentity {
+  programIdentity?: string;
+  nodeId?: string;
+  visitId?: string;
+  attemptId?: string;
+  workerId?: string;
+  requestId?: string;
+  artifactId?: string;
+}
+
+interface Envelope<Type extends string, Payload> extends EventIdentity {
+  schemaVersion: typeof EVENT_SCHEMA_VERSION;
+  runId: string;
+  type: Type;
+  sequence: number;
+  timestamp: string;
+  payload: Payload;
+}
+
+export interface RunEnvironmentInfo {
+  lang: string;
+  version: string | null;
+  runtime: string;
+  hash: string;
+}
+
+export type ExecutionEvent =
+  | Envelope<"run-start", { workflow: string; cells: number; environment: RunEnvironmentInfo; programIdentity?: string }>
+  | Envelope<"run-end", { status: "succeeded"; result?: unknown }>
+  | Envelope<"run-error", { status: "failed"; message: string }>
+  | Envelope<"run-cancelled", { status: "cancelled"; message: string }>
+  | Envelope<"cell-start", { kind: string; scope: string; name?: string; cell?: string }>
+  | Envelope<"cell-end", { kind: string; scope: string; name?: string; cell?: string; status: TerminalStatus; duration: number; message?: string }>
+  | Envelope<"attempt-start", { cell?: string; attempt: number }>
+  | Envelope<"attempt-end", { cell?: string; attempt: number; status: TerminalStatus; message?: string }>
+  | Envelope<"retry", { cell: string; attempt: number; message: string }>
+  | Envelope<"worker-start", { state: string }>
+  | Envelope<"worker-ready", { pid?: number; state: string }>
+  | Envelope<"worker-error", { message: string; pid?: number }>
+  | Envelope<"worker-close", { pid?: number }>
+  | Envelope<"worker-closed", { pid?: number }>
+  | Envelope<"stdout", { text: string; cell?: string; scope?: string }>
+  | Envelope<"stderr", { text: string; cell?: string; scope?: string }>
+  | Envelope<"context", { cell: string; method: string; key: string; value?: unknown }>
+  | Envelope<"state-committed", { cell: string; scope: string; changes: Record<string, unknown> }>
+  | Envelope<"return", { cell: string; scope: string; value?: unknown }>
+  | Envelope<"input", { scope: string; name: string; value?: unknown }>
+  | Envelope<"goto", { scope: string; target: string; jump: boolean; value?: unknown }>
+  | Envelope<"exit", { scope: string; stop: string; leave: boolean; value?: unknown }>
+  | Envelope<"usage", {
+    cell: string;
+    model: string;
+    attempt: number;
+    occurrence?: number;
+    inputTokens: number | null;
+    outputTokens: number | null;
+    totalTokens: number | null;
+    cachedInputTokens?: number;
+    reasoningTokens?: number;
+  }>
+  | Envelope<"environment", { cell: string; hash: string; path: string }>;
+
+export type EventType = ExecutionEvent["type"];
+export type EventPayload<T extends EventType> = Extract<ExecutionEvent, { type: T }>["payload"];
+
+export interface EventListener {
+  (event: ExecutionEvent): void | Promise<void>;
+}
+
+export interface EventSink {
+  write(event: ExecutionEvent): Promise<void>;
+  flush(): Promise<void>;
+  close?(): Promise<void>;
+}

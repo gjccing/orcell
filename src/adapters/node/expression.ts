@@ -2,7 +2,7 @@ import { artifactModulePath, expressionArtifact } from "../../builder/lookup.js"
 import type { BuildResult } from "../../builder/types.js";
 import type { PreparedEnvironment } from "../../resources/types.js";
 import type { WorkflowContext } from "../../runtime/context.js";
-import type { ExpressionEvaluator } from "../../runtime/executor.js";
+import type { ExpressionCall, ExpressionEvaluator } from "../../runtime/executor.js";
 import { DEFAULT_INVOCATION_TIMEOUT_MS, WorkerManager } from "../../workers/manager.js";
 
 /** Evaluate one built expression artifact through the run worker. `wf` stays read-only. */
@@ -12,9 +12,15 @@ export class NodeExpressionEvaluator implements ExpressionEvaluator {
     private readonly build: BuildResult,
     private readonly workers: WorkerManager,
     private readonly timeoutMs = DEFAULT_INVOCATION_TIMEOUT_MS,
+    private readonly signal?: AbortSignal,
   ) {}
 
-  async evaluate(expression: string, wf: WorkflowContext, scopes: readonly string[]): Promise<unknown> {
+  async evaluate(
+    expression: string,
+    wf: WorkflowContext,
+    scopes: readonly string[],
+    call?: ExpressionCall,
+  ): Promise<unknown> {
     if (!this.environment.executable) throw new Error("Expression environment has no Node.js binary");
     const artifact = expressionArtifact(this.build, expression, this.environment);
     const filePath = artifactModulePath(this.environment, artifact);
@@ -22,9 +28,17 @@ export class NodeExpressionEvaluator implements ExpressionEvaluator {
       artifact: { id: artifact.id, kind: "expression", path: filePath },
       kind: "expression",
       snapshot: wf.snapshot(scopes),
-      identity: { kind: "expression", name: expression, scopes: [...scopes] },
+      identity: {
+        kind: "expression",
+        name: expression,
+        scopes: [...scopes],
+        nodeId: call?.nodeId,
+        visitId: call?.visitId,
+        attemptId: call?.attemptId,
+        occurrence: call?.occurrence,
+      },
       timeoutMs: this.timeoutMs,
-    });
+    }, this.signal);
     if (!response.ok) throw new Error(response.error?.message ?? "Expression failed");
     return response.result;
   }

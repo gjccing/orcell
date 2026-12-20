@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { pathToFileURL } from "node:url";
 import { argumentAt, readInput } from "../runtime/context.js";
 import { readReturn, readReturns, readState, writableStateKey } from "../runtime/path.js";
@@ -15,6 +16,8 @@ interface CodeWf {
   input(name: string): unknown;
 }
 
+const requests = new AsyncLocalStorage<{ requestId: string }>();
+
 function jsonClone<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
 }
@@ -22,6 +25,32 @@ function jsonClone<T>(value: T): T {
 function send(message: unknown): void {
   if (!process.send) throw new Error("Worker IPC channel is missing");
   process.send(message);
+}
+
+function chunkText(chunk: unknown, encoding?: unknown): string {
+  if (typeof chunk === "string") return chunk;
+  if (chunk instanceof Uint8Array) {
+    const label = typeof encoding === "string" ? encoding : "utf8";
+    return Buffer.from(chunk).toString(label as BufferEncoding);
+  }
+  return String(chunk);
+}
+
+function hookStream(stream: "stdout" | "stderr"): void {
+  const target = process[stream];
+  const original = target.write.bind(target);
+  target.write = ((chunk: unknown, encoding?: unknown, callback?: unknown) => {
+    const text = chunkText(chunk, encoding);
+    const requestId = requests.getStore()?.requestId;
+    try {
+      send({ type: "output", stream, text, ...(requestId ? { requestId } : {}) });
+    } catch {
+      return original(chunk as string, encoding as BufferEncoding, callback as () => void);
+    }
+    const done = typeof encoding === "function" ? encoding : callback;
+    if (typeof done === "function") done();
+    return true;
+  }) as typeof target.write;
 }
 
 function createCodeContext(snapshot: ContextSnapshot): {
@@ -113,6 +142,9 @@ if (!process.send) {
   process.exit(1);
 }
 
+hookStream("stdout");
+hookStream("stderr");
+
 process.on("disconnect", () => {
   process.exit(0);
 });
@@ -136,7 +168,7 @@ process.on("message", (message: unknown) => {
       return;
     }
     try {
-      const response = await execute(payload as WorkerRequest);
+      const response = await requests.run({ requestId: payload.requestId }, () => execute(payload as WorkerRequest));
       send({ type: "result", ...response });
     } catch (error) {
       try {

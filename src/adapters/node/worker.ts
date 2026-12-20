@@ -2,8 +2,9 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { delimiter, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { PreparedEnvironment } from "../../resources/types.js";
-import type { RuntimeLogger } from "../../runtime/executor.js";
+import { CancelledError } from "../../runtime/errors.js";
 import type {
+  InvocationIdentity,
   Worker,
   WorkerOutput,
   WorkerRequest,
@@ -31,15 +32,21 @@ export class NodeWorker implements Worker {
     resolve: (response: WorkerResponse) => void;
     reject: (error: Error) => void;
     timer: ReturnType<typeof setTimeout>;
+    abort?: () => void;
+    signal?: AbortSignal;
   } | undefined;
+  private readonly identities = new Map<string, InvocationIdentity>();
+  private closing: Promise<void> | undefined;
   private readonly onOutput: (output: WorkerOutput) => void;
 
   constructor(
     private readonly environment: PreparedEnvironment,
     onOutput?: (output: WorkerOutput) => void,
-    private readonly logger?: RuntimeLogger,
   ) {
-    this.onOutput = onOutput ?? (() => undefined);
+    this.onOutput = onOutput ?? ((output) => {
+      if (output.stream === "stdout") process.stdout.write(output.text);
+      else process.stderr.write(output.text);
+    });
   }
 
   async start(): Promise<void> {
@@ -62,9 +69,10 @@ export class NodeWorker implements Worker {
     });
     this.child = child;
     this.pid = child.pid;
-    child.stdout?.on("data", (chunk: Buffer) => this.emit("stdout", chunk.toString("utf8")));
-    child.stderr?.on("data", (chunk: Buffer) => this.emit("stderr", chunk.toString("utf8")));
+    child.stdout?.on("data", (chunk: Buffer) => this.emitRaw("stdout", chunk.toString("utf8")));
+    child.stderr?.on("data", (chunk: Buffer) => this.emitRaw("stderr", chunk.toString("utf8")));
     child.on("message", (message: unknown) => this.onMessage(message));
+    child.on("error", () => undefined);
     child.once("exit", (code, signal) => this.onExit(code, signal));
     child.once("disconnect", () => this.onDisconnect());
     try {
@@ -77,36 +85,56 @@ export class NodeWorker implements Worker {
     }
   }
 
-  async invoke(request: WorkerRequest): Promise<WorkerResponse> {
+  async invoke(request: WorkerRequest, signal?: AbortSignal): Promise<WorkerResponse> {
     if (this.state !== "ready" || !this.child) throw new Error(`Worker is not ready (${this.state})`);
     if (this.current) throw new Error("Worker is already handling an invocation");
+    if (signal?.aborted) throw new CancelledError();
     this.state = "busy";
+    this.identities.set(request.requestId, request.identity);
     return new Promise<WorkerResponse>((resolve, reject) => {
       const timer = setTimeout(() => {
         void this.timeout(request);
       }, request.timeoutMs);
-      this.current = { request, resolve, reject, timer };
+      const abort = () => {
+        void this.cancel(request);
+      };
+      this.current = { request, resolve, reject, timer, abort, signal };
+      signal?.addEventListener("abort", abort, { once: true });
       try {
-        this.child?.send({ type: "invoke", ...request });
+        if (!this.child?.connected) {
+          this.failAndClose(new Error("Worker IPC send failed"));
+          return;
+        }
+        const sent = this.child.send({ type: "invoke", ...request });
+        if (sent === false) this.failAndClose(new Error("Worker IPC send failed"));
       } catch (error) {
-        this.finish(error instanceof Error ? error : new Error(String(error)));
+        this.failAndClose(error instanceof Error ? error : new Error(String(error)));
       }
     });
   }
 
   async close(): Promise<void> {
+    if (this.closing) return this.closing;
+    this.closing = this.doClose();
+    return this.closing;
+  }
+
+  private async doClose(): Promise<void> {
     if (this.state === "closed") return;
     this.state = "closing";
     const child = this.child;
     this.failCurrent(new Error("Worker closed"));
     if (child && child.exitCode === null && child.signalCode === null) {
-      try { child.send({ type: "close" }); } catch { /* The process may already be gone. */ }
+      if (child.connected) {
+        try { child.send({ type: "close" }); } catch { /* The process may already be gone. */ }
+      }
       await this.waitForExit(child, CLOSE_TIMEOUT_MS);
       if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
       await this.waitForExit(child, CLOSE_TIMEOUT_MS);
     }
     this.detach(child);
     this.child = undefined;
+    this.identities.clear();
     this.state = "closed";
   }
 
@@ -159,19 +187,32 @@ export class NodeWorker implements Worker {
       this.queued.push(message);
       return;
     }
-    const current = this.current;
-    if (!current) return;
     if (!message || typeof message !== "object") {
-      this.finish(new Error("Invalid IPC message"));
+      this.failAndClose(new Error("Invalid IPC message"));
       return;
     }
-    const payload = message as { type?: string } & Partial<WorkerResponse>;
+    const payload = message as {
+      type?: string;
+      requestId?: string;
+      stream?: "stdout" | "stderr";
+      text?: string;
+    } & Partial<WorkerResponse>;
+    if (payload.type === "output") {
+      if ((payload.stream !== "stdout" && payload.stream !== "stderr") || typeof payload.text !== "string") {
+        this.failAndClose(new Error("Invalid IPC message"));
+        return;
+      }
+      this.emitTagged(payload.stream, payload.text, payload.requestId);
+      return;
+    }
+    const current = this.current;
     if (payload.type === "error") {
-      this.finish(new Error(payload.error?.message ?? "Invalid IPC message"));
+      this.failAndClose(new Error(payload.error?.message ?? "Invalid IPC message"));
       return;
     }
+    if (!current) return;
     if (payload.type !== "result" || typeof payload.requestId !== "string") {
-      this.finish(new Error("Invalid IPC message"));
+      this.failAndClose(new Error("Invalid IPC message"));
       return;
     }
     if (payload.requestId !== current.request.requestId) return;
@@ -185,23 +226,30 @@ export class NodeWorker implements Worker {
     });
   }
 
-  private emit(stream: "stdout" | "stderr", text: string): void {
-    const identity = this.current?.request.identity;
-    this.onOutput({ stream, text, identity });
-    if (identity?.kind === "code" && identity.name) {
-      void this.logger?.write(stream, { cell: identity.name, text });
-    }
+  private emitTagged(stream: "stdout" | "stderr", text: string, requestId?: string): void {
+    const identity = requestId ? this.identities.get(requestId) : undefined;
+    this.onOutput({ stream, text, requestId: identity ? requestId : undefined, identity });
+  }
+
+  private emitRaw(stream: "stdout" | "stderr", text: string): void {
+    this.onOutput({ stream, text });
   }
 
   private async timeout(request: WorkerRequest): Promise<void> {
     if (!this.current || this.current.request.requestId !== request.requestId) return;
     const label = request.kind === "code" ? `Cell '${request.identity.name}'` : "Expression";
+    this.failAndClose(new Error(`${label} timed out after ${request.timeoutMs}ms`));
+  }
+
+  private async cancel(request: WorkerRequest): Promise<void> {
+    if (!this.current || this.current.request.requestId !== request.requestId) return;
+    this.failAndClose(new CancelledError());
+  }
+
+  private failAndClose(error: Error): void {
     this.state = "failed";
-    this.finish(new Error(`${label} timed out after ${request.timeoutMs}ms`));
-    if (this.child) {
-      this.child.kill("SIGKILL");
-      await this.waitForExit(this.child, CLOSE_TIMEOUT_MS);
-    }
+    this.failCurrent(error);
+    void this.close();
   }
 
   private onExit(code: number | null, signal: NodeJS.Signals | null): void {
@@ -214,6 +262,7 @@ export class NodeWorker implements Worker {
     if (this.state === "closing" || this.state === "closed" || this.state === "failed") return;
     this.state = "failed";
     this.failCurrent(new Error("Worker IPC disconnected"));
+    void this.close();
   }
 
   private succeed(response: WorkerResponse): void {
@@ -224,7 +273,7 @@ export class NodeWorker implements Worker {
     current.resolve(response);
   }
 
-  private finish(error: Error): void {
+  private failCurrent(error: Error): void {
     const current = this.current;
     if (!current) return;
     this.clearCurrent();
@@ -232,15 +281,12 @@ export class NodeWorker implements Worker {
     current.reject(error);
   }
 
-  private failCurrent(error: Error): void {
-    if (this.current) this.finish(error);
-  }
-
   private clearCurrent(): void {
     const current = this.current;
     this.current = undefined;
     if (!current) return;
     clearTimeout(current.timer);
+    if (current.abort && current.signal) current.signal.removeEventListener("abort", current.abort);
   }
 
   private waitForExit(child: ChildProcess, timeoutMs: number): Promise<void> {
@@ -263,6 +309,7 @@ export class NodeWorker implements Worker {
   private detach(child: ChildProcess | undefined): void {
     if (!child) return;
     child.removeAllListeners();
+    child.on("error", () => undefined);
     child.stdout?.removeAllListeners();
     child.stderr?.removeAllListeners();
   }
@@ -270,10 +317,7 @@ export class NodeWorker implements Worker {
 
 export function createNodeWorker(
   environment: PreparedEnvironment,
-  logger?: RuntimeLogger,
+  onOutput?: (output: WorkerOutput) => void,
 ): NodeWorker {
-  return new NodeWorker(environment, (output) => {
-    if (output.stream === "stdout") process.stdout.write(output.text);
-    else process.stderr.write(output.text);
-  }, logger);
+  return new NodeWorker(environment, onOutput);
 }

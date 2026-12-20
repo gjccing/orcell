@@ -137,6 +137,6 @@ Detailed architecture and IPC: [docs/architecture.md](docs/architecture.md).
 
 `orcell run <file>` is now `orcell exec <file>`. `orcell alias <name> <workflow.xml>` records a name in `orcell.commands.json`. `orcell run <name> [arg...]` executes that workflow and passes the arguments through.
 
-v0.1.0 froze the XSD, `wf`, log events, and the environment rules. Those stay as they are.
+v0.1.0 froze the XSD, `wf`, and the environment rules. Those stay as they are.
 
-Each step writes `cell-start` and `cell-end`. Both include `scope`: `/` at the workflow, and `/outer/inner` inside nested scopes. `cell-end` includes `duration`, the elapsed milliseconds. `at` remains an ISO timestamp.
+Each run writes typed execution events to `.workflow/<timestamp>-<id>.log`. Each event has `schemaVersion`, `runId`, `type`, `sequence`, `timestamp`, and a payload. Each step writes `cell-start` and `cell-end`. Both include `scope`: `/` at the workflow, and `/outer/inner` inside nested scopes. `cell-end` includes `duration`, the elapsed milliseconds, and a terminal status. Local logs can contain sensitive business data.

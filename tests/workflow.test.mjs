@@ -620,8 +620,8 @@ test('run executes cells sequentially, commits state, and reuses environment', a
   const logs = (await readdir(join(dir, '.workflow'))).filter((file) => file.endsWith('.log'));
   assert.equal(logs.length, 1);
   const content = await readFile(join(dir, '.workflow', logs[0]), 'utf8');
-  assert.match(content, /"event":"context"/);
-  assert.match(content, /"event":"return"/);
+  assert.match(content, /"type":"context"/);
+  assert.match(content, /"type":"return"/);
 });
 
 test('language-specific loaders compile JS and TS separately', () => {
@@ -810,7 +810,10 @@ test('an LLM schema reply retries only when retry is set', async () => {
   assert.equal(retried.status, 0, `stderr: ${retried.stderr}`);
   assert.match(retried.stderr, /retry 1/);
   assert.match(retried.stdout, /"decision": "yes"/);
-  assert.equal((await usageEvents(retry.dir)).length, 2);
+  const retriedUsage = await usageEvents(retry.dir);
+  assert.equal(retriedUsage.length, 2);
+  assert.deepEqual(retriedUsage.map((event) => event.attempt), [1, 2]);
+  assert.equal(new Set(retriedUsage.map((event) => event.attemptId)).size, 2);
 
   const plainFile = join(retry.dir, 'plain.xml');
   await writeFile(plainFile, `<workflow><llm name="ask" model="cursor"><prompt>judge</prompt>${schema}</llm></workflow>`);
@@ -869,7 +872,7 @@ async function usageEvents(dir) {
     const text = await readFile(join(dir, '.workflow', name), 'utf8');
     for (const line of text.trim().split('\n')) events.push(JSON.parse(line));
   }
-  return events.filter((event) => event.event === 'usage');
+  return events.filter((event) => event.type === 'usage').map((event) => ({ ...event, ...event.payload }));
 }
 
 test('token usage is normalized for every LLM backend', () => {
@@ -900,19 +903,19 @@ test('a step log records its scope and duration', async () => {
   assert.equal(run.stdout, '1\n');
   const names = (await readdir(join(dir, '.workflow'))).filter((name) => name.endsWith('.log'));
   const events = (await readFile(join(dir, '.workflow', names[0]), 'utf8')).trim().split('\n').map((line) => JSON.parse(line));
-  const start = (kind, name) => events.find((event) => event.event === 'cell-start' && event.kind === kind && (name === undefined || event.name === name || event.cell === name));
-  const end = (kind, name) => events.find((event) => event.event === 'cell-end' && event.kind === kind && (name === undefined || event.name === name || event.cell === name));
-  assert.equal(start('input', 'label').scope, '/');
-  assert.equal(typeof end('input', 'label').duration, 'number');
-  assert.equal(start('code', 'read').scope, '/box');
-  assert.equal(end('code', 'read').scope, '/box');
-  assert.equal(typeof end('code', 'read').duration, 'number');
-  assert.equal(start('exit').scope, '/box');
-  assert.equal(typeof end('exit').duration, 'number');
-  assert.equal(start('goto').scope, '/');
-  assert.equal(typeof end('goto').duration, 'number');
-  assert.equal(start('code', 'after').scope, '/');
-  assert.equal(end('code', 'after').cell, 'after');
+  const start = (kind, name) => events.find((event) => event.type === 'cell-start' && event.payload.kind === kind && (name === undefined || event.payload.name === name || event.payload.cell === name));
+  const end = (kind, name) => events.find((event) => event.type === 'cell-end' && event.payload.kind === kind && (name === undefined || event.payload.name === name || event.payload.cell === name));
+  assert.equal(start('input', 'label').payload.scope, '/');
+  assert.equal(typeof end('input', 'label').payload.duration, 'number');
+  assert.equal(start('code', 'read').payload.scope, '/box');
+  assert.equal(end('code', 'read').payload.scope, '/box');
+  assert.equal(typeof end('code', 'read').payload.duration, 'number');
+  assert.equal(start('exit').payload.scope, '/box');
+  assert.equal(typeof end('exit').payload.duration, 'number');
+  assert.equal(start('goto').payload.scope, '/');
+  assert.equal(typeof end('goto').payload.duration, 'number');
+  assert.equal(start('code', 'after').payload.scope, '/');
+  assert.equal(end('code', 'after').payload.cell, 'after');
 });
 
 test('a code cell stops at its timeout without committing state', async () => {
@@ -923,7 +926,7 @@ import { buildWorkflow } from ${JSON.stringify(resolve('dist/builder/builder.js'
 import { EnvironmentManager } from ${JSON.stringify(resolve('dist/resources/manager.js'))};
 import { resolveResources } from ${JSON.stringify(resolve('dist/resources/resolver.js'))};
 import { WorkflowContext } from ${JSON.stringify(resolve('dist/runtime/context.js'))};
-import { RunLogger } from ${JSON.stringify(resolve('dist/runtime/logger.js'))};
+import { EventPublisher } from ${JSON.stringify(resolve('dist/events/publisher.js'))};
 import { ExecutorRegistry } from ${JSON.stringify(resolve('dist/runtime/registry.js'))};
 import { Runtime } from ${JSON.stringify(resolve('dist/runtime/session.js'))};
 import { CodeExecutor } from ${JSON.stringify(resolve('dist/executors/code.js'))};
@@ -947,11 +950,11 @@ const build = await buildWorkflow({
   nodes: [hang],
 }, environment, new NodeArtifactBuilder(environment));
 const wf = new WorkflowContext([]);
-const logger = new RunLogger();
-const workers = new WorkerManager(() => createNodeWorker(environment, logger), logger);
+const events = new EventPublisher('timeout-run');
+const workers = new WorkerManager(() => createNodeWorker(environment), events);
 const registry = new ExecutorRegistry();
 registry.register(new CodeExecutor(environment, build, workers, 200));
-const runtime = new Runtime(wf, logger, registry, { evaluate: async () => undefined });
+const runtime = new Runtime(wf, events, registry, { evaluate: async () => undefined });
 let message = '';
 try {
   await runtime.invokeStep(hang);

@@ -1,17 +1,25 @@
 import type { Step } from "../core/types.js";
+import type { EventPublisher } from "../events/publisher.js";
 import type { WorkflowContext } from "./context.js";
 
-export interface RuntimeLogger {
-  write(event: string, details?: Record<string, unknown>): Promise<void>;
+export interface ExpressionCall {
+  nodeId?: string;
+  visitId?: string;
+  attemptId?: string;
+  occurrence?: number;
 }
 
 /** Language- and environment-neutral invocation data. Executors keep their own runtime. */
 export interface InvocationContext {
   wf: WorkflowContext;
-  logger: RuntimeLogger;
+  events: EventPublisher;
   scopes: readonly string[];
   attempt: number;
   previousError?: Error;
+  signal?: AbortSignal;
+  nodeId?: string;
+  visitId?: string;
+  attemptId?: string;
 }
 
 export interface ContextOperation {
@@ -31,10 +39,15 @@ export interface Executor {
   readonly kind: string;
   validate(step: Step): void;
   execute(step: Step, context: InvocationContext): Promise<InvocationResult>;
-  reportRetry?(step: Step, logger: RuntimeLogger, attempt: number, error: Error): Promise<void>;
+  reportRetry?(step: Step, events: EventPublisher, attempt: number, error: Error, context: InvocationContext): Promise<void>;
 }
 
 /** Evaluates one workflow expression. The runtime does not choose a language or process model. */
 export interface ExpressionEvaluator {
-  evaluate(expression: string, wf: WorkflowContext, scopes: readonly string[]): Promise<unknown>;
+  evaluate(
+    expression: string,
+    wf: WorkflowContext,
+    scopes: readonly string[],
+    call?: ExpressionCall,
+  ): Promise<unknown>;
 }

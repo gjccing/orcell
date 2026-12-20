@@ -1,5 +1,5 @@
 import type { WorkflowContext } from "./context.js";
-import type { ExpressionEvaluator } from "./executor.js";
+import type { ExpressionCall, ExpressionEvaluator } from "./executor.js";
 
 const PROMPT_EXPRESSION = /\{\{([\s\S]*?)\}\}/g;
 
@@ -17,9 +17,10 @@ async function resolveExpression(
   wf: WorkflowContext,
   expressions: ExpressionEvaluator,
   scopes: readonly string[],
+  call?: ExpressionCall,
 ): Promise<string> {
   if (!expr || /[\r\n]/.test(expr)) throw new Error(`Expression must be a single line: ${expr}`);
-  const value = await expressions.evaluate(expr, wf, scopes);
+  const value = await expressions.evaluate(expr, wf, scopes, call);
   if (value === undefined) throw new Error(`Expression returned undefined: ${expr}`);
   return typeof value === "string" ? value : JSON.stringify(value);
 }
@@ -30,6 +31,7 @@ export async function interpolatePrompt(
   wf: WorkflowContext,
   expressions: ExpressionEvaluator,
   scopes: readonly string[] = [],
+  call?: ExpressionCall,
 ): Promise<string> {
   const extracted = extractPromptExpressions(prompt);
   const pattern = promptExpressionPattern();
@@ -39,7 +41,10 @@ export async function interpolatePrompt(
   for (const match of prompt.matchAll(pattern)) {
     const index = match.index ?? 0;
     result += prompt.slice(last, index);
-    result += await resolveExpression(extracted[cursor] ?? match[1].trim(), wf, expressions, scopes);
+    result += await resolveExpression(extracted[cursor] ?? match[1].trim(), wf, expressions, scopes, {
+      ...call,
+      occurrence: cursor,
+    });
     cursor += 1;
     last = index + match[0].length;
   }
