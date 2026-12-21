@@ -4,13 +4,22 @@ import { chmod, mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
+
+function alive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
 import { symlink } from 'node:fs/promises';
 import { loadWorkflow, validateWorkflow } from '../dist/xml/workflow.js';
 import { invokeStep } from '../dist/runtime/invoke.js';
 import { ExecutorRegistry } from '../dist/runtime/registry.js';
 import { WorkflowContext } from '../dist/runtime/context.js';
 import { EventPublisher } from '../dist/events/publisher.js';
-import { CancelledError, TimeoutError } from '../dist/runtime/errors.js';
+import { CancelledError, DEFAULT_STEP_TIMEOUT_MS, TimeoutError } from '../dist/runtime/errors.js';
 import { buildWorkflowFile, executeBuiltProgram } from '../dist/app.js';
 
 const cli = resolve('dist/cli.js');
@@ -224,6 +233,86 @@ test('run cancellation does not retry and failed attempts do not commit', async 
   assert.equal(timeoutWf.getState('n'), 2);
 });
 
+test('omitted timeout uses the shared 120 second default for each attempt', async () => {
+  const seen = [];
+  const registry = new ExecutorRegistry();
+  registry.register({
+    kind: 'fake',
+    validate() {},
+    async execute(_step, context) {
+      seen.push(context.timeoutMs);
+      return { value: 'ok' };
+    },
+  });
+  const value = await invokeStep({
+    type: 'step',
+    identity: { path: '/work', scopes: [], name: 'work', index: 0 },
+    name: 'work',
+    executor: 'fake',
+    content: 'unused',
+    config: { executor: 'fake' },
+    static: false,
+  }, { wf: new WorkflowContext([]), events: new EventPublisher('default-timeout'), registry });
+  assert.equal(value, 'ok');
+  assert.deepEqual(seen, [DEFAULT_STEP_TIMEOUT_MS]);
+  assert.equal(DEFAULT_STEP_TIMEOUT_MS, 120_000);
+});
+
+test('timeout accepts 1 and 2147483647 and rejects values outside that range', async () => {
+  for (const timeout of ['1', '2147483647']) {
+    const { file } = await writeWorkflow('timeout-ok.xml', `<workflow><step name="n" executor="code" timeout="${timeout}">export default () => 1</step></workflow>`);
+    const workflow = await loadWorkflow(file);
+    assert.equal(workflow.nodes[0].timeout, Number(timeout));
+  }
+  for (const timeout of ['2147483648', '0', '-1', '1.5']) {
+    const { dir, file } = await writeWorkflow('timeout-bad.xml', `<workflow><step name="n" executor="code" timeout="${timeout}">export default () => 1</step></workflow>`);
+    await assert.rejects(() => validateWorkflow(file));
+    const run = invoke('validate', file, dir);
+    assert.notEqual(run.status, 0);
+  }
+  const registry = new ExecutorRegistry();
+  let executed = 0;
+  registry.register({
+    kind: 'fake',
+    validate() {},
+    async execute() {
+      executed += 1;
+      return { value: 'ok' };
+    },
+  });
+  for (const timeout of [0, -1, 1.5, 2147483648]) {
+    await assert.rejects(
+      () => invokeStep({
+        type: 'step',
+        identity: { path: '/n', scopes: [], name: 'n', index: 0 },
+        name: 'n',
+        executor: 'fake',
+        content: 'unused',
+        config: { executor: 'fake' },
+        static: false,
+        timeout,
+      }, { wf: new WorkflowContext([]), events: new EventPublisher('bad-timeout'), registry }),
+      /integer from 1 through 2147483647/,
+    );
+  }
+  assert.equal(executed, 0);
+});
+
+test('a subscription CLI that ignores SIGTERM is force-killed and does not hang the workflow', async () => {
+  const fake = await fakeCli('ignore-term');
+  const llm = join(fake.dir, 'llm.xml');
+  await writeFile(llm, `<workflow><step name="ask" executor="llm" config='{"model":"cursor"}' timeout="2000">hello</step></workflow>`);
+  const started = Date.now();
+  const llmRun = spawnSync(process.execPath, [cli, 'exec', llm], { encoding: 'utf8', timeout: 15000, cwd: fake.dir, env: fake.env });
+  assert.equal(llmRun.error, undefined, llmRun.error?.message);
+  assert.notEqual(llmRun.status, 0, llmRun.stderr);
+  assert.match(llmRun.stderr, /timed out after 2000ms/);
+  assert.ok(Date.now() - started < 12000, llmRun.stderr);
+  const pid = Number(await readFile(join(fake.dir, 'pid'), 'utf8'));
+  assert.ok(pid > 0);
+  assert.equal(alive(pid), false);
+});
+
 test('goto, exit, scope, and input keep their previous behavior', async () => {
   const { dir, file } = await writeWorkflow('control.xml', `<workflow>
     <input name="label">"kept"</input>
@@ -260,6 +349,7 @@ async function fakeCli(mode) {
   const script = join(bin, 'fake-cli.mjs');
   const log = join(dir, 'log');
   const tries = join(dir, 'tries');
+  const pidFile = join(dir, 'pid');
   await writeFile(script, `#!/usr/bin/env node
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 const args = process.argv.slice(2);
@@ -271,7 +361,11 @@ if (args[0] === 'status') {
 if (args.includes('--print')) {
   const prompt = args.at(-1);
   const mode = process.env.ORCELL_FAKE_MODE;
-  if (mode === 'hang-once') {
+  if (mode === 'ignore-term') {
+    process.on('SIGTERM', () => {});
+    writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+    setInterval(() => {}, 1000);
+  } else if (mode === 'hang-once') {
     const n = Number(existsSync(${JSON.stringify(tries)}) ? readFileSync(${JSON.stringify(tries)}, 'utf8') : '0') + 1;
     writeFileSync(${JSON.stringify(tries)}, String(n));
     if (n < 2) {
@@ -282,7 +376,11 @@ if (args.includes('--print')) {
     }
   } else {
     let text = 'cursor-ok';
-    if (mode === 'json-retry') text = prompt.includes('previous reply was rejected') ? '{"decision":"yes"}' : 'Still thinking.';
+    if (mode === 'json-retry') {
+      const n = Number(existsSync(${JSON.stringify(tries)}) ? readFileSync(${JSON.stringify(tries)}, 'utf8') : '0') + 1;
+      writeFileSync(${JSON.stringify(tries)}, String(n));
+      text = n < 2 ? 'Still thinking.' : '{"decision":"yes"}';
+    }
     if (mode === 'ready') text = 'not-json';
     process.stdout.write(JSON.stringify({ type: 'result', is_error: false, result: text }));
     process.exit(0);

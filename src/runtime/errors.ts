@@ -64,3 +64,14 @@ export function abortError(signal?: AbortSignal, fallback = "Run cancelled"): Er
 }
 
 export const DEFAULT_STEP_TIMEOUT_MS = 120_000;
+
+/** Node.js timers accept delays only through this many milliseconds. */
+export const MAX_STEP_TIMEOUT_MS = 2_147_483_647;
+
+/** Reject a timeout that would make Node.js schedule the wrong delay. */
+export function requireTimeoutMs(value: number, label = "timeout"): number {
+  if (!Number.isSafeInteger(value) || value < 1 || value > MAX_STEP_TIMEOUT_MS) {
+    throw new ExecutorError(`${label} must be an integer from 1 through ${MAX_STEP_TIMEOUT_MS}`, false);
+  }
+  return value;
+}

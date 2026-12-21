@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { newWorkerId } from "../events/identity.js";
 import type { EventPublisher } from "../events/publisher.js";
-import { abortError, throwIfAborted } from "../runtime/errors.js";
+import { ExecutorError, abortError, requireTimeoutMs, throwIfAborted } from "../runtime/errors.js";
 import type { Worker, WorkerRequest, WorkerResponse, WorkerState } from "./types.js";
 import { WORKER_PROTOCOL_VERSION } from "./types.js";
 
@@ -44,6 +44,7 @@ export class WorkerManager {
   ): Promise<WorkerResponse> {
     if (this.closed) throw new Error("Worker manager is closed");
     throwIfAborted(signal);
+    requireTimeoutMs(request.timeoutMs, "Worker timeout");
     const live = await this.ensureWorker();
     if (live.worker.state === "busy") throw new Error("Worker is already handling an invocation");
     const payload: WorkerRequest = {
@@ -128,6 +129,11 @@ export class WorkerManager {
     }
   }
 
+  private terminationError(live: LiveWorker, error: unknown): ExecutorError {
+    const detail = error instanceof Error ? error.message : String(error);
+    return new ExecutorError(`Worker did not terminate: ${detail}`, false);
+  }
+
   private async finishWorker(live: LiveWorker, message: string, failed: boolean): Promise<void> {
     if (failed) {
       await this.events?.publish({
@@ -142,20 +148,32 @@ export class WorkerManager {
         payload: { pid: live.worker.pid },
       });
     }
-    let terminated = false;
     try {
       await live.worker.close();
-      terminated = live.worker.state === "closed";
-    } catch {
-      terminated = live.worker.state === "closed";
+    } catch (error) {
+      if (live.worker.state !== "closed") {
+        await this.events?.publish({
+          type: "worker-error",
+          workerId: live.workerId,
+          payload: { message: error instanceof Error ? error.message : String(error), pid: live.worker.pid },
+        });
+        throw this.terminationError(live, error);
+      }
     }
-    if (terminated) {
+    if (live.worker.state !== "closed") {
+      const error = new Error(`Worker close finished in state '${live.worker.state}'`);
       await this.events?.publish({
-        type: "worker-closed",
+        type: "worker-error",
         workerId: live.workerId,
-        payload: { pid: live.worker.pid },
+        payload: { message: error.message, pid: live.worker.pid },
       });
+      throw this.terminationError(live, error);
     }
+    await this.events?.publish({
+      type: "worker-closed",
+      workerId: live.workerId,
+      payload: { pid: live.worker.pid },
+    });
     if (this.live === live) this.live = undefined;
   }
 

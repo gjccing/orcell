@@ -2,11 +2,13 @@ import { cellReturnPath } from "./path.js";
 import {
   CancelledError,
   DEFAULT_STEP_TIMEOUT_MS,
+  ExecutorError,
   TimeoutError,
   asError,
   isCancelled,
   isRetryable,
   isTimeout,
+  requireTimeoutMs,
   throwIfAborted,
 } from "./errors.js";
 import { validateStepOutput } from "./output.js";
@@ -41,7 +43,7 @@ function combineSignals(signals: AbortSignal[]): AbortSignal {
 
 /** One attempt deadline. Timeout and run cancellation stay distinct abort reasons. */
 function startAttemptDeadline(step: Step, runSignal?: AbortSignal): AttemptDeadline {
-  const timeoutMs = step.timeout ?? DEFAULT_STEP_TIMEOUT_MS;
+  const timeoutMs = requireTimeoutMs(step.timeout ?? DEFAULT_STEP_TIMEOUT_MS, `Step '${step.name}' timeout`);
   const timeout = new AbortController();
   const timer = setTimeout(() => {
     timeout.abort(new TimeoutError(`Step '${step.name}' timed out after ${timeoutMs}ms`));
@@ -58,14 +60,16 @@ function startAttemptDeadline(step: Step, runSignal?: AbortSignal): AttemptDeadl
 }
 
 function attemptFailure(error: unknown, host: InvocationHost, deadline: AttemptDeadline): Error {
+  const failure = asError(error);
+  if (failure instanceof ExecutorError && !failure.retryable) return failure;
   if (host.signal?.aborted) return new CancelledError();
   if (deadline.timedOut() || isTimeout(error)) {
     return error instanceof TimeoutError
       ? error
-      : new TimeoutError(asError(error).message || `Step timed out after ${deadline.timeoutMs}ms`);
+      : new TimeoutError(failure.message || `Step timed out after ${deadline.timeoutMs}ms`);
   }
   if (isCancelled(error)) return new CancelledError();
-  return asError(error);
+  return failure;
 }
 
 async function defaultRetry(step: Step, events: EventPublisher, attempt: number, error: Error, context: InvocationContext): Promise<void> {

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<workflow>
+  <description static="true">static is planner metadata. static="true" does not skip runtime execution.</description>
+  <step name="kept" executor="code" static="true">export default () => "still-runs"</step>
+  <step name="plain" executor="code" static="false"><![CDATA[
+export default function (wf) {
+  return wf.getReturn("kept");
+}
+  ]]></step>
+</workflow>

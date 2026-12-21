@@ -61,12 +61,6 @@ function llmConfig(step: Step): LlmExecutorConfig {
   return validateLlmStep(step);
 }
 
-function retryNote(step: Step, previousError: Error | undefined): string {
-  if (!previousError) return "";
-  if (step.output === undefined) return "";
-  return `\n\nThe previous reply was rejected: ${previousError.message.slice(0, 500)}\nReturn only a JSON value that matches the schema.`;
-}
-
 async function runGateway(step: Step, context: InvocationContext, prompt: string): Promise<LlmText> {
   const config = llmConfig(step);
   const keyName = config.key?.startsWith("env:") ? config.key.slice(4) : (config.key ?? "AI_GATEWAY_API_KEY");
@@ -132,13 +126,13 @@ export class LlmExecutor implements Executor {
       throw new ExecutorError(error instanceof Error ? error.message : String(error), false);
     }
     const target = parseLlmModel(config.model);
-    const note = retryNote(step, context.previousError);
     let completion: LlmText;
     try {
       completion = target.kind === "cli"
-        ? await runSubscriptionCli(target.cli, target.model, prompt + note, step.output?.schema, context.signal, context.timeoutMs)
-        : await runGateway(step, context, prompt + note);
+        ? await runSubscriptionCli(target.cli, target.model, prompt, step.output?.schema, context.signal, context.timeoutMs)
+        : await runGateway(step, context, prompt);
     } catch (error) {
+      if (error instanceof ExecutorError && !error.retryable) throw error;
       if (context.signal?.aborted) throw abortError(context.signal);
       if (isNonRetryable(error)) {
         throw error instanceof ExecutorError ? error : new ExecutorError(error instanceof Error ? error.message : String(error), false);

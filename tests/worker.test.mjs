@@ -15,6 +15,7 @@ import { ExecutorRegistry } from '../dist/runtime/registry.js';
 import { Runtime } from '../dist/runtime/session.js';
 import { WorkerManager } from '../dist/workers/manager.js';
 import { EventPublisher } from '../dist/events/publisher.js';
+import { invokeStep } from '../dist/runtime/invoke.js';
 
 const cli = resolve('dist/cli.js');
 
@@ -219,6 +220,71 @@ test('request ids pair responses and ignore a delayed foreign response', async (
     timeoutMs: 1000,
   }), /request id/);
   await manager.close();
+});
+
+test('a failed worker close does not start the next attempt', async () => {
+  let starts = 0;
+  let invokes = 0;
+  const published = [];
+  const events = new EventPublisher('close-fail');
+  events.subscribe((event) => published.push(event));
+  const manager = new WorkerManager(() => {
+    starts += 1;
+    return {
+      state: 'created',
+      pid: 42,
+      async start() { this.state = 'ready'; },
+      async invoke(_request, signal) {
+        invokes += 1;
+        this.state = 'busy';
+        await new Promise((_, reject) => {
+          const fail = () => reject(signal?.reason ?? new Error('aborted'));
+          if (signal?.aborted) fail();
+          else signal?.addEventListener('abort', fail, { once: true });
+        });
+      },
+      async close() {
+        this.state = 'failed';
+        throw new Error('close failed');
+      },
+    };
+  }, events);
+  const registry = new ExecutorRegistry();
+  registry.register({
+    kind: 'code',
+    validate() {},
+    async execute(step, context) {
+      await manager.invoke({
+        artifact: { id: 'a', kind: 'code', path: '/tmp/a.mjs' },
+        kind: 'code',
+        snapshot: context.wf.snapshot(context.scopes),
+        identity: { kind: 'code', name: step.name, scopes: [...context.scopes] },
+        timeoutMs: context.timeoutMs,
+      }, context.signal);
+      return { value: 'late', changes: { n: 9 } };
+    },
+  });
+  const wf = new WorkflowContext([]);
+  await assert.rejects(
+    () => invokeStep({
+      type: 'step',
+      identity: { path: '/work', scopes: [], name: 'work', index: 0 },
+      name: 'work',
+      executor: 'code',
+      content: 'unused',
+      config: { executor: 'code' },
+      static: false,
+      retry: { retries: 2 },
+      timeout: 50,
+    }, { wf, events, registry }),
+    /did not terminate/,
+  );
+  assert.equal(starts, 1);
+  assert.equal(invokes, 1);
+  assert.equal(wf.getState('n'), undefined);
+  assert.equal(published.some((event) => event.type === 'worker-closed'), false);
+  assert.equal(published.some((event) => event.type === 'retry'), false);
+  await assert.rejects(() => manager.close(), /did not terminate|close failed/);
 });
 
 test('a failed invocation does not commit state through the worker', async () => {

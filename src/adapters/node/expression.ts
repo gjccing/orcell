@@ -3,6 +3,7 @@ import type { BuildResult } from "../../builder/types.js";
 import type { PreparedEnvironment } from "../../resources/types.js";
 import type { WorkflowContext } from "../../runtime/context.js";
 import type { ExpressionCall, ExpressionEvaluator } from "../../runtime/executor.js";
+import { requireTimeoutMs } from "../../runtime/errors.js";
 import { DEFAULT_INVOCATION_TIMEOUT_MS, WorkerManager } from "../../workers/manager.js";
 
 /** Evaluate one built expression artifact through the run worker. `wf` stays read-only. */
@@ -37,7 +38,7 @@ export class NodeExpressionEvaluator implements ExpressionEvaluator {
         attemptId: call?.attemptId,
         occurrence: call?.occurrence,
       },
-      timeoutMs: call?.timeoutMs ?? this.timeoutMs,
+      timeoutMs: requireTimeoutMs(call?.timeoutMs ?? this.timeoutMs, "Expression timeout"),
     }, call?.signal ?? this.signal);
     if (!response.ok) throw new Error(response.error?.message ?? "Expression failed");
     return response.result;

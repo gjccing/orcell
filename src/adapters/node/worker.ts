@@ -2,7 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { delimiter, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { PreparedEnvironment } from "../../resources/types.js";
-import { TimeoutError, abortError, throwIfAborted } from "../../runtime/errors.js";
+import { TimeoutError, abortError, requireTimeoutMs, throwIfAborted } from "../../runtime/errors.js";
 import type {
   InvocationIdentity,
   Worker,
@@ -89,12 +89,13 @@ export class NodeWorker implements Worker {
     if (this.state !== "ready" || !this.child) throw new Error(`Worker is not ready (${this.state})`);
     if (this.current) throw new Error("Worker is already handling an invocation");
     throwIfAborted(signal);
+    const timeoutMs = requireTimeoutMs(request.timeoutMs, "Worker timeout");
     this.state = "busy";
     this.identities.set(request.requestId, request.identity);
     return new Promise<WorkerResponse>((resolve, reject) => {
       const timer = setTimeout(() => {
         void this.timeout(request);
-      }, request.timeoutMs);
+      }, timeoutMs);
       const abort = () => {
         void this.cancel(request);
       };
@@ -117,9 +118,22 @@ export class NodeWorker implements Worker {
   }
 
   async close(): Promise<void> {
-    if (this.closing) return this.closing;
+    if (this.state === "closed") return;
+    if (this.closing) {
+      try {
+        await this.closing;
+        return;
+      } catch {
+        this.closing = undefined;
+      }
+    }
     this.closing = this.doClose();
-    return this.closing;
+    try {
+      await this.closing;
+    } catch (error) {
+      this.closing = undefined;
+      throw error;
+    }
   }
 
   private async doClose(): Promise<void> {
@@ -136,13 +150,13 @@ export class NodeWorker implements Worker {
       await this.waitForExit(child, CLOSE_TIMEOUT_MS);
     }
     const stillRunning = Boolean(child && child.exitCode === null && child.signalCode === null);
-    this.detach(child);
-    this.child = undefined;
-    this.identities.clear();
     if (stillRunning) {
       this.state = "failed";
       throw new Error("Worker did not terminate");
     }
+    this.detach(child);
+    this.child = undefined;
+    this.identities.clear();
     this.state = "closed";
   }
 
@@ -257,7 +271,7 @@ export class NodeWorker implements Worker {
   private failAndClose(error: Error): void {
     this.state = "failed";
     this.failCurrent(error);
-    void this.close();
+    void this.close().catch(() => undefined);
   }
 
   private onExit(code: number | null, signal: NodeJS.Signals | null): void {
@@ -270,7 +284,7 @@ export class NodeWorker implements Worker {
     if (this.state === "closing" || this.state === "closed" || this.state === "failed") return;
     this.state = "failed";
     this.failCurrent(new Error("Worker IPC disconnected"));
-    void this.close();
+    void this.close().catch(() => undefined);
   }
 
   private succeed(response: WorkerResponse): void {

@@ -6,6 +6,14 @@
     </xs:restriction>
   </xs:simpleType>
 
+  <!-- Node.js Timer 最大延遲為 2147483647 毫秒。 -->
+  <xs:simpleType name="timeoutMilliseconds">
+    <xs:restriction base="xs:integer">
+      <xs:minInclusive value="1"/>
+      <xs:maxInclusive value="2147483647"/>
+    </xs:restriction>
+  </xs:simpleType>
+
   <xs:simpleType name="workflowEnv">
     <xs:restriction base="xs:token">
       <xs:pattern value="(javascript|typescript)(@.+)?"/>
@@ -56,7 +64,7 @@
   <!-- Step 的直接文字與 CDATA 是 Executor 的執行內容。executor 名稱不在 XSD 列舉。 -->
   <xs:complexType name="stepBlock" mixed="true">
     <xs:annotation>
-      <xs:documentation>一個執行單元。name 與 executor 必填。config 是 JSON Object。output 是 JSON Schema。retry 是初次失敗後最多再執行的次數。timeout 以毫秒計，每次 Attempt 獨立計時。static 只給 AI Planner，不影響執行。</xs:documentation>
+      <xs:documentation>一個執行單元。name 與 executor 必填。config 是 JSON Object。output 是 JSON Schema。retry 是初次失敗後最多再執行的次數。timeout 以毫秒計，範圍 1 至 2147483647，每次 Attempt 獨立計時；省略時為 120000。static 只給 AI Planner，不影響執行。</xs:documentation>
     </xs:annotation>
     <xs:group ref="commentMarkers" minOccurs="0" maxOccurs="unbounded"/>
     <xs:attribute name="name" type="nonEmptyToken" use="required"/>
@@ -64,7 +72,7 @@
     <xs:attribute name="config" type="xs:string" use="optional"/>
     <xs:attribute name="output" type="xs:string" use="optional"/>
     <xs:attribute name="retry" type="xs:positiveInteger" use="optional"/>
-    <xs:attribute name="timeout" type="xs:positiveInteger" use="optional"/>
+    <xs:attribute name="timeout" type="timeoutMilliseconds" use="optional"/>
     <xs:attribute name="static" type="xs:boolean" default="false">
       <xs:annotation>
         <xs:documentation>供 AI planner 使用。true 代表不分析此 step；不影響執行器是否執行。</xs:documentation>

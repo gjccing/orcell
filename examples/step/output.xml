@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<workflow>
+  <description static="true">output is a JSON Schema. Runtime checks the return value before committing state or recording the return.</description>
+  <step
+    name="count"
+    executor="code"
+    output='{"type":"object","properties":{"count":{"type":"integer"}},"required":["count"],"additionalProperties":false}'
+  ><![CDATA[
+export default function () {
+  return { count: 2 };
+}
+  ]]></step>
+</workflow>

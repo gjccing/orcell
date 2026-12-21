@@ -94,6 +94,21 @@ function positiveInteger(element: XmlElement, name: string): number | undefined 
   return value;
 }
 
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
+function timeoutMilliseconds(element: XmlElement): number | undefined {
+  const raw = optional(element, "timeout")?.trim();
+  if (raw === undefined) return undefined;
+  if (!/^[0-9]+$/.test(raw)) {
+    throw new Error(`<${element.name}> @timeout must be an integer from 1 through ${MAX_TIMEOUT_MS}`);
+  }
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < 1 || value > MAX_TIMEOUT_MS) {
+    throw new Error(`<${element.name}> @timeout must be an integer from 1 through ${MAX_TIMEOUT_MS}`);
+  }
+  return value;
+}
+
 function assertStepChildren(element: XmlElement): void {
   for (let node = element.firstChild; node; node = node.next) {
     if (!(node instanceof XmlElement)) continue;
@@ -114,7 +129,7 @@ function parseStep(element: XmlElement, scopes: readonly string[], index: number
   const config = { executor, ...parsedConfig } as ExecutorConfig;
   const rawOutput = optional(element, "output");
   const retry = positiveInteger(element, "retry");
-  const timeout = positiveInteger(element, "timeout");
+  const timeout = timeoutMilliseconds(element);
   return {
     type: "step",
     identity: identity(scopes, index, element, name),

@@ -2,7 +2,7 @@ import type { Step } from "../core/types.js";
 import { artifactModulePath, codeArtifact } from "../builder/lookup.js";
 import type { BuildResult } from "../builder/types.js";
 import type { PreparedEnvironment } from "../resources/types.js";
-import { DEFAULT_STEP_TIMEOUT_MS, throwIfAborted } from "../runtime/errors.js";
+import { DEFAULT_STEP_TIMEOUT_MS, requireTimeoutMs, throwIfAborted } from "../runtime/errors.js";
 import type { Executor, InvocationContext, InvocationResult } from "../runtime/executor.js";
 import { WorkerManager } from "../workers/manager.js";
 import { validateCodeStep } from "./validate.js";
@@ -51,7 +51,7 @@ export class CodeExecutor implements Executor {
         visitId: context.visitId,
         attemptId: context.attemptId,
       },
-      timeoutMs: context.timeoutMs ?? DEFAULT_STEP_TIMEOUT_MS,
+      timeoutMs: requireTimeoutMs(context.timeoutMs ?? DEFAULT_STEP_TIMEOUT_MS, `Step '${step.name}' timeout`),
     }, context.signal);
     if (!response.ok) {
       throw new Error(response.error?.message ?? `Cell '${step.name}' failed`);

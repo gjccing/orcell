@@ -1,8 +1,8 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { TimeoutError, abortError } from "../runtime/errors.js";
+import { ExecutorError, TimeoutError, abortError, requireTimeoutMs } from "../runtime/errors.js";
 import type { SubscriptionCli } from "./llm-model.js";
 import { tokenUsageFromClaude, tokenUsageFromCodexStdout, tokenUsageFromCursor, type TokenUsage } from "./token-usage.js";
 
@@ -12,6 +12,12 @@ export interface SubscriptionResult {
 }
 
 const CLI_TIMEOUT_MS = 120_000;
+const TERMINATE_GRACE_MS = 2_000;
+const FORCE_WAIT_MS = 2_000;
+
+function childRunning(child: ChildProcess): boolean {
+  return child.exitCode === null && child.signalCode === null;
+}
 
 const CLIS: Record<SubscriptionCli, { bin: string; label: string; status: string[]; login: string[]; loginCommand: string }> = {
   cursor: { bin: "agent", label: "Cursor Agent", status: ["status", "--format", "json"], login: ["login"], loginCommand: "agent login" },
@@ -29,34 +35,63 @@ function runCommand(command: string, args: string[], options: { input?: string; 
   return new Promise((resolve, reject) => {
     let settled = false;
     let stopping: Error | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let graceTimer: ReturnType<typeof setTimeout> | undefined;
+    let forceTimer: ReturnType<typeof setTimeout> | undefined;
     const finish = (fn: () => void) => {
       if (settled) return;
       settled = true;
       fn();
     };
+    if (options.timeoutMs !== undefined) requireTimeoutMs(options.timeoutMs, `${command} timeout`);
     if (options.signal?.aborted) {
       reject(abortError(options.signal));
       return;
     }
     const child = spawn(command, args, { stdio: options.inherit ? "inherit" : ["pipe", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    const onStdout = (chunk: string) => { stdout += chunk; };
+    const onStderr = (chunk: string) => { stderr += chunk; };
+    const cleanup = () => {
+      if (timer) clearTimeout(timer);
+      if (graceTimer) clearTimeout(graceTimer);
+      if (forceTimer) clearTimeout(forceTimer);
+      timer = undefined;
+      graceTimer = undefined;
+      forceTimer = undefined;
+      options.signal?.removeEventListener("abort", onAbort);
+      child.stdout?.off("data", onStdout);
+      child.stderr?.off("data", onStderr);
+    };
     const stop = (error: Error) => {
-      if (stopping) return;
+      if (stopping || settled) return;
       stopping = error;
-      child.kill("SIGTERM");
+      if (timer) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      try { child.kill("SIGTERM"); } catch { /* The process may already be gone. */ }
+      graceTimer = setTimeout(() => {
+        if (childRunning(child)) {
+          try { child.kill("SIGKILL"); } catch { /* The process may already be gone. */ }
+        }
+        forceTimer = setTimeout(() => {
+          if (settled || !childRunning(child)) return;
+          cleanup();
+          finish(() => reject(new ExecutorError(`${command} did not terminate after SIGTERM and SIGKILL`, false)));
+        }, FORCE_WAIT_MS);
+      }, TERMINATE_GRACE_MS);
     };
     const onAbort = () => {
       stop(abortError(options.signal));
     };
     options.signal?.addEventListener("abort", onAbort, { once: true });
-    const timer = options.timeoutMs === undefined ? undefined : setTimeout(() => {
-      stop(new TimeoutError(`${command} timed out after ${options.timeoutMs}ms`));
-    }, options.timeoutMs);
-    let stdout = "";
-    let stderr = "";
-    const cleanup = () => {
-      if (timer) clearTimeout(timer);
-      options.signal?.removeEventListener("abort", onAbort);
-    };
+    if (options.timeoutMs !== undefined) {
+      timer = setTimeout(() => {
+        stop(new TimeoutError(`${command} timed out after ${options.timeoutMs}ms`));
+      }, options.timeoutMs);
+    }
     child.once("error", (error: NodeJS.ErrnoException) => {
       cleanup();
       if (error.code === "ENOENT") finish(() => reject(new Error(`Command not found: ${command}`)));
@@ -65,8 +100,8 @@ function runCommand(command: string, args: string[], options: { input?: string; 
     if (!options.inherit && child.stdout && child.stderr && child.stdin) {
       child.stdout.setEncoding("utf8");
       child.stderr.setEncoding("utf8");
-      child.stdout.on("data", (chunk: string) => { stdout += chunk; });
-      child.stderr.on("data", (chunk: string) => { stderr += chunk; });
+      child.stdout.on("data", onStdout);
+      child.stderr.on("data", onStderr);
       child.stdin.end(options.input ?? "");
     }
     child.once("close", (code) => {
@@ -175,8 +210,7 @@ export async function runSubscriptionCli(
 ): Promise<SubscriptionResult> {
   if (signal?.aborted) throw abortError(signal);
   await ensureSignedIn(cli, signal);
-  const text = promptWithSchema(prompt, outputSchema);
-  if (cli === "cursor") return runCursor(model, text, timeoutMs, signal);
-  if (cli === "claude") return runClaude(model, text, outputSchema, timeoutMs, signal);
-  return runCodex(model, text, outputSchema, timeoutMs, signal);
+  if (cli === "cursor") return runCursor(model, promptWithSchema(prompt, outputSchema), timeoutMs, signal);
+  if (cli === "claude") return runClaude(model, prompt, outputSchema, timeoutMs, signal);
+  return runCodex(model, prompt, outputSchema, timeoutMs, signal);
 }

@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<workflow>
+  <description static="true">retry is the number of extra attempts after a retryable failure. retry="1" allows two attempts in total.</description>
+  <step name="work" executor="code" retry="1"><![CDATA[
+export default function () {
+  const fs = process.getBuiltinModule("fs");
+  const marker = "step-retry-attempt";
+  if (!fs.existsSync(marker)) {
+    fs.writeFileSync(marker, "1");
+    throw new Error("first attempt fails");
+  }
+  fs.unlinkSync(marker);
+  return "retried";
+}
+  ]]></step>
+</workflow>
