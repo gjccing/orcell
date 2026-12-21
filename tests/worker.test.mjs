@@ -41,9 +41,9 @@ test('code cells and expressions in one run share a worker pid', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'orcell-worker-share-'));
   const file = join(dir, 'share.xml');
   await writeFile(file, `<workflow>
-    <code name="first"><![CDATA[export default () => process.pid]]></code>
+    <step name="first" executor="code"><![CDATA[export default () => process.pid]]></step>
     <goto target="/second"><![CDATA[process.pid > 0]]></goto>
-    <code name="second"><![CDATA[export default (wf) => wf.getReturn("/first") === process.pid]]></code>
+    <step name="second" executor="code"><![CDATA[export default (wf) => wf.getReturn("/first") === process.pid]]></step>
   </workflow>`);
   const run = spawnSync(process.execPath, [cli, 'exec', file], { encoding: 'utf8', cwd: dir, timeout: 20000 });
   assert.equal(run.status, 0, run.stderr);
@@ -54,7 +54,7 @@ test('goto reuse keeps the same worker and different runs use different workers'
   const dir = await mkdtemp(join(tmpdir(), 'orcell-worker-runs-'));
   const file = join(dir, 'loop.xml');
   await writeFile(file, `<workflow>
-    <code name="inc"><![CDATA[export default (wf) => { const n = (wf.getState("n") ?? 0) + 1; wf.setState("n", n); return process.pid; }]]></code>
+    <step name="inc" executor="code"><![CDATA[export default (wf) => { const n = (wf.getState("n") ?? 0) + 1; wf.setState("n", n); return process.pid; }]]></step>
     <goto target="/inc"><![CDATA[(wf.getState("n") ?? 0) < 3]]></goto>
   </workflow>`);
   const first = spawnSync(process.execPath, [cli, 'exec', file], { encoding: 'utf8', cwd: dir, timeout: 20000 });
@@ -75,11 +75,11 @@ test('workflow context stays isolated across invocations in one run', async () =
   const dir = await mkdtemp(join(tmpdir(), 'orcell-worker-ctx-'));
   const file = join(dir, 'ctx.xml');
   await writeFile(file, `<workflow>
-    <code name="write"><![CDATA[export default (wf) => { wf.setState("n", 4); return wf.getState("n"); }]]></code>
+    <step name="write" executor="code"><![CDATA[export default (wf) => { wf.setState("n", 4); return wf.getState("n"); }]]></step>
     <scope name="box">
-      <code name="inner"><![CDATA[export default (wf) => { wf.setState("n", 9); return [wf.getState("n"), wf.getState("../n")]; }]]></code>
+      <step name="inner" executor="code"><![CDATA[export default (wf) => { wf.setState("n", 9); return [wf.getState("n"), wf.getState("../n")]; }]]></step>
     </scope>
-    <code name="read"><![CDATA[export default (wf) => [wf.getState("n"), wf.getReturn("/box/inner")]]]></code>
+    <step name="read" executor="code"><![CDATA[export default (wf) => [wf.getState("n"), wf.getReturn("/box/inner")]]]></step>
   </workflow>`);
   const run = spawnSync(process.execPath, [cli, 'exec', file], { encoding: 'utf8', cwd: dir, timeout: 20000 });
   assert.equal(run.status, 0, run.stderr);
@@ -90,7 +90,7 @@ test('a pure LLM workflow does not start a Node worker', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'orcell-worker-llm-'));
   const file = join(dir, 'llm.xml');
   await writeFile(file, `<workflow>
-    <llm name="ask" model="openai/gpt-4.1-mini"><prompt>hello</prompt></llm>
+    <step name="ask" executor="llm" config='{"model":"openai/gpt-4.1-mini"}'>hello</step>
   </workflow>`);
   const run = spawnSync(process.execPath, [cli, 'exec', file], { encoding: 'utf8', cwd: dir, timeout: 20000 });
   assert.notEqual(run.status, 0);
@@ -102,7 +102,7 @@ test('stdout and stderr stay separate from the IPC result', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'orcell-worker-io-'));
   const file = join(dir, 'io.xml');
   await writeFile(file, `<workflow>
-    <code name="talk"><![CDATA[export default () => { console.log("out"); console.error("err"); return "ok"; }]]></code>
+    <step name="talk" executor="code"><![CDATA[export default () => { console.log("out"); console.error("err"); return "ok"; }]]></step>
   </workflow>`);
   const run = spawnSync(process.execPath, [cli, 'exec', file], { encoding: 'utf8', cwd: dir, timeout: 20000 });
   assert.equal(run.status, 0, run.stderr);
@@ -115,8 +115,8 @@ test('a finished or failed run leaves no worker process', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'orcell-worker-clean-'));
   const ok = join(dir, 'ok.xml');
   const bad = join(dir, 'bad.xml');
-  await writeFile(ok, `<workflow><code name="pid"><![CDATA[export default () => process.pid]]></code></workflow>`);
-  await writeFile(bad, `<workflow><code name="boom"><![CDATA[export default () => { throw new Error("boom"); }]]></code></workflow>`);
+  await writeFile(ok, `<workflow><step name="pid" executor="code"><![CDATA[export default () => process.pid]]></step></workflow>`);
+  await writeFile(bad, `<workflow><step name="boom" executor="code"><![CDATA[export default () => { throw new Error("boom"); }]]></step></workflow>`);
   const success = spawnSync(process.execPath, [cli, 'exec', ok], { encoding: 'utf8', cwd: dir, timeout: 20000 });
   assert.equal(success.status, 0, success.stderr);
   assert.equal(alive(Number(success.stdout.trim())), false);
@@ -138,6 +138,7 @@ test('timeout kills the worker and a later invocation starts a new one', async (
     executor: 'code',
     content: 'export default () => new Promise(() => { setInterval(() => {}, 1000); })',
     config: { executor: 'code' },
+    timeout: 200,
     static: false,
   };
   const next = {
@@ -158,7 +159,7 @@ test('timeout kills the worker and a later invocation starts a new one', async (
   }, environment, new NodeArtifactBuilder(environment), join(dir, '.workflow'));
   const workers = new WorkerManager(() => createNodeWorker(environment));
   const registry = new ExecutorRegistry();
-  registry.register(new CodeExecutor(environment, build, workers, 200));
+  registry.register(new CodeExecutor(environment, build, workers));
   const runtime = new Runtime(new WorkflowContext([]), new EventPublisher('timeout-run'), registry, { evaluate: async () => undefined });
   await assert.rejects(() => runtime.invokeStep(hang), /timed out after 200ms/);
   const pid = await runtime.invokeStep(next);
@@ -170,7 +171,7 @@ test('timeout kills the worker and a later invocation starts a new one', async (
 test('a crashed worker fails the pending request and does not hang', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'orcell-worker-crash-'));
   const file = join(dir, 'crash.xml');
-  await writeFile(file, `<workflow><code name="boom"><![CDATA[export default () => process.exit(1)]]></code></workflow>`);
+  await writeFile(file, `<workflow><step name="boom" executor="code"><![CDATA[export default () => process.exit(1)]]></step></workflow>`);
   const run = spawnSync(process.execPath, [cli, 'exec', file], { encoding: 'utf8', cwd: dir, timeout: 10000 });
   assert.notEqual(run.status, 0);
   assert.match(run.stderr, /exited unexpectedly|Worker/);

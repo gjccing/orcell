@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { TimeoutError, abortError } from "../runtime/errors.js";
 import type { SubscriptionCli } from "./llm-model.js";
 import { tokenUsageFromClaude, tokenUsageFromCodexStdout, tokenUsageFromCursor, type TokenUsage } from "./token-usage.js";
 
@@ -27,29 +28,37 @@ interface CommandResult {
 function runCommand(command: string, args: string[], options: { input?: string; inherit?: boolean; timeoutMs?: number; signal?: AbortSignal } = {}): Promise<CommandResult> {
   return new Promise((resolve, reject) => {
     let settled = false;
+    let stopping: Error | undefined;
     const finish = (fn: () => void) => {
       if (settled) return;
       settled = true;
       fn();
     };
     if (options.signal?.aborted) {
-      reject(new Error("Run cancelled"));
+      reject(abortError(options.signal));
       return;
     }
     const child = spawn(command, args, { stdio: options.inherit ? "inherit" : ["pipe", "pipe", "pipe"] });
-    const onAbort = () => {
+    const stop = (error: Error) => {
+      if (stopping) return;
+      stopping = error;
       child.kill("SIGTERM");
-      finish(() => reject(new Error("Run cancelled")));
+    };
+    const onAbort = () => {
+      stop(abortError(options.signal));
     };
     options.signal?.addEventListener("abort", onAbort, { once: true });
     const timer = options.timeoutMs === undefined ? undefined : setTimeout(() => {
-      child.kill("SIGTERM");
-      finish(() => reject(new Error(`${command} timed out after ${options.timeoutMs}ms`)));
+      stop(new TimeoutError(`${command} timed out after ${options.timeoutMs}ms`));
     }, options.timeoutMs);
     let stdout = "";
     let stderr = "";
-    child.once("error", (error: NodeJS.ErrnoException) => {
+    const cleanup = () => {
       if (timer) clearTimeout(timer);
+      options.signal?.removeEventListener("abort", onAbort);
+    };
+    child.once("error", (error: NodeJS.ErrnoException) => {
+      cleanup();
       if (error.code === "ENOENT") finish(() => reject(new Error(`Command not found: ${command}`)));
       else finish(() => reject(error));
     });
@@ -61,9 +70,9 @@ function runCommand(command: string, args: string[], options: { input?: string; 
       child.stdin.end(options.input ?? "");
     }
     child.once("close", (code) => {
-      if (timer) clearTimeout(timer);
-      options.signal?.removeEventListener("abort", onAbort);
-      finish(() => resolve({ code: code ?? 1, stdout, stderr }));
+      cleanup();
+      if (stopping) finish(() => reject(stopping));
+      else finish(() => resolve({ code: code ?? 1, stdout, stderr }));
     });
   });
 }
@@ -107,11 +116,11 @@ function promptWithSchema(prompt: string, outputSchema: unknown): string {
   return `${prompt}\n\nRespond with JSON only, matching this schema:\n${JSON.stringify(outputSchema)}`;
 }
 
-async function runCursor(model: string | undefined, prompt: string, signal?: AbortSignal): Promise<SubscriptionResult> {
+async function runCursor(model: string | undefined, prompt: string, timeoutMs: number, signal?: AbortSignal): Promise<SubscriptionResult> {
   const args = ["--print", "--mode", "ask", "--trust", "--output-format", "json", "--workspace", process.cwd()];
   if (model) args.push("--model", model);
   args.push(prompt);
-  const result = await runCommand("agent", args, { timeoutMs: CLI_TIMEOUT_MS, signal });
+  const result = await runCommand("agent", args, { timeoutMs, signal });
   if (result.code !== 0) throw new Error(`Cursor Agent exited ${result.code}: ${(result.stderr || result.stdout).trim().slice(0, 500)}`);
   let body: { is_error?: boolean; result?: unknown; usage?: unknown };
   try { body = JSON.parse(result.stdout) as typeof body; }
@@ -121,12 +130,12 @@ async function runCursor(model: string | undefined, prompt: string, signal?: Abo
   return { text: body.result.trim(), usage: tokenUsageFromCursor(body.usage) };
 }
 
-async function runClaude(model: string | undefined, prompt: string, outputSchema: unknown, signal?: AbortSignal): Promise<SubscriptionResult> {
+async function runClaude(model: string | undefined, prompt: string, outputSchema: unknown, timeoutMs: number, signal?: AbortSignal): Promise<SubscriptionResult> {
   const args = ["-p", "--tools", "", "--output-format", "json"];
   if (model) args.push("--model", model);
   if (outputSchema !== undefined) args.push("--json-schema", JSON.stringify(outputSchema));
   args.push(prompt);
-  const result = await runCommand("claude", args, { timeoutMs: CLI_TIMEOUT_MS, signal });
+  const result = await runCommand("claude", args, { timeoutMs, signal });
   if (result.code !== 0) throw new Error(`Claude Code exited ${result.code}: ${(result.stderr || result.stdout).trim().slice(0, 500)}`);
   let body: { is_error?: boolean; result?: unknown };
   try { body = JSON.parse(result.stdout) as typeof body; }
@@ -136,7 +145,7 @@ async function runClaude(model: string | undefined, prompt: string, outputSchema
   return { text: body.result.trim(), usage: tokenUsageFromClaude(body) };
 }
 
-async function runCodex(model: string | undefined, prompt: string, outputSchema: unknown, signal?: AbortSignal): Promise<SubscriptionResult> {
+async function runCodex(model: string | undefined, prompt: string, outputSchema: unknown, timeoutMs: number, signal?: AbortSignal): Promise<SubscriptionResult> {
   const dir = await mkdtemp(join(tmpdir(), "orcell-codex-"));
   try {
     const messagePath = join(dir, "message.txt");
@@ -148,7 +157,7 @@ async function runCodex(model: string | undefined, prompt: string, outputSchema:
       args.push("--output-schema", schemaPath);
     }
     args.push("-");
-    const result = await runCommand("codex", args, { input: prompt, timeoutMs: CLI_TIMEOUT_MS, signal });
+    const result = await runCommand("codex", args, { input: prompt, timeoutMs, signal });
     if (result.code !== 0) throw new Error(`Codex exited ${result.code}: ${(result.stderr || result.stdout).trim().slice(0, 500)}`);
     return { text: (await readFile(messagePath, "utf8")).trim(), usage: tokenUsageFromCodexStdout(result.stdout) };
   } finally {
@@ -162,11 +171,12 @@ export async function runSubscriptionCli(
   prompt: string,
   outputSchema: unknown,
   signal?: AbortSignal,
+  timeoutMs = CLI_TIMEOUT_MS,
 ): Promise<SubscriptionResult> {
-  if (signal?.aborted) throw new Error("Run cancelled");
+  if (signal?.aborted) throw abortError(signal);
   await ensureSignedIn(cli, signal);
   const text = promptWithSchema(prompt, outputSchema);
-  if (cli === "cursor") return runCursor(model, text, signal);
-  if (cli === "claude") return runClaude(model, text, outputSchema, signal);
-  return runCodex(model, text, outputSchema, signal);
+  if (cli === "cursor") return runCursor(model, text, timeoutMs, signal);
+  if (cli === "claude") return runClaude(model, text, outputSchema, timeoutMs, signal);
+  return runCodex(model, text, outputSchema, timeoutMs, signal);
 }

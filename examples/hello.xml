@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <workflow env="typescript">
   <description static="true">A two-cell example with cross-cell state and return values.</description>
-  <code name="fetch"><![CDATA[
+  <step name="fetch" executor="code"><![CDATA[
     export default function (wf: {
       setState(key: string, value: unknown): void;
     }) {
@@ -10,8 +10,8 @@
       console.log(`Fetched ${jobs.length} jobs`);
       return { jobs };
     }
-  ]]></code>
-  <code name="count"><![CDATA[
+  ]]></step>
+  <step name="count" executor="code"><![CDATA[
     export default function (wf: {
       getState(key: string): unknown;
       getReturn(name: string): { jobs: string[] };
@@ -19,5 +19,5 @@
       console.log(`Source: ${wf.getState("source")}`);
       return { count: wf.getReturn("fetch").jobs.length };
     }
-  ]]></code>
+  ]]></step>
 </workflow>

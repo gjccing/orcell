@@ -24,8 +24,8 @@ test('builder does not execute cells or call an LLM', async () => {
   const marker = join(dir, 'ran');
   const workflowPath = join(dir, 'side.xml');
   await writeFile(workflowPath, `<workflow>
-    <code name="touch"><![CDATA[export default () => { process.getBuiltinModule('fs').writeFileSync(${JSON.stringify(marker)}, 'ran'); return 1; }]]></code>
-    <llm name="ask" model="openai/gpt-4.1-mini"><prompt>hello {{ wf.getState("n") }}</prompt></llm>
+    <step name="touch" executor="code"><![CDATA[export default () => { process.getBuiltinModule('fs').writeFileSync(${JSON.stringify(marker)}, 'ran'); return 1; }]]></step>
+    <step name="ask" executor="llm" config='{"model":"openai/gpt-4.1-mini"}'>hello {{ wf.getState("n") }}</step>
   </workflow>`);
   const workflow = await loadWorkflow(workflowPath);
   const environment = await prepare(dir, workflow);
@@ -40,16 +40,16 @@ test('builder collects nested code cells and every expression kind', async () =>
   const workflowPath = join(dir, 'collect.xml');
   await writeFile(workflowPath, `<workflow>
     <input name="root">wf.arg(0)</input>
-    <code name="top">export default () => 1</code>
+    <step name="top" executor="code">export default () => 1</step>
     <scope name="outer">
       <input name="inner">"box"</input>
-      <code name="nested">export default () => 2</code>
+      <step name="nested" executor="code">export default () => 2</step>
       <exit>false</exit>
       <scope name="deep">
-        <code name="leaf">export default () => 3</code>
+        <step name="leaf" executor="code">export default () => 3</step>
       </scope>
     </scope>
-    <llm name="ask" model="cursor"><prompt>A {{ wf.getState("n") }} B {{ wf.arg(0) }}</prompt></llm>
+    <step name="ask" executor="llm" config='{"model":"cursor"}'>A {{ wf.getState("n") }} B {{ wf.arg(0) }}</step>
     <goto target="/top">false</goto>
   </workflow>`);
   const workflow = await loadWorkflow(workflowPath);
@@ -77,8 +77,8 @@ test('unchanged cells reuse artifacts and a single edit rebuilds only that cell'
   const dir = await mkdtemp(join(tmpdir(), 'orcell-reuse-art-'));
   const firstPath = join(dir, 'first.xml');
   await writeFile(firstPath, `<workflow>
-    <code name="a">export default () => 1</code>
-    <code name="b">export default () => 2</code>
+    <step name="a" executor="code">export default () => 1</step>
+    <step name="b" executor="code">export default () => 2</step>
   </workflow>`);
   const first = await loadWorkflow(firstPath);
   const environment = await prepare(dir, first);
@@ -97,8 +97,8 @@ test('unchanged cells reuse artifacts and a single edit rebuilds only that cell'
 
   const secondPath = join(dir, 'second.xml');
   await writeFile(secondPath, `<workflow>
-    <code name="a">export default () => 9</code>
-    <code name="b">export default () => 2</code>
+    <step name="a" executor="code">export default () => 9</step>
+    <step name="b" executor="code">export default () => 2</step>
   </workflow>`);
   const second = await loadWorkflow(secondPath);
   const rebuilt = await buildWorkflow(second, environment, builder, join(dir, '.workflow'));
@@ -114,7 +114,7 @@ test('changing one cell does not reinstall dependencies', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'orcell-build-deps-'));
   const workflowPath = join(dir, 'deps.xml');
   await writeFile(workflowPath, `<workflow>
-    <code name="a">export default () => 1</code>
+    <step name="a" executor="code">export default () => 1</step>
   </workflow>`);
   const workflow = await loadWorkflow(workflowPath);
   const environment = await prepare(dir, workflow);
@@ -122,7 +122,7 @@ test('changing one cell does not reinstall dependencies', async () => {
   const before = await stat(marker);
   await buildWorkflow(workflow, environment, new NodeArtifactBuilder(environment), join(dir, '.workflow'));
   await writeFile(workflowPath, `<workflow>
-    <code name="a">export default () => 2</code>
+    <step name="a" executor="code">export default () => 2</step>
   </workflow>`);
   const edited = await loadWorkflow(workflowPath);
   const reused = await new EnvironmentManager(undefined, join(dir, '.workflow')).prepare(resolveResources(edited));
@@ -137,8 +137,8 @@ test('compiler or environment changes invalidate artifact cache', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'orcell-invalidate-'));
   const jsPath = join(dir, 'js.xml');
   const tsPath = join(dir, 'ts.xml');
-  await writeFile(jsPath, `<workflow env="javascript"><code name="a">export default () => 1</code></workflow>`);
-  await writeFile(tsPath, `<workflow env="typescript"><code name="a">export default (): number => 1</code></workflow>`);
+  await writeFile(jsPath, `<workflow env="javascript"><step name="a" executor="code">export default () => 1</step></workflow>`);
+  await writeFile(tsPath, `<workflow env="typescript"><step name="a" executor="code">export default (): number => 1</step></workflow>`);
   const jsWorkflow = await loadWorkflow(jsPath);
   const tsWorkflow = await loadWorkflow(tsPath);
   const jsEnv = await prepare(dir, jsWorkflow);
@@ -156,7 +156,7 @@ test('compiler or environment changes invalidate artifact cache', async () => {
 test('concurrent builds do not publish a damaged artifact', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'orcell-build-concurrent-'));
   const workflowPath = join(dir, 'concurrent.xml');
-  await writeFile(workflowPath, `<workflow><code name="a">export default () => 1</code></workflow>`);
+  await writeFile(workflowPath, `<workflow><step name="a" executor="code">export default () => 1</step></workflow>`);
   const workflow = await loadWorkflow(workflowPath);
   const environment = await prepare(dir, workflow);
   const script = `
@@ -194,8 +194,8 @@ test('builder failure does not execute the workflow', async () => {
   const marker = join(dir, 'ran');
   const workflowPath = join(dir, 'bad.xml');
   await writeFile(workflowPath, `<workflow env="typescript">
-    <code name="bad">export default (): number =></code>
-    <code name="later"><![CDATA[export default () => { process.getBuiltinModule('fs').writeFileSync(${JSON.stringify(marker)}, 'ran'); return 1; }]]></code>
+    <step name="bad" executor="code">export default (): number =></step>
+    <step name="later" executor="code"><![CDATA[export default () => { process.getBuiltinModule('fs').writeFileSync(${JSON.stringify(marker)}, 'ran'); return 1; }]]></step>
   </workflow>`);
   const run = spawnSync(process.execPath, [cli, 'exec', workflowPath], { encoding: 'utf8', cwd: dir, timeout: 20000 });
   assert.notEqual(run.status, 0);
@@ -252,7 +252,7 @@ test('retry and repeated goto do not rebuild artifacts', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'orcell-rebuild-'));
   const workflowPath = join(dir, 'loop.xml');
   await writeFile(workflowPath, `<workflow>
-    <code name="inc"><![CDATA[export default (wf) => { const n = (wf.getState('n') ?? 0) + 1; wf.setState('n', n); return n; }]]></code>
+    <step name="inc" executor="code"><![CDATA[export default (wf) => { const n = (wf.getState('n') ?? 0) + 1; wf.setState('n', n); return n; }]]></step>
     <goto target="/inc"><![CDATA[(wf.getState('n') ?? 0) < 3]]></goto>
   </workflow>`);
   const first = spawnSync(process.execPath, [cli, 'exec', workflowPath], { encoding: 'utf8', cwd: dir, timeout: 20000 });
@@ -273,7 +273,7 @@ test('retry and repeated goto do not rebuild artifacts', async () => {
 test('damaged artifacts are not reused', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'orcell-bad-art-'));
   const workflowPath = join(dir, 'one.xml');
-  await writeFile(workflowPath, `<workflow><code name="a">export default () => 1</code></workflow>`);
+  await writeFile(workflowPath, `<workflow><step name="a" executor="code">export default () => 1</step></workflow>`);
   const workflow = await loadWorkflow(workflowPath);
   const environment = await prepare(dir, workflow);
   const builder = new NodeArtifactBuilder(environment);

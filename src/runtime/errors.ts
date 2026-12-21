@@ -17,6 +17,14 @@ export class CancelledError extends ExecutorError {
   }
 }
 
+/** One attempt exceeded its deadline. It can be retried and does not commit context changes. */
+export class TimeoutError extends ExecutorError {
+  constructor(message = "Step timed out") {
+    super(message, true);
+    this.name = "TimeoutError";
+  }
+}
+
 export function asError(error: unknown): Error {
   return error instanceof Error ? error : new Error(String(error));
 }
@@ -25,12 +33,34 @@ export function isCancelled(error: unknown): boolean {
   return error instanceof CancelledError || (error instanceof Error && error.name === "AbortError");
 }
 
-/** Output validation failures and ordinary executor errors can be retried. Cancellation cannot. */
+export function isTimeout(error: unknown): boolean {
+  return error instanceof TimeoutError || (error instanceof Error && error.name === "TimeoutError");
+}
+
+export function isTimeoutReason(reason: unknown): boolean {
+  return isTimeout(reason);
+}
+
+/** Output validation failures, timeouts, and ordinary executor errors can be retried. Cancellation cannot. */
 export function isRetryable(error: unknown): boolean {
   if (isCancelled(error)) return false;
+  if (isTimeout(error)) return true;
   return !(error instanceof ExecutorError) || error.retryable;
 }
 
 export function throwIfAborted(signal?: AbortSignal): void {
-  if (signal?.aborted) throw new CancelledError();
+  if (!signal?.aborted) return;
+  if (isTimeoutReason(signal.reason)) {
+    throw signal.reason instanceof TimeoutError ? signal.reason : new TimeoutError(String(signal.reason ?? "Step timed out"));
+  }
+  throw new CancelledError();
 }
+
+export function abortError(signal?: AbortSignal, fallback = "Run cancelled"): Error {
+  if (signal?.aborted && isTimeoutReason(signal.reason)) {
+    return signal.reason instanceof TimeoutError ? signal.reason : new TimeoutError(String(signal.reason ?? fallback));
+  }
+  return new CancelledError(fallback === "Run cancelled" ? undefined : fallback);
+}
+
+export const DEFAULT_STEP_TIMEOUT_MS = 120_000;

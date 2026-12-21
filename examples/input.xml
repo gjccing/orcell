@@ -3,10 +3,10 @@
   <description static="true">The input runs first. The printed result is the label.</description>
   <scope name="box">
     <input name="label"><![CDATA["kept"]]></input>
-    <code name="show"><![CDATA[
+    <step name="show" executor="code"><![CDATA[
 export default function (wf) {
   return wf.input("label");
 }
-    ]]></code>
+    ]]></step>
   </scope>
 </workflow>

@@ -53,6 +53,7 @@ function executionNodes(nodes: readonly WorkflowNode[]): unknown[] {
         config: node.config,
         output: node.output ?? null,
         retry: node.retry ?? null,
+        timeout: node.timeout ?? null,
       });
       continue;
     }

@@ -46,7 +46,7 @@ function alive(pid) {
 test('different runs have different run ids and ordered sequences', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'orcell-events-run-'));
   const file = join(dir, 'hello.xml');
-  await writeFile(file, `<workflow><code name="n">export default () => 1</code></workflow>`);
+  await writeFile(file, `<workflow><step name="n" executor="code">export default () => 1</step></workflow>`);
   const first = spawnSync(process.execPath, [cli, 'exec', file], { encoding: 'utf8', cwd: dir, timeout: 20000 });
   const second = spawnSync(process.execPath, [cli, 'exec', file], { encoding: 'utf8', cwd: dir, timeout: 20000 });
   assert.equal(first.status, 0, first.stderr);
@@ -72,7 +72,7 @@ test('nested scopes and goto visits keep distinct node and visit identities', as
   const file = join(dir, 'loop.xml');
   await writeFile(file, `<workflow>
     <scope name="box">
-      <code name="inc"><![CDATA[export default (wf) => { const n = (wf.getState("n") ?? 0) + 1; wf.setState("n", n); return n; }]]></code>
+      <step name="inc" executor="code"><![CDATA[export default (wf) => { const n = (wf.getState("n") ?? 0) + 1; wf.setState("n", n); return n; }]]></step>
     </scope>
     <goto target="/box/inc"><![CDATA[(wf.getReturn("/box/inc") ?? 0) < 2]]></goto>
   </workflow>`);
@@ -139,8 +139,8 @@ test('worker output keeps the original request identity', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'orcell-events-out-'));
   const file = join(dir, 'out.xml');
   await writeFile(file, `<workflow>
-    <code name="first"><![CDATA[export default async () => { setTimeout(() => console.log("late-first"), 80); return 1; }]]></code>
-    <code name="second"><![CDATA[export default async () => { await new Promise((resolve) => setTimeout(resolve, 160)); console.log("second"); return 2; }]]></code>
+    <step name="first" executor="code"><![CDATA[export default async () => { setTimeout(() => console.log("late-first"), 80); return 1; }]]></step>
+    <step name="second" executor="code"><![CDATA[export default async () => { await new Promise((resolve) => setTimeout(resolve, 160)); console.log("second"); return 2; }]]></step>
   </workflow>`);
   const run = spawnSync(process.execPath, [cli, 'exec', file], { encoding: 'utf8', cwd: dir, timeout: 20000 });
   assert.equal(run.status, 0, run.stderr);
@@ -160,7 +160,7 @@ test('timeout and crash publish worker failure events and clean up before recove
   const dir = await mkdtemp(join(tmpdir(), 'orcell-events-fail-'));
   const crashFile = join(dir, 'crash.xml');
   await writeFile(crashFile, `<workflow>
-    <code name="boom"><![CDATA[export default () => process.exit(1)]]></code>
+    <step name="boom" executor="code"><![CDATA[export default () => process.exit(1)]]></step>
   </workflow>`);
   const crashed = spawnSync(process.execPath, [cli, 'exec', crashFile], {
     encoding: 'utf8',
@@ -188,6 +188,7 @@ test('timeout and crash publish worker failure events and clean up before recove
     executor: 'code',
     content: 'export default () => new Promise(() => { setInterval(() => {}, 1000); })',
     config: { executor: 'code' },
+    timeout: 200,
     static: false,
   };
   const next = {
@@ -209,7 +210,7 @@ test('timeout and crash publish worker failure events and clean up before recove
   const events = collect(new EventPublisher('recover-run'));
   const workers = new WorkerManager(() => createNodeWorker(environment), events);
   const registry = new ExecutorRegistry();
-  registry.register(new CodeExecutor(environment, build, workers, 200));
+  registry.register(new CodeExecutor(environment, build, workers));
   const runtime = new Runtime(new WorkflowContext([]), events, registry, { evaluate: async () => undefined });
   await assert.rejects(() => runtime.invokeStep(hang), /timed out after 200ms/);
   assert.equal(events.events.some((event) => event.type === 'worker-error'), true);
@@ -263,9 +264,9 @@ test('success, failure, and cancellation each write one terminal event', async (
   const ok = join(dir, 'ok.xml');
   const bad = join(dir, 'bad.xml');
   const hang = join(dir, 'hang.xml');
-  await writeFile(ok, `<workflow><code name="n">export default () => 1</code></workflow>`);
-  await writeFile(bad, `<workflow><code name="n">export default () => { throw new Error("boom"); }</code></workflow>`);
-  await writeFile(hang, `<workflow><code name="hang"><![CDATA[export default () => new Promise(() => { setInterval(() => {}, 1000); })]]></code><code name="next"><![CDATA[export default () => { process.getBuiltinModule("fs").writeFileSync("next-ran", "1"); return 2; }]]></code></workflow>`);
+  await writeFile(ok, `<workflow><step name="n" executor="code">export default () => 1</step></workflow>`);
+  await writeFile(bad, `<workflow><step name="n" executor="code">export default () => { throw new Error("boom"); }</step></workflow>`);
+  await writeFile(hang, `<workflow><step name="hang" executor="code"><![CDATA[export default () => new Promise(() => { setInterval(() => {}, 1000); })]]></step><step name="next" executor="code"><![CDATA[export default () => { process.getBuiltinModule("fs").writeFileSync("next-ran", "1"); return 2; }]]></step></workflow>`);
   assert.equal(spawnSync(process.execPath, [cli, 'exec', ok], { encoding: 'utf8', cwd: dir, timeout: 20000 }).status, 0);
   assert.notEqual(spawnSync(process.execPath, [cli, 'exec', bad], { encoding: 'utf8', cwd: dir, timeout: 20000 }).status, 0);
   const child = spawn(process.execPath, [cli, 'exec', hang], { cwd: dir, stdio: 'ignore' });
@@ -329,7 +330,7 @@ test('event sink failure does not re-execute a cell', async () => {
 test('live projection matches replay and incomplete logs stay unknown', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'orcell-events-replay-'));
   const file = join(dir, 'hello.xml');
-  await writeFile(file, `<workflow><code name="n">export default () => 1</code></workflow>`);
+  await writeFile(file, `<workflow><step name="n" executor="code">export default () => 1</step></workflow>`);
   const run = spawnSync(process.execPath, [cli, 'exec', file], { encoding: 'utf8', cwd: dir, timeout: 20000 });
   assert.equal(run.status, 0, run.stderr);
   const names = (await readdir(join(dir, '.workflow'))).filter((name) => name.endsWith('.log'));
@@ -516,8 +517,8 @@ test('workflow return objects stay mutable after execution events', async () => 
   const dir = await mkdtemp(join(tmpdir(), 'orcell-events-mutate-'));
   const file = join(dir, 'mutate.xml');
   await writeFile(file, `<workflow>
-    <code name="make"><![CDATA[export default () => ({ nested: { n: 1 } })]]></code>
-    <code name="edit"><![CDATA[export default (wf) => { const value = wf.getReturn("/make"); value.nested.n = 2; return value.nested.n; }]]></code>
+    <step name="make" executor="code"><![CDATA[export default () => ({ nested: { n: 1 } })]]></step>
+    <step name="edit" executor="code"><![CDATA[export default (wf) => { const value = wf.getReturn("/make"); value.nested.n = 2; return value.nested.n; }]]></step>
   </workflow>`);
   const run = spawnSync(process.execPath, [cli, 'exec', file], { encoding: 'utf8', cwd: dir, timeout: 20000 });
   assert.equal(run.status, 0, run.stderr);
@@ -528,8 +529,8 @@ test('generated programs embed program identity and node metadata', async () => 
   const dir = await mkdtemp(join(tmpdir(), 'orcell-events-id-'));
   const file = join(dir, 'hello.xml');
   await writeFile(file, `<workflow>
-    <code name="n">export default () => 1</code>
-    <code name="later">export default () => 2</code>
+    <step name="n" executor="code">export default () => 1</step>
+    <step name="later" executor="code">export default () => 2</step>
   </workflow>`);
   const run = spawnSync(process.execPath, [cli, 'exec', file], { encoding: 'utf8', cwd: dir, timeout: 20000 });
   assert.equal(run.status, 0, run.stderr);

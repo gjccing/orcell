@@ -1,14 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <workflow env="typescript">
-  <code name="fetch"><![CDATA[
+  <step name="fetch" executor="code"><![CDATA[
 export default function () {
   return { job: { title: "Frontend Engineer", remote: "Worldwide" } };
 }
-  ]]></code>
-  <llm name="judge" model="cursor">
-    <prompt>Return a JSON object with decision and reason. Job: {{ wf.getReturn("fetch").job }}</prompt>
-    <output><![CDATA[
-{"type":"object","properties":{"decision":{"type":"string"},"reason":{"type":"string"}},"required":["decision","reason"],"additionalProperties":false}
-    ]]></output>
-  </llm>
+  ]]></step>
+  <step name="judge" executor="llm" config='{"model":"cursor"}' output='{"type":"object","properties":{"decision":{"type":"string"},"reason":{"type":"string"}},"required":["decision","reason"],"additionalProperties":false}'>Return a JSON object with decision and reason. Job: {{ wf.getReturn("fetch").job }}</step>
 </workflow>

@@ -1,0 +1,298 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { chmod, mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { symlink } from 'node:fs/promises';
+import { loadWorkflow, validateWorkflow } from '../dist/xml/workflow.js';
+import { invokeStep } from '../dist/runtime/invoke.js';
+import { ExecutorRegistry } from '../dist/runtime/registry.js';
+import { WorkflowContext } from '../dist/runtime/context.js';
+import { EventPublisher } from '../dist/events/publisher.js';
+import { CancelledError, TimeoutError } from '../dist/runtime/errors.js';
+import { buildWorkflowFile, executeBuiltProgram } from '../dist/app.js';
+
+const cli = resolve('dist/cli.js');
+
+async function writeWorkflow(name, xml) {
+  const dir = await mkdtemp(join(tmpdir(), 'orcell-step-'));
+  const file = join(dir, name);
+  await writeFile(file, xml);
+  return { dir, file };
+}
+
+function invoke(command, file, cwd) {
+  return spawnSync(process.execPath, [cli, command, file], { encoding: 'utf8', timeout: 20000, cwd });
+}
+
+test('step parses in workflow and nested scopes with text, CDATA, and comments', async () => {
+  const { file } = await writeWorkflow('nested.xml', `<workflow>
+    <step name="root" executor="code">export default () => 1</step>
+    <scope name="outer">
+      <step name="ask" executor="llm" config='{"model":"cursor"}'><comment-start id="p"/>Keep <![CDATA[{{ wf.getReturn("/root") }}]]><comment-end id="p">not prompt</comment-end></step>
+      <scope name="inner">
+        <step name="deep" executor="code"><![CDATA[export default () => 3]]></step>
+      </scope>
+    </scope>
+  </workflow>`);
+  const workflow = await loadWorkflow(file);
+  assert.equal(workflow.nodes[0].identity.path, '/root');
+  assert.equal(workflow.nodes[1].nodes[0].content.includes('not prompt'), false);
+  assert.match(workflow.nodes[1].nodes[0].content, /Keep \{\{ wf\.getReturn\("\/root"\) \}\}/);
+  assert.equal(workflow.nodes[1].nodes[1].nodes[0].identity.path, '/outer/inner/deep');
+  assert.equal(workflow.nodes[1].nodes[1].nodes[0].content, 'export default () => 3');
+});
+
+test('retired XML tags and attributes are rejected', async () => {
+  const cases = [
+    `<workflow><code name="n">export default () => 1</code></workflow>`,
+    `<workflow><llm name="ask" model="cursor"><prompt>hello</prompt></llm></workflow>`,
+    `<workflow><step name="ask" executor="llm" config='{"model":"cursor"}'><prompt>hello</prompt></step></workflow>`,
+    `<workflow><step name="ask" executor="llm" config='{"model":"cursor"}'><output>{"type":"string"}</output></step></workflow>`,
+    `<workflow><step name="ask" executor="llm" model="cursor">hello</step></workflow>`,
+    `<workflow><step name="ask" executor="llm" key="AI_GATEWAY_API_KEY" config='{"model":"openai/gpt-4.1-mini"}'>hello</step></workflow>`,
+  ];
+  for (const xml of cases) {
+    const { file } = await writeWorkflow('retired.xml', xml);
+    await assert.rejects(() => validateWorkflow(file));
+  }
+});
+
+test('unknown executors and illegal config or schema are rejected during validate', async () => {
+  const cases = [
+    [`<workflow><step name="n" executor="python">print(1)</step></workflow>`, /not supported/],
+    [`<workflow><step name="n" executor="code" config="{">export default () => 1</step></workflow>`, /not valid JSON/],
+    [`<workflow><step name="n" executor="code" config='["nope"]'>export default () => 1</step></workflow>`, /JSON object/],
+    [`<workflow><step name="n" executor="code" config='{"executor":"code"}'>export default () => 1</step></workflow>`, /cannot set executor/],
+    [`<workflow><step name="n" executor="code" config='{"timeout":1}'>export default () => 1</step></workflow>`, /does not support config field/],
+    [`<workflow><step name="ask" executor="llm" config='{}'>hello</step></workflow>`, /config.model/],
+    [`<workflow><step name="ask" executor="llm" config='{"model":"cursor","foo":1}'>hello</step></workflow>`, /does not support config field/],
+    [`<workflow><step name="ask" executor="llm" config='{"model":"not a model"}'>hello</step></workflow>`, /not a supported LLM model/],
+    [`<workflow><step name="ask" executor="llm" config='{"model":"openai/gpt-4.1-mini","temperature":3}'>hello</step></workflow>`, /temperature/],
+    [`<workflow><step name="n" executor="code" output="{">export default () => 1</step></workflow>`, /not valid JSON/],
+    [`<workflow><step name="n" executor="code" output='{"type":"not-a-type"}'>export default () => 1</step></workflow>`, /invalid output schema/],
+  ];
+  for (const [xml, pattern] of cases) {
+    const { dir, file } = await writeWorkflow('invalid.xml', xml);
+    await assert.rejects(() => validateWorkflow(file), pattern);
+    const run = invoke('validate', file, dir);
+    assert.notEqual(run.status, 0);
+    await assert.rejects(() => readFile(join(dir, '.workflow', 'environments'), 'utf8'));
+  }
+});
+
+test('code and LLM output validation run after execution', async () => {
+  const code = await writeWorkflow('code-out.xml', `<workflow>
+    <step name="n" executor="code" output='{"type":"string"}'>export default () => 3</step>
+  </workflow>`);
+  const codeRun = invoke('exec', code.file, code.dir);
+  assert.notEqual(codeRun.status, 0);
+  assert.match(codeRun.stderr, /does not match schema/);
+
+  const fake = await fakeCli('ready');
+  const llm = join(fake.dir, 'llm.xml');
+  await writeFile(llm, `<workflow><step name="ask" executor="llm" config='{"model":"cursor"}' output='{"type":"object","required":["decision"]}'>judge</step></workflow>`);
+  const llmRun = spawnSync(process.execPath, [cli, 'exec', llm], { encoding: 'utf8', timeout: 20000, cwd: fake.dir, env: fake.env });
+  assert.notEqual(llmRun.status, 0);
+});
+
+test('code and LLM retry failed attempts without committing state', async () => {
+  const code = await writeWorkflow('code-retry.xml', `<workflow>
+    <step name="work" executor="code" retry="1"><![CDATA[
+      export default (wf) => {
+        const fs = process.getBuiltinModule("fs");
+        const n = Number(fs.existsSync("tries") ? fs.readFileSync("tries", "utf8") : "0") + 1;
+        fs.writeFileSync("tries", String(n));
+        wf.setState("n", n);
+        if (n < 2) throw new Error("again");
+        return n;
+      }
+    ]]></step>
+  </workflow>`);
+  const codeRun = invoke('exec', code.file, code.dir);
+  assert.equal(codeRun.status, 0, codeRun.stderr);
+  assert.equal(codeRun.stdout, '2\n');
+  assert.match(codeRun.stderr, /retry 1/);
+
+  const fake = await fakeCli('json-retry');
+  const llm = join(fake.dir, 'llm.xml');
+  await writeFile(llm, `<workflow><step name="ask" executor="llm" config='{"model":"cursor"}' output='{"type":"object","properties":{"decision":{"type":"string"}},"required":["decision"]}' retry="2">judge</step></workflow>`);
+  const llmRun = spawnSync(process.execPath, [cli, 'exec', llm], { encoding: 'utf8', timeout: 20000, cwd: fake.dir, env: fake.env });
+  assert.equal(llmRun.status, 0, llmRun.stderr);
+  assert.match(llmRun.stderr, /retry 1/);
+});
+
+test('timeout cancels the attempt, retries, and cleans resources', async () => {
+  const code = await writeWorkflow('code-timeout.xml', `<workflow>
+    <step name="work" executor="code" timeout="200" retry="1"><![CDATA[
+      export default () => {
+        const fs = process.getBuiltinModule("fs");
+        const n = Number(fs.existsSync("tries") ? fs.readFileSync("tries", "utf8") : "0") + 1;
+        fs.writeFileSync("tries", String(n));
+        if (n < 2) return new Promise(() => { setInterval(() => {}, 1000); });
+        return n;
+      }
+    ]]></step>
+  </workflow>`);
+  const codeRun = invoke('exec', code.file, code.dir);
+  assert.equal(codeRun.status, 0, codeRun.stderr);
+  assert.equal(codeRun.stdout, '2\n');
+  assert.match(codeRun.stderr, /retry 1/);
+
+  const fake = await fakeCli('hang-once');
+  const llm = join(fake.dir, 'llm.xml');
+  await writeFile(llm, `<workflow><step name="ask" executor="llm" config='{"model":"cursor"}' timeout="2000" retry="1">hello</step></workflow>`);
+  const llmRun = spawnSync(process.execPath, [cli, 'exec', llm], { encoding: 'utf8', timeout: 20000, cwd: fake.dir, env: fake.env });
+  assert.equal(llmRun.status, 0, llmRun.stderr);
+  assert.equal(llmRun.stdout, 'cursor-ok\n');
+});
+
+test('run cancellation does not retry and failed attempts do not commit', async () => {
+  const calls = [];
+  const registry = new ExecutorRegistry();
+  const controller = new AbortController();
+  registry.register({
+    kind: 'fake',
+    validate() {},
+    async execute(_step, context) {
+      calls.push(context.attempt);
+      controller.abort();
+      if (!context.signal.aborted) {
+        await new Promise((resolve) => context.signal.addEventListener('abort', resolve, { once: true }));
+      }
+      return { value: 'late', changes: { n: 9 } };
+    },
+  });
+  const wf = new WorkflowContext([]);
+  const events = new EventPublisher('cancel-step');
+  await assert.rejects(
+    () => invokeStep({
+      type: 'step',
+      identity: { path: '/work', scopes: [], name: 'work', index: 0 },
+      name: 'work',
+      executor: 'fake',
+      content: 'unused',
+      config: { executor: 'fake' },
+      static: false,
+      retry: { retries: 2 },
+      timeout: 5000,
+    }, { wf, events, registry, signal: controller.signal }),
+    (error) => error instanceof CancelledError,
+  );
+  assert.deepEqual(calls, [1]);
+  assert.equal(wf.getState('n'), undefined);
+
+  const timeoutCalls = [];
+  const timeoutRegistry = new ExecutorRegistry();
+  timeoutRegistry.register({
+    kind: 'fake',
+    validate() {},
+    async execute(_step, context) {
+      timeoutCalls.push(context.attempt);
+      if (context.attempt === 1) {
+        await new Promise((resolve, reject) => {
+          if (context.signal.aborted) {
+            reject(context.signal.reason ?? new TimeoutError());
+            return;
+          }
+          const timer = setTimeout(() => resolve('late'), 1000);
+          context.signal.addEventListener('abort', () => {
+            clearTimeout(timer);
+            reject(context.signal.reason ?? new TimeoutError());
+          }, { once: true });
+        });
+        return { value: 'late', changes: { n: 1 } };
+      }
+      return { value: 'ok', changes: { n: 2 } };
+    },
+  });
+  const timeoutWf = new WorkflowContext([]);
+  const value = await invokeStep({
+    type: 'step',
+    identity: { path: '/slow', scopes: [], name: 'slow', index: 0 },
+    name: 'slow',
+    executor: 'fake',
+    content: 'unused',
+    config: { executor: 'fake' },
+    static: false,
+    retry: { retries: 1 },
+    timeout: 50,
+  }, { wf: timeoutWf, events: new EventPublisher('timeout-step'), registry: timeoutRegistry });
+  assert.equal(value, 'ok');
+  assert.deepEqual(timeoutCalls, [1, 2]);
+  assert.equal(timeoutWf.getState('n'), 2);
+});
+
+test('goto, exit, scope, and input keep their previous behavior', async () => {
+  const { dir, file } = await writeWorkflow('control.xml', `<workflow>
+    <input name="label">"kept"</input>
+    <step name="inc" executor="code"><![CDATA[export default (wf) => { const n = (wf.getState("n") ?? 0) + 1; wf.setState("n", n); return n; }]]></step>
+    <goto target="/inc"><![CDATA[(wf.getState("n") ?? 0) < 2]]></goto>
+    <scope name="box">
+      <step name="keep" executor="code">export default (wf) => wf.input("label")</step>
+      <exit>true</exit>
+      <step name="skip" executor="code">export default () => { throw new Error("skipped") }</step>
+    </scope>
+    <step name="done" executor="code"><![CDATA[export default (wf) => [wf.getReturn("/inc"), wf.getReturn("/box/keep"), wf.getReturn("/box/skip") ?? "missing"].join(",")]]></step>
+  </workflow>`);
+  const run = invoke('exec', file, dir);
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stdout, '2,kept,missing\n');
+});
+
+test('build integrity and generated programs still run under Node.js', async () => {
+  const { dir, file } = await writeWorkflow('build.xml', `<workflow>
+    <step name="n" executor="code">export default () => 7</step>
+  </workflow>`);
+  const product = await buildWorkflowFile(file);
+  assert.equal(product.runtimeAbi, '4');
+  assert.equal(await executeBuiltProgram(product), 7);
+  const direct = spawnSync(process.execPath, [product.programPath], { encoding: 'utf8', cwd: dir, timeout: 20000 });
+  assert.equal(direct.status, 0, direct.stderr);
+  assert.equal(direct.stdout, '7\n');
+});
+
+async function fakeCli(mode) {
+  const dir = await mkdtemp(join(tmpdir(), 'orcell-step-cli-'));
+  const bin = join(dir, 'bin');
+  await mkdir(bin);
+  const script = join(bin, 'fake-cli.mjs');
+  const log = join(dir, 'log');
+  const tries = join(dir, 'tries');
+  await writeFile(script, `#!/usr/bin/env node
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+const args = process.argv.slice(2);
+appendFileSync(${JSON.stringify(log)}, args.map((arg) => JSON.stringify(arg)).join(' ') + '\\n');
+if (args[0] === 'status') {
+  process.stdout.write(JSON.stringify({ isAuthenticated: true }));
+  process.exit(0);
+}
+if (args.includes('--print')) {
+  const prompt = args.at(-1);
+  const mode = process.env.ORCELL_FAKE_MODE;
+  if (mode === 'hang-once') {
+    const n = Number(existsSync(${JSON.stringify(tries)}) ? readFileSync(${JSON.stringify(tries)}, 'utf8') : '0') + 1;
+    writeFileSync(${JSON.stringify(tries)}, String(n));
+    if (n < 2) {
+      setInterval(() => {}, 1000);
+    } else {
+      process.stdout.write(JSON.stringify({ type: 'result', is_error: false, result: 'cursor-ok' }));
+      process.exit(0);
+    }
+  } else {
+    let text = 'cursor-ok';
+    if (mode === 'json-retry') text = prompt.includes('previous reply was rejected') ? '{"decision":"yes"}' : 'Still thinking.';
+    if (mode === 'ready') text = 'not-json';
+    process.stdout.write(JSON.stringify({ type: 'result', is_error: false, result: text }));
+    process.exit(0);
+  }
+}
+`);
+  await chmod(script, 0o755);
+  await symlink(script, join(bin, 'agent'));
+  return {
+    dir,
+    env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, ORCELL_FAKE_MODE: mode },
+  };
+}

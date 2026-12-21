@@ -37,8 +37,8 @@ export class NodeExpressionEvaluator implements ExpressionEvaluator {
         attemptId: call?.attemptId,
         occurrence: call?.occurrence,
       },
-      timeoutMs: this.timeoutMs,
-    }, this.signal);
+      timeoutMs: call?.timeoutMs ?? this.timeoutMs,
+    }, call?.signal ?? this.signal);
     if (!response.ok) throw new Error(response.error?.message ?? "Expression failed");
     return response.result;
   }

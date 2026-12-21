@@ -26,7 +26,7 @@ test('code generator does not execute cells and emits a program without an inter
   const marker = join(dir, 'ran');
   const workflowPath = join(dir, 'flow.xml');
   await writeFile(workflowPath, `<workflow>
-    <code name="touch"><![CDATA[export default () => { process.getBuiltinModule('fs').writeFileSync(${JSON.stringify(marker)}, 'ran'); return 1; }]]></code>
+    <step name="touch" executor="code"><![CDATA[export default () => { process.getBuiltinModule('fs').writeFileSync(${JSON.stringify(marker)}, 'ran'); return 1; }]]></step>
   </workflow>`);
   const workflow = await loadWorkflow(workflowPath);
   const { environment, build } = await prepared(dir, workflow);
@@ -47,15 +47,15 @@ test('input priority, backward goto, and exit all keep the previous execution or
   const dir = await mkdtemp(join(tmpdir(), 'orcell-gen-order-'));
   const file = join(dir, 'order.xml');
   await writeFile(file, `<workflow>
-    <code name="inc"><![CDATA[export default (wf) => { const n = (wf.getState("n") ?? 0) + 1; wf.setState("n", n); return n; }]]></code>
+    <step name="inc" executor="code"><![CDATA[export default (wf) => { const n = (wf.getState("n") ?? 0) + 1; wf.setState("n", n); return n; }]]></step>
     <goto target="/inc"><![CDATA[(wf.getState("n") ?? 0) < 3]]></goto>
     <input name="label">"first"</input>
     <scope name="box">
-      <code name="keep"><![CDATA[export default (wf) => wf.input("label") + wf.getReturn("/inc")]]></code>
+      <step name="keep" executor="code"><![CDATA[export default (wf) => wf.input("label") + wf.getReturn("/inc")]]></step>
       <exit stop="all">true</exit>
-      <code name="skip">export default () => { throw new Error("inner") }</code>
+      <step name="skip" executor="code">export default () => { throw new Error("inner") }</step>
     </scope>
-    <code name="after">export default () => { throw new Error("after") }</code>
+    <step name="after" executor="code">export default () => { throw new Error("after") }</step>
   </workflow>`);
   const run = spawnSync(process.execPath, [cli, 'exec', file], { encoding: 'utf8', cwd: dir, timeout: 20000 });
   assert.equal(run.status, 0, run.stderr);
@@ -66,10 +66,7 @@ test('generated programs keep LLM prompt, model, retry, and output contract', as
   const dir = await mkdtemp(join(tmpdir(), 'orcell-gen-llm-'));
   const workflowPath = join(dir, 'llm.xml');
   await writeFile(workflowPath, `<workflow>
-    <llm name="ask" model="openai/gpt-4.1-mini" retry="2">
-      <prompt>hello {{ wf.getState("n") }}</prompt>
-      <output>{"type":"string"}</output>
-    </llm>
+    <step name="ask" executor="llm" config='{"model":"openai/gpt-4.1-mini"}' output='{"type":"string"}' retry="2">hello {{ wf.getState("n") }}</step>
   </workflow>`);
   const workflow = await loadWorkflow(workflowPath);
   const { environment, build } = await prepared(dir, workflow);
@@ -89,7 +86,7 @@ test('changing one cell does not reinstall the environment', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'orcell-gen-deps-'));
   const file = join(dir, 'deps.xml');
   await writeFile(file, `<workflow>
-    <code name="a">export default () => 1</code>
+    <step name="a" executor="code">export default () => 1</step>
   </workflow>`);
   const first = spawnSync(process.execPath, [cli, 'exec', file], { encoding: 'utf8', cwd: dir, timeout: 20000 });
   assert.equal(first.status, 0, first.stderr);
@@ -98,7 +95,7 @@ test('changing one cell does not reinstall the environment', async () => {
   const marker = join(envRoot, envName, 'package.json');
   const before = await stat(marker);
   await writeFile(file, `<workflow>
-    <code name="a">export default () => 2</code>
+    <step name="a" executor="code">export default () => 2</step>
   </workflow>`);
   const second = spawnSync(process.execPath, [cli, 'exec', file], { encoding: 'utf8', cwd: dir, timeout: 20000 });
   assert.equal(second.status, 0, second.stderr);
@@ -110,17 +107,17 @@ test('generated program preserves nested scopes, inputs, goto, and exit', async 
   const dir = await mkdtemp(join(tmpdir(), 'orcell-gen-flow-'));
   const file = join(dir, 'flow.xml');
   await writeFile(file, `<workflow>
-    <code name="before">export default () => 1</code>
+    <step name="before" executor="code">export default () => 1</step>
     <goto target="/box/inside">false</goto>
     <scope name="box">
-      <code name="inside"><![CDATA[export default (wf) => wf.input("label")]]></code>
+      <step name="inside" executor="code"><![CDATA[export default (wf) => wf.input("label")]]></step>
       <input name="label">"kept"</input>
       <exit>true</exit>
-      <code name="after-exit">export default () => { throw new Error("after") }</code>
+      <step name="after-exit" executor="code">export default () => { throw new Error("after") }</step>
     </scope>
     <goto target="/done">true</goto>
-    <code name="unused">export default () => { throw new Error("unused") }</code>
-    <code name="done"><![CDATA[export default (wf) => wf.getReturn("/box/inside")]]></code>
+    <step name="unused" executor="code">export default () => { throw new Error("unused") }</step>
+    <step name="done" executor="code"><![CDATA[export default (wf) => wf.getReturn("/box/inside")]]></step>
   </workflow>`);
   const run = spawnSync(process.execPath, [cli, 'exec', file], { encoding: 'utf8', cwd: dir, timeout: 20000 });
   assert.equal(run.status, 0, run.stderr);
@@ -131,8 +128,8 @@ test('an unchanged workflow reuses the generated program and a control-flow edit
   const dir = await mkdtemp(join(tmpdir(), 'orcell-gen-cache-'));
   const file = join(dir, 'flow.xml');
   await writeFile(file, `<workflow>
-    <code name="a">export default () => 1</code>
-    <code name="b">export default () => 2</code>
+    <step name="a" executor="code">export default () => 1</step>
+    <step name="b" executor="code">export default () => 2</step>
     <goto target="/a">false</goto>
   </workflow>`);
   const workflow = await loadWorkflow(file);
@@ -152,8 +149,8 @@ test('an unchanged workflow reuses the generated program and a control-flow edit
   const artifactPath = join(environment.path, 'artifacts', `${artifact}.mjs`);
   const before = (await stat(artifactPath)).mtimeMs;
   await writeFile(file, `<workflow>
-    <code name="a">export default () => 1</code>
-    <code name="b">export default () => 2</code>
+    <step name="a" executor="code">export default () => 1</step>
+    <step name="b" executor="code">export default () => 2</step>
     <goto target="/b">false</goto>
   </workflow>`);
   const edited = await loadWorkflow(file);
@@ -169,7 +166,7 @@ test('node can run the generated program after the workflow xml is removed', asy
   const dir = await mkdtemp(join(tmpdir(), 'orcell-gen-direct-'));
   const file = join(dir, 'args.xml');
   await writeFile(file, `<workflow>
-    <code name="show"><![CDATA[export default (wf) => wf.args().join(",") || "none"]]></code>
+    <step name="show" executor="code"><![CDATA[export default (wf) => wf.args().join(",") || "none"]]></step>
   </workflow>`);
   const first = spawnSync(process.execPath, [cli, 'exec', file, 'hello'], { encoding: 'utf8', cwd: dir, timeout: 20000 });
   assert.equal(first.status, 0, first.stderr);
@@ -188,7 +185,7 @@ test('program cache keeps source maps and separates local workflow bindings', as
   const dir = await mkdtemp(join(tmpdir(), 'orcell-gen-bind-'));
   const firstPath = join(dir, 'one.xml');
   const secondPath = join(dir, 'two.xml');
-  const xml = `<workflow><code name="a">export default () => 1</code></workflow>`;
+  const xml = `<workflow><step name="a" executor="code">export default () => 1</step></workflow>`;
   await writeFile(firstPath, xml);
   await writeFile(secondPath, xml);
   const firstWorkflow = await loadWorkflow(firstPath);
@@ -215,7 +212,7 @@ test('generated programs serialize special strings without changing data', async
   const dir = await mkdtemp(join(tmpdir(), 'orcell-gen-escape-'));
   const workflowPath = join(dir, 'escape.xml');
   await writeFile(workflowPath, `<workflow>
-    <code name="quote"><![CDATA[export default () => "a\\"b"]]></code>
+    <step name="quote" executor="code"><![CDATA[export default () => "a\\"b"]]></step>
   </workflow>`);
   const workflow = await loadWorkflow(workflowPath);
   workflow.nodes[0].content = 'export default () => "line\u2028sep"';
@@ -233,7 +230,7 @@ test('generated programs serialize special strings without changing data', async
 test('a valid program cache hit reuses stored source without regenerating or checking syntax', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'orcell-gen-hit-'));
   const file = join(dir, 'flow.xml');
-  await writeFile(file, `<workflow><code name="a">export default () => 1</code></workflow>`);
+  await writeFile(file, `<workflow><step name="a" executor="code">export default () => 1</step></workflow>`);
   const workflow = await loadWorkflow(file);
   const { environment, build } = await prepared(dir, workflow);
   const first = await loadOrGenerateProgram({

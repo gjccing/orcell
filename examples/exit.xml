@@ -2,13 +2,13 @@
 <workflow>
   <description static="true">A truthy exit ends box. The following cell still runs.</description>
   <scope name="box">
-    <code name="keep">export default () => "kept"</code>
+    <step name="keep" executor="code">export default () => "kept"</step>
     <exit>true</exit>
-    <code name="skip">export default () => { throw new Error("skipped") }</code>
+    <step name="skip" executor="code">export default () => { throw new Error("skipped") }</step>
   </scope>
-  <code name="show-result"><![CDATA[
+  <step name="show-result" executor="code"><![CDATA[
 export default function (wf) {
   return [wf.getReturn("/box/keep"), wf.getReturn("/box/skip") ?? "missing"].join(",");
 }
-  ]]></code>
+  ]]></step>
 </workflow>

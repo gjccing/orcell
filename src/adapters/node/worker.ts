@@ -2,7 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { delimiter, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { PreparedEnvironment } from "../../resources/types.js";
-import { CancelledError } from "../../runtime/errors.js";
+import { TimeoutError, abortError, throwIfAborted } from "../../runtime/errors.js";
 import type {
   InvocationIdentity,
   Worker,
@@ -88,7 +88,7 @@ export class NodeWorker implements Worker {
   async invoke(request: WorkerRequest, signal?: AbortSignal): Promise<WorkerResponse> {
     if (this.state !== "ready" || !this.child) throw new Error(`Worker is not ready (${this.state})`);
     if (this.current) throw new Error("Worker is already handling an invocation");
-    if (signal?.aborted) throw new CancelledError();
+    throwIfAborted(signal);
     this.state = "busy";
     this.identities.set(request.requestId, request.identity);
     return new Promise<WorkerResponse>((resolve, reject) => {
@@ -246,12 +246,12 @@ export class NodeWorker implements Worker {
   private async timeout(request: WorkerRequest): Promise<void> {
     if (!this.current || this.current.request.requestId !== request.requestId) return;
     const label = request.kind === "code" ? `Cell '${request.identity.name}'` : "Expression";
-    this.failAndClose(new Error(`${label} timed out after ${request.timeoutMs}ms`));
+    this.failAndClose(new TimeoutError(`${label} timed out after ${request.timeoutMs}ms`));
   }
 
   private async cancel(request: WorkerRequest): Promise<void> {
     if (!this.current || this.current.request.requestId !== request.requestId) return;
-    this.failAndClose(new CancelledError());
+    this.failAndClose(abortError(this.current.signal));
   }
 
   private failAndClose(error: Error): void {

@@ -43,7 +43,7 @@ export interface LlmExecutorConfig extends ExecutorConfig {
   reasoningEffort?: string;
 }
 
-/** Structured result expected from a step. XML `<output>` maps here as a JSON Schema. */
+/** Structured result expected from a step. XML `output` maps here as a JSON Schema. */
 export interface OutputContract {
   schema: unknown;
 }
@@ -63,6 +63,8 @@ export interface Step {
   config: ExecutorConfig;
   output?: OutputContract;
   retry?: RetryPolicy;
+  /** Per-attempt deadline in milliseconds. Omitted keeps the executor default. */
+  timeout?: number;
   /** Planner metadata. It does not change execution. */
   static: boolean;
 }

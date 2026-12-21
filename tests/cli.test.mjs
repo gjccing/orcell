@@ -38,7 +38,7 @@ function alive(pid) {
 test('validate does not prepare resources or write a run log', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'orcell-cli-validate-'));
   const file = join(dir, 'hello.xml');
-  await writeFile(file, `<workflow><code name="n">export default () => 1</code></workflow>`);
+  await writeFile(file, `<workflow><step name="n" executor="code">export default () => 1</step></workflow>`);
   const run = invoke(['validate', file], dir);
   assert.equal(run.status, 0, run.stderr);
   assert.match(run.stdout, /Valid XML\/XSD:/);
@@ -49,7 +49,7 @@ test('build writes only the program path to stdout and does not execute cells', 
   const dir = await mkdtemp(join(tmpdir(), 'orcell-cli-build-'));
   const marker = join(dir, 'ran');
   const file = join(dir, 'hello.xml');
-  await writeFile(file, `<workflow><code name="n"><![CDATA[export default () => { process.getBuiltinModule("fs").writeFileSync(${JSON.stringify(marker)}, "ran"); return 1; }]]></code></workflow>`);
+  await writeFile(file, `<workflow><step name="n" executor="code"><![CDATA[export default () => { process.getBuiltinModule("fs").writeFileSync(${JSON.stringify(marker)}, "ran"); return 1; }]]></step></workflow>`);
   const run = invoke(['build', file], dir);
   assert.equal(run.status, 0, run.stderr);
   const program = run.stdout.trim();
@@ -66,13 +66,13 @@ test('build writes only the program path to stdout and does not execute cells', 
 test('exec builds and executes, and alias run uses the latest source', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'orcell-cli-exec-'));
   const file = join(dir, 'hello.xml');
-  await writeFile(file, `<workflow><code name="n">export default () => 1</code></workflow>`);
+  await writeFile(file, `<workflow><step name="n" executor="code">export default () => 1</step></workflow>`);
   const first = invoke(['exec', file], dir);
   assert.equal(first.status, 0, first.stderr);
   assert.equal(first.stdout, '1\n');
   const alias = invoke(['alias', 'hello', file], dir);
   assert.equal(alias.status, 0, alias.stderr);
-  await writeFile(file, `<workflow><code name="n">export default () => 2</code></workflow>`);
+  await writeFile(file, `<workflow><step name="n" executor="code">export default () => 2</step></workflow>`);
   const ran = invoke(['run', 'hello'], dir);
   assert.equal(ran.status, 0, ran.stderr);
   assert.equal(ran.stdout, '2\n');
@@ -82,8 +82,8 @@ test('unchanged cells reuse artifacts and a valid program cache keeps its source
   const dir = await mkdtemp(join(tmpdir(), 'orcell-cli-cache-'));
   const file = join(dir, 'flow.xml');
   await writeFile(file, `<workflow>
-    <code name="a">export default () => 1</code>
-    <code name="b">export default () => 2</code>
+    <step name="a" executor="code">export default () => 1</step>
+    <step name="b" executor="code">export default () => 2</step>
   </workflow>`);
   const first = invoke(['build', file], dir);
   assert.equal(first.status, 0, first.stderr);
@@ -99,8 +99,8 @@ test('unchanged cells reuse artifacts and a valid program cache keeps its source
   assert.equal(second.stdout.trim(), program);
   assert.equal((await stat(program)).mtimeMs, beforeProgram.mtimeMs);
   await writeFile(file, `<workflow>
-    <code name="a">export default () => 1</code>
-    <code name="b">export default () => 3</code>
+    <step name="a" executor="code">export default () => 1</step>
+    <step name="b" executor="code">export default () => 3</step>
   </workflow>`);
   const edited = invoke(['build', file], dir);
   assert.equal(edited.status, 0, edited.stderr);
@@ -114,7 +114,7 @@ test('unchanged cells reuse artifacts and a valid program cache keeps its source
 test('generated javascript runs after the xml is removed and incompatible programs fail', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'orcell-cli-direct-'));
   const file = join(dir, 'hello.xml');
-  await writeFile(file, `<workflow><code name="n">export default () => 7</code></workflow>`);
+  await writeFile(file, `<workflow><step name="n" executor="code">export default () => 7</step></workflow>`);
   const built = invoke(['build', file], dir);
   assert.equal(built.status, 0, built.stderr);
   const program = built.stdout.trim();
@@ -133,9 +133,9 @@ test('public api can subscribe before the first event and status shows unrun nod
   const dir = await mkdtemp(join(tmpdir(), 'orcell-cli-api-'));
   const file = join(dir, 'flow.xml');
   await writeFile(file, `<workflow>
-    <code name="keep">export default () => 1</code>
+    <step name="keep" executor="code">export default () => 1</step>
     <exit>true</exit>
-    <code name="skip">export default () => 2</code>
+    <step name="skip" executor="code">export default () => 2</step>
   </workflow>`);
   const script = `
     import { buildWorkflowFile, executeBuiltProgram } from ${JSON.stringify(resolve('dist/app.js'))};
@@ -179,7 +179,7 @@ test('public api can subscribe before the first event and status shows unrun nod
 test('cancellation cleans the worker', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'orcell-cli-cancel-'));
   const file = join(dir, 'hang.xml');
-  await writeFile(file, `<workflow><code name="hang"><![CDATA[export default () => new Promise(() => { setInterval(() => {}, 1000); })]]></code></workflow>`);
+  await writeFile(file, `<workflow><step name="hang" executor="code"><![CDATA[export default () => new Promise(() => { setInterval(() => {}, 1000); })]]></step></workflow>`);
   const child = spawn(process.execPath, [cli, 'exec', file], { cwd: dir, stdio: 'ignore' });
   const started = Date.now();
   let pid;
@@ -203,7 +203,7 @@ test('direct execution verifies artifact presence, content hash, and environment
   const dir = await mkdtemp(join(tmpdir(), 'orcell-cli-artifact-'));
   const marker = join(dir, 'ran');
   const file = join(dir, 'hello.xml');
-  await writeFile(file, `<workflow><code name="n"><![CDATA[export default () => { process.getBuiltinModule("fs").writeFileSync(${JSON.stringify(marker)}, "ran"); return 7; }]]></code></workflow>`);
+  await writeFile(file, `<workflow><step name="n" executor="code"><![CDATA[export default () => { process.getBuiltinModule("fs").writeFileSync(${JSON.stringify(marker)}, "ran"); return 7; }]]></step></workflow>`);
   const built = invoke(['build', file], dir);
   assert.equal(built.status, 0, built.stderr);
   const program = built.stdout.trim();
@@ -246,7 +246,7 @@ test('concurrent alias processes keep every recorded name', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'orcell-cli-alias-race-'));
   const names = ['one', 'two', 'three', 'four'];
   for (const name of names) {
-    await writeFile(join(dir, `${name}.xml`), `<workflow><code name="n">export default () => "${name}"</code></workflow>`);
+    await writeFile(join(dir, `${name}.xml`), `<workflow><step name="n" executor="code">export default () => "${name}"</step></workflow>`);
   }
   await Promise.all(names.map((name) => new Promise((resolvePromise, reject) => {
     const child = spawn(process.execPath, [cli, 'alias', name, `${name}.xml`], { cwd: dir, stdio: 'ignore' });
@@ -264,7 +264,7 @@ test('concurrent alias processes keep every recorded name', async () => {
 test('runWorkflow composes build and execute', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'orcell-cli-runwf-'));
   const file = join(dir, 'hello.xml');
-  await writeFile(file, `<workflow><code name="n">export default () => 4</code></workflow>`);
+  await writeFile(file, `<workflow><step name="n" executor="code">export default () => 4</step></workflow>`);
   const script = `
     import { runWorkflow } from ${JSON.stringify(resolve('dist/app.js'))};
     const result = await runWorkflow(${JSON.stringify(file)});

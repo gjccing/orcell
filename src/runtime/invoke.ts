@@ -1,5 +1,14 @@
 import { cellReturnPath } from "./path.js";
-import { CancelledError, asError, isCancelled, isRetryable, throwIfAborted } from "./errors.js";
+import {
+  CancelledError,
+  DEFAULT_STEP_TIMEOUT_MS,
+  TimeoutError,
+  asError,
+  isCancelled,
+  isRetryable,
+  isTimeout,
+  throwIfAborted,
+} from "./errors.js";
 import { validateStepOutput } from "./output.js";
 import type { Executor, InvocationContext } from "./executor.js";
 import type { ExecutorRegistry } from "./registry.js";
@@ -16,6 +25,47 @@ export interface InvocationHost {
   registry: ExecutorRegistry;
   signal?: AbortSignal;
   current?: ActiveVisit;
+}
+
+interface AttemptDeadline {
+  signal: AbortSignal;
+  timeoutMs: number;
+  timedOut: () => boolean;
+  dispose: () => void;
+}
+
+function combineSignals(signals: AbortSignal[]): AbortSignal {
+  if (signals.length === 1) return signals[0];
+  return AbortSignal.any(signals);
+}
+
+/** One attempt deadline. Timeout and run cancellation stay distinct abort reasons. */
+function startAttemptDeadline(step: Step, runSignal?: AbortSignal): AttemptDeadline {
+  const timeoutMs = step.timeout ?? DEFAULT_STEP_TIMEOUT_MS;
+  const timeout = new AbortController();
+  const timer = setTimeout(() => {
+    timeout.abort(new TimeoutError(`Step '${step.name}' timed out after ${timeoutMs}ms`));
+  }, timeoutMs);
+  const signal = runSignal ? combineSignals([runSignal, timeout.signal]) : timeout.signal;
+  return {
+    signal,
+    timeoutMs,
+    timedOut: () => timeout.signal.aborted && !runSignal?.aborted,
+    dispose: () => {
+      clearTimeout(timer);
+    },
+  };
+}
+
+function attemptFailure(error: unknown, host: InvocationHost, deadline: AttemptDeadline): Error {
+  if (host.signal?.aborted) return new CancelledError();
+  if (deadline.timedOut() || isTimeout(error)) {
+    return error instanceof TimeoutError
+      ? error
+      : new TimeoutError(asError(error).message || `Step timed out after ${deadline.timeoutMs}ms`);
+  }
+  if (isCancelled(error)) return new CancelledError();
+  return asError(error);
 }
 
 async function defaultRetry(step: Step, events: EventPublisher, attempt: number, error: Error, context: InvocationContext): Promise<void> {
@@ -72,6 +122,7 @@ export async function invokeStep(step: Step, host: InvocationHost): Promise<unkn
   let previousError: Error | undefined;
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
     throwIfAborted(host.signal);
+    const deadline = startAttemptDeadline(step, host.signal);
     const attemptId = newAttemptId();
     const context: InvocationContext = {
       wf: host.wf,
@@ -79,7 +130,8 @@ export async function invokeStep(step: Step, host: InvocationHost): Promise<unkn
       scopes: step.identity.scopes,
       attempt,
       previousError,
-      signal: host.signal,
+      signal: deadline.signal,
+      timeoutMs: deadline.timeoutMs,
       nodeId,
       visitId,
       attemptId,
@@ -93,65 +145,73 @@ export async function invokeStep(step: Step, host: InvocationHost): Promise<unkn
     });
     let result;
     try {
-      result = await executor.execute(step, context);
+      try {
+        result = await executor.execute(step, context);
+        throwIfAborted(host.signal);
+        if (deadline.timedOut()) throw new TimeoutError(`Step '${step.name}' timed out after ${deadline.timeoutMs}ms`);
+      } catch (error) {
+        const failure = attemptFailure(error, host, deadline);
+        lastError = failure;
+        const cancelled = failure instanceof CancelledError;
+        await endAttempt(host, context, step.name, cancelled ? "cancelled" : "failed", lastError.message);
+        if (cancelled || attempt === attempts || !isRetryable(lastError)) throw lastError;
+        await reportRetry(executor, step, host.events, attempt, lastError, context);
+        previousError = lastError;
+        continue;
+      }
+      try {
+        validateStepOutput(step, result.value);
+      } catch (error) {
+        lastError = asError(error);
+        await endAttempt(host, context, step.name, "failed", lastError.message);
+        if (host.signal?.aborted) throw new CancelledError();
+        if (deadline.timedOut()) throw new TimeoutError(`Step '${step.name}' timed out after ${deadline.timeoutMs}ms`);
+        if (attempt === attempts) break;
+        await reportRetry(executor, step, host.events, attempt, lastError, context);
+        previousError = lastError;
+        continue;
+      }
       throwIfAborted(host.signal);
-    } catch (error) {
-      const cancelled = host.signal?.aborted || isCancelled(error);
-      lastError = cancelled ? new CancelledError() : asError(error);
-      await endAttempt(host, context, step.name, cancelled ? "cancelled" : "failed", lastError.message);
-      if (cancelled || attempt === attempts || !isRetryable(lastError)) throw lastError;
-      await reportRetry(executor, step, host.events, attempt, lastError, context);
-      previousError = lastError;
-      continue;
-    }
-    try {
-      validateStepOutput(step, result.value);
-    } catch (error) {
-      lastError = asError(error);
-      await endAttempt(host, context, step.name, "failed", lastError.message);
-      if (host.signal?.aborted) throw new CancelledError();
-      if (attempt === attempts) break;
-      await reportRetry(executor, step, host.events, attempt, lastError, context);
-      previousError = lastError;
-      continue;
-    }
-    throwIfAborted(host.signal);
-    host.wf.commit(result.changes ?? {}, step.identity.scopes);
-    await host.events.publish({
-      type: "state-committed",
-      nodeId,
-      visitId,
-      attemptId,
-      payload: {
-        cell: step.name,
-        scope: loggedScope(step.identity.scopes),
-        changes: result.changes ?? {},
-      },
-    });
-    for (const operation of result.operations ?? []) {
+      if (deadline.timedOut()) throw new TimeoutError(`Step '${step.name}' timed out after ${deadline.timeoutMs}ms`);
+      host.wf.commit(result.changes ?? {}, step.identity.scopes);
       await host.events.publish({
-        type: "context",
+        type: "state-committed",
         nodeId,
         visitId,
         attemptId,
-        payload: { cell: step.name, ...operation },
+        payload: {
+          cell: step.name,
+          scope: loggedScope(step.identity.scopes),
+          changes: result.changes ?? {},
+        },
       });
+      for (const operation of result.operations ?? []) {
+        await host.events.publish({
+          type: "context",
+          nodeId,
+          visitId,
+          attemptId,
+          payload: { cell: step.name, ...operation },
+        });
+      }
+      const address = cellReturnPath(step.identity.scopes, step.name);
+      host.wf.recordReturn(address, result.value);
+      await host.events.publish({
+        type: "return",
+        nodeId,
+        visitId,
+        attemptId,
+        payload: {
+          cell: step.name,
+          scope: loggedScope(step.identity.scopes),
+          value: result.value,
+        },
+      });
+      await endAttempt(host, context, step.name, "succeeded");
+      return result.value;
+    } finally {
+      deadline.dispose();
     }
-    const address = cellReturnPath(step.identity.scopes, step.name);
-    host.wf.recordReturn(address, result.value);
-    await host.events.publish({
-      type: "return",
-      nodeId,
-      visitId,
-      attemptId,
-      payload: {
-        cell: step.name,
-        scope: loggedScope(step.identity.scopes),
-        value: result.value,
-      },
-    });
-    await endAttempt(host, context, step.name, "succeeded");
-    return result.value;
   }
   throw lastError ?? new Error(`Step '${step.name}' failed`);
 }

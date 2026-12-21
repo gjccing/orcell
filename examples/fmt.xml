@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <workflow env="javascript" dependencies='{"prettier":"3.10.3"}'>
   <description static="true">Rewrites the workflow file named by wf.arg(0). A relative path is resolved from the directory where orcell was started. Code, JSON, and prose wrap to the width left by their tag. Expressions stay on one line.</description>
-  <code name="fmt"><![CDATA[
+  <step name="fmt" executor="code"><![CDATA[
     import { readFile, writeFile } from "node:fs/promises";
     import { existsSync } from "node:fs";
     import { isAbsolute, resolve } from "node:path";
@@ -13,19 +13,7 @@
     const CDATA_END = "]" + "]>";
     const ATTR_ORDER = {
       workflow: ["env", "dependencies"],
-      code: ["name", "static"],
-      llm: [
-        "name",
-        "model",
-        "key",
-        "temperature",
-        "max-output-tokens",
-        "reasoning-effort",
-        "retry",
-        "static",
-      ],
-      prompt: ["static"],
-      output: ["static"],
+      step: ["name", "executor", "config", "output", "retry", "timeout", "static"],
       description: ["static"],
       scope: ["name"],
       goto: ["target"],
@@ -375,9 +363,7 @@
 
       const head = tagHead(element.name, attrs, depth, ">");
       const textual =
-        element.name === "code" ||
-        element.name === "prompt" ||
-        element.name === "output" ||
+        element.name === "step" ||
         element.name === "description" ||
         element.name === "goto" ||
         element.name === "exit" ||
@@ -497,7 +483,7 @@
         source,
         parser,
         { printWidth: columnWidth(depth) },
-        `<code name="${name}">`,
+        `<step name="${name}" executor="code">`,
       );
       replaceText(element, formatted.replace(/\s+$/, ""));
     }
@@ -563,20 +549,15 @@
       replaceText(element, wrapProse(source, columnWidth(depth)));
     }
 
-    async function formatOutputElement(element, depth) {
-      const source = executableText(element).trim();
-      if (!source) return;
-      try {
-        const formatted = await prettier.format(source, {
-          parser: "json",
-          tabWidth: 2,
-          printWidth: columnWidth(depth),
-        });
-        replaceText(element, formatted.replace(/\s+$/, ""));
-      } catch {
-        const json = prettyJson(source);
-        if (json) replaceText(element, json);
-      }
+    function formatJsonAttr(element, name) {
+      const value = attr(element, name);
+      if (!value) return;
+      const json = prettyJson(value);
+      if (!json) return;
+      const compact = JSON.stringify(JSON.parse(value));
+      element.attrs = element.attrs.map(([key, current]) =>
+        key === name ? [key, compact] : [key, current],
+      );
     }
 
     async function formatPrompt(element, parser, depth) {
@@ -588,7 +569,7 @@
         for (const match of source.matchAll(pattern)) {
           const index = match.index ?? 0;
           result += source.slice(last, index);
-          result += `{{ ${await formatExpression(match[1], parser, "<prompt>")} }}`;
+          result += `{{ ${await formatExpression(match[1], parser, "<step>")} }}`;
           last = index + match[0].length;
         }
         source = result + source.slice(last);
@@ -598,18 +579,18 @@
     }
 
     async function formatTree(element, parser, depth) {
-      if (element.name === "code")
-        await formatCodeElement(element, parser, depth);
-      else if (
+      if (element.name === "step") {
+        formatJsonAttr(element, "config");
+        formatJsonAttr(element, "output");
+        if (attr(element, "executor") === "code")
+          await formatCodeElement(element, parser, depth);
+        else await formatPrompt(element, parser, depth);
+      } else if (
         element.name === "goto" ||
         element.name === "exit" ||
         element.name === "input"
       )
         await formatExpressionElement(element, parser);
-      else if (element.name === "prompt")
-        await formatPrompt(element, parser, depth);
-      else if (element.name === "output")
-        await formatOutputElement(element, depth);
       else if (element.name === "description" || element.name === "comment-end")
         formatProseElement(element, depth);
       for (const child of element.children) {
@@ -648,5 +629,5 @@
       const formatted = await formatWorkflow(await readFile(path, "utf8"));
       await writeFile(path, formatted);
     }
-  ]]></code>
+  ]]></step>
 </workflow>

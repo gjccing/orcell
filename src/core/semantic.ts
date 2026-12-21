@@ -16,12 +16,10 @@ function singleLine(kind: string, noun: string, text: string): void {
 }
 
 function assertStep(step: Step): void {
-  segmentName(step.executor, step.name);
+  segmentName("step", step.name);
+  if (!step.executor) throw new Error(`Step '${step.name}' requires an executor`);
   if (step.config.executor !== step.executor) {
     throw new Error(`Step '${step.name}' executor '${step.executor}' does not match its configuration`);
-  }
-  if (step.executor === "llm" && !("model" in step.config && typeof step.config.model === "string" && step.config.model)) {
-    throw new Error(`<llm name="${step.name}"> requires @model`);
   }
 }
 

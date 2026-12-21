@@ -1,12 +1,13 @@
 import { XmlCData, XmlElement, XmlText } from "libxml2-wasm";
 import { cellReturnPath } from "../runtime/path.js";
 import { validateWorkflowSemantics } from "../core/semantic.js";
+import { validateWorkflowContracts } from "../executors/validate.js";
 import type {
   DescriptionNode,
+  ExecutorConfig,
   ExitNode,
   GotoNode,
   InputNode,
-  LlmExecutorConfig,
   NodeIdentity,
   Scope,
   SourceLocation,
@@ -22,13 +23,6 @@ function textWithoutAnnotations(element: XmlElement): string {
     if (node instanceof XmlText || node instanceof XmlCData) text += node.content;
   }
   return text;
-}
-
-function child(element: XmlElement, name: string): XmlElement | undefined {
-  for (let node = element.firstChild; node; node = node.next) {
-    if (node instanceof XmlElement && node.name === name) return node;
-  }
-  return undefined;
 }
 
 function required(element: XmlElement, name: string): string {
@@ -74,44 +68,63 @@ function singleLine(node: XmlElement, noun: string): string {
   return text;
 }
 
+function parseJson(raw: string, label: string): unknown {
+  try {
+    return JSON.parse(raw) as unknown;
+  } catch {
+    throw new Error(`${label} is not valid JSON`);
+  }
+}
+
+function parseJsonObject(raw: string, label: string): Record<string, unknown> {
+  const parsed = parseJson(raw, label);
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`${label} must be a JSON object`);
+  }
+  return parsed as Record<string, unknown>;
+}
+
+function positiveInteger(element: XmlElement, name: string): number | undefined {
+  const raw = optional(element, name)?.trim();
+  if (raw === undefined) return undefined;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value <= 0) {
+    throw new Error(`<${element.name}> @${name} must be a positive integer`);
+  }
+  return value;
+}
+
+function assertStepChildren(element: XmlElement): void {
+  for (let node = element.firstChild; node; node = node.next) {
+    if (!(node instanceof XmlElement)) continue;
+    if (node.name === "comment-start" || node.name === "comment-end") continue;
+    throw new Error(`<step> cannot contain <${node.name}>`);
+  }
+}
+
 function parseStep(element: XmlElement, scopes: readonly string[], index: number): Step {
   const name = required(element, "name");
-  if (element.name === "code") {
-    return {
-      type: "step",
-      identity: identity(scopes, index, element, name),
-      name,
-      executor: "code",
-      content: textWithoutAnnotations(element),
-      config: { executor: "code" },
-      static: flag(element, "static"),
-    };
+  const executor = required(element, "executor");
+  assertStepChildren(element);
+  const rawConfig = optional(element, "config");
+  const parsedConfig = rawConfig === undefined ? {} : parseJsonObject(rawConfig, `<step name="${name}"> @config`);
+  if ("executor" in parsedConfig) {
+    throw new Error(`<step name="${name}"> @config cannot set executor`);
   }
-  const prompt = child(element, "prompt");
-  if (!prompt) throw new Error(`<llm name="${name}"> requires <prompt>`);
-  const output = child(element, "output");
-  const maxOutputTokens = optional(element, "max-output-tokens");
-  const temperature = optional(element, "temperature");
-  const retry = optional(element, "retry");
-  const key = optional(element, "key");
-  const reasoningEffort = optional(element, "reasoning-effort");
-  const config: LlmExecutorConfig = {
-    executor: "llm",
-    model: required(element, "model"),
-    ...(key !== undefined ? { key } : {}),
-    ...(maxOutputTokens !== undefined ? { maxOutputTokens: Number(maxOutputTokens) } : {}),
-    ...(temperature !== undefined ? { temperature: Number(temperature) } : {}),
-    ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
-  };
+  const config = { executor, ...parsedConfig } as ExecutorConfig;
+  const rawOutput = optional(element, "output");
+  const retry = positiveInteger(element, "retry");
+  const timeout = positiveInteger(element, "timeout");
   return {
     type: "step",
     identity: identity(scopes, index, element, name),
     name,
-    executor: "llm",
-    content: textWithoutAnnotations(prompt),
+    executor,
+    content: textWithoutAnnotations(element),
     config,
-    ...(output ? { output: { schema: JSON.parse(textWithoutAnnotations(output)) as unknown } } : {}),
-    ...(retry !== undefined ? { retry: { retries: Number(retry) } } : {}),
+    ...(rawOutput !== undefined ? { output: { schema: parseJson(rawOutput, `<step name="${name}"> @output`) } } : {}),
+    ...(retry !== undefined ? { retry: { retries: retry } } : {}),
+    ...(timeout !== undefined ? { timeout } : {}),
     static: flag(element, "static"),
   };
 }
@@ -176,7 +189,7 @@ function parseNodes(root: XmlElement, scopes: readonly string[]): WorkflowNode[]
       nodes.push(exit);
       continue;
     }
-    if (node.name !== "code" && node.name !== "llm") {
+    if (node.name !== "step") {
       throw new Error(`Unsupported element <${node.name}> in <${root.name}>`);
     }
     nodes.push(parseStep(node, scopes, index));
@@ -225,6 +238,7 @@ export async function loadWorkflow(path: string): Promise<Workflow> {
   try {
     const workflow = parseWorkflow(document.root);
     validateWorkflowSemantics(workflow);
+    validateWorkflowContracts(workflow);
     return workflow;
   } finally {
     document.dispose();

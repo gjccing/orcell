@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { newWorkerId } from "../events/identity.js";
 import type { EventPublisher } from "../events/publisher.js";
-import { CancelledError, throwIfAborted } from "../runtime/errors.js";
+import { abortError, throwIfAborted } from "../runtime/errors.js";
 import type { Worker, WorkerRequest, WorkerResponse, WorkerState } from "./types.js";
 import { WORKER_PROTOCOL_VERSION } from "./types.js";
 
@@ -60,8 +60,9 @@ export class WorkerManager {
       return response;
     } catch (error) {
       if (signal?.aborted) {
-        await this.retire(live, "Run cancelled");
-        throw new CancelledError();
+        const failure = abortError(signal);
+        await this.retire(live, failure.message);
+        throw failure;
       }
       if (live.worker.state !== "ready") {
         await this.retire(live, error instanceof Error ? error.message : String(error));

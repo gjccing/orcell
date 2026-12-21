@@ -7,6 +7,8 @@ export interface ExpressionCall {
   visitId?: string;
   attemptId?: string;
   occurrence?: number;
+  signal?: AbortSignal;
+  timeoutMs?: number;
 }
 
 /** Language- and environment-neutral invocation data. Executors keep their own runtime. */
@@ -17,6 +19,7 @@ export interface InvocationContext {
   attempt: number;
   previousError?: Error;
   signal?: AbortSignal;
+  timeoutMs?: number;
   nodeId?: string;
   visitId?: string;
   attemptId?: string;

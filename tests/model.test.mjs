@@ -27,14 +27,11 @@ function findNode(nodes, predicate) {
 test('parser keeps nested scopes and maps code and llm to one step model', async () => {
   const file = await writeWorkflow('nested.xml', `<workflow env="typescript" dependencies='{"left-pad":"1.3.0"}'>
     <description static="true">Root note.</description>
-    <code name="root" static="true">export default () => 1</code>
+    <step name="root" static="true" executor="code">export default () => 1</step>
     <scope name="outer">
-      <llm name="ask" model="openai/gpt-4.1-mini" key="env:AI_GATEWAY_API_KEY" temperature="0.2" max-output-tokens="128" reasoning-effort="low" retry="2">
-        <prompt>Judge {{ wf.getReturn("/root") }}</prompt>
-        <output>{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}</output>
-      </llm>
+      <step name="ask" executor="llm" config='{"model":"openai/gpt-4.1-mini","key":"env:AI_GATEWAY_API_KEY","maxOutputTokens":128,"temperature":0.2,"reasoningEffort":"low"}' output='{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}' retry="2">Judge {{ wf.getReturn("/root") }}</step>
       <scope name="inner">
-        <code name="deep">export default () => 3</code>
+        <step name="deep" executor="code">export default () => 3</step>
       </scope>
     </scope>
   </workflow>`);
@@ -103,10 +100,10 @@ test('parser keeps input, goto, and exit as independent nodes', async () => {
     <scope name="box">
       <input name="inside">1</input>
       <exit stop="all">false</exit>
-      <code name="keep">export default () => 1</code>
+      <step name="keep" executor="code">export default () => 1</step>
     </scope>
     <exit>true</exit>
-    <code name="after">export default () => 2</code>
+    <step name="after" executor="code">export default () => 2</step>
   </workflow>`);
   const workflow = await loadWorkflow(file);
   assert.deepEqual(workflow.nodes.map((node) => node.type), ['input', 'goto', 'scope', 'exit', 'step']);
@@ -130,11 +127,8 @@ test('parser keeps input, goto, and exit as independent nodes', async () => {
 test('comment markers and CDATA stay out of execution content', async () => {
   const file = await writeWorkflow('annotated.xml', `<workflow>
     <comment-start id="root"/>
-    <code name="show"><comment-start id="code"/><![CDATA[export default () => 2;]]><comment-end id="code">not code {{</comment-end></code>
-    <llm name="ask" model="cursor">
-      <prompt><comment-start id="prompt"/>Keep <![CDATA[{{ wf.getReturn("/show") < 3 }}]]><comment-end id="prompt">not prompt</comment-end></prompt>
-      <output><![CDATA[{"type":"string"}]]></output>
-    </llm>
+    <step name="show" executor="code"><comment-start id="code"/><![CDATA[export default () => 2;]]><comment-end id="code">not code {{</comment-end></step>
+    <step name="ask" executor="llm" config='{"model":"cursor"}' output='{"type":"string"}'><comment-start id="prompt"/>Keep <![CDATA[{{ wf.getReturn("/show") < 3 }}]]><comment-end id="prompt">not prompt</comment-end></step>
     <input name="label"><comment-start id="in"/>"kept"<comment-end id="in">not expression</comment-end></input>
     <goto target="/show"><comment-start id="go"/>false<comment-end id="go">stay</comment-end></goto>
     <exit><comment-start id="stop"/>false<comment-end id="stop">continue</comment-end></exit>
@@ -160,9 +154,9 @@ test('comment markers and CDATA stay out of execution content', async () => {
 
 test('node identity is stable and follows scope paths', async () => {
   const xml = `<workflow>
-    <code name="root">export default () => 1</code>
+    <step name="root" executor="code">export default () => 1</step>
     <scope name="box">
-      <code name="inside">export default () => 2</code>
+      <step name="inside" executor="code">export default () => 2</step>
     </scope>
   </workflow>`;
   const file = await writeWorkflow('identity.xml', xml);
@@ -177,19 +171,19 @@ test('node identity is stable and follows scope paths', async () => {
 });
 
 test('semantic validation rejects names, nested goto, and missing targets', async () => {
-  const slash = await writeWorkflow('slash.xml', `<workflow><code name="a/b">export default () => 1</code></workflow>`);
+  const slash = await writeWorkflow('slash.xml', `<workflow><step name="a/b" executor="code">export default () => 1</step></workflow>`);
   await assert.rejects(() => validateWorkflow(slash), /not a valid path segment/);
 
-  const missing = await writeWorkflow('missing.xml', `<workflow><code name="a">export default () => 1</code><goto target="/missing">true</goto></workflow>`);
+  const missing = await writeWorkflow('missing.xml', `<workflow><step name="a" executor="code">export default () => 1</step><goto target="/missing">true</goto></workflow>`);
   await assert.rejects(() => validateWorkflow(missing), /Goto target '\/missing' was not found/);
 
   const nestedGoto = await writeWorkflow('nested-goto.xml', `<workflow>
-    <code name="read">export default () => 1</code>
+    <step name="read" executor="code">export default () => 1</step>
     <scope name="loop"><goto target="read">true</goto></scope>
   </workflow>`);
   await assert.rejects(() => validateWorkflow(nestedGoto));
 
-  const workflow = await loadWorkflow(await writeWorkflow('ok.xml', `<workflow><code name="a">export default () => 1</code></workflow>`));
+  const workflow = await loadWorkflow(await writeWorkflow('ok.xml', `<workflow><step name="a" executor="code">export default () => 1</step></workflow>`));
   workflow.nodes[0].identity.path = '/wrong';
   assert.throws(() => validateWorkflowSemantics(workflow), /identity path/);
 });

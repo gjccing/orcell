@@ -1,11 +1,12 @@
-import type { ExecutorConfig, LlmExecutorConfig, Step } from "../core/types.js";
+import type { LlmExecutorConfig, Step } from "../core/types.js";
 import { interpolatePrompt } from "../runtime/expressions.js";
-import { CancelledError, ExecutorError, throwIfAborted } from "../runtime/errors.js";
+import { ExecutorError, abortError, throwIfAborted } from "../runtime/errors.js";
 import type { Executor, ExpressionEvaluator, InvocationContext, InvocationResult } from "../runtime/executor.js";
 import type { EventPublisher } from "../events/publisher.js";
 import { parseLlmModel } from "../runners/llm-model.js";
 import { runSubscriptionCli } from "../runners/subscription-cli.js";
 import { tokenUsageFromGateway, type TokenUsage } from "../runners/token-usage.js";
+import { validateLlmStep } from "./validate.js";
 
 function extractJsonValue(text: string): string | undefined {
   const start = text.search(/[{[]/);
@@ -56,15 +57,8 @@ interface LlmText {
   usage?: TokenUsage;
 }
 
-function isLlmConfig(config: ExecutorConfig): config is LlmExecutorConfig {
-  return config.executor === "llm" && "model" in config && typeof config.model === "string";
-}
-
 function llmConfig(step: Step): LlmExecutorConfig {
-  if (step.executor !== "llm" || !isLlmConfig(step.config)) {
-    throw new Error(`Step '${step.name}' is not an LLM executor`);
-  }
-  return step.config;
+  return validateLlmStep(step);
 }
 
 function retryNote(step: Step, previousError: Error | undefined): string {
@@ -97,13 +91,11 @@ async function runGateway(step: Step, context: InvocationContext, prompt: string
   if (config.temperature !== undefined) payload.temperature = config.temperature;
   if (config.reasoningEffort !== undefined) payload.reasoning_effort = config.reasoningEffort;
 
-  const timeout = AbortSignal.timeout(120_000);
-  const signal = context.signal ? AbortSignal.any([timeout, context.signal]) : timeout;
   const response = await fetch("https://ai-gateway.vercel.sh/v1/chat/completions", {
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
     body: JSON.stringify(payload),
-    signal,
+    signal: context.signal,
   });
   if (!response.ok) throw new Error(`AI Gateway returned HTTP ${response.status}: ${(await response.text()).slice(0, 500)}`);
   const body = await response.json() as { choices?: { message?: { content?: string } }[]; usage?: unknown };
@@ -119,8 +111,7 @@ export class LlmExecutor implements Executor {
   constructor(private readonly expressions: ExpressionEvaluator) {}
 
   validate(step: Step): void {
-    const config = llmConfig(step);
-    if (!config.model) throw new Error(`<llm name="${step.name}"> requires @model`);
+    validateLlmStep(step);
   }
 
   async execute(step: Step, context: InvocationContext): Promise<InvocationResult> {
@@ -133,9 +124,11 @@ export class LlmExecutor implements Executor {
         nodeId: context.nodeId,
         visitId: context.visitId,
         attemptId: context.attemptId,
+        signal: context.signal,
+        timeoutMs: context.timeoutMs,
       });
     } catch (error) {
-      if (context.signal?.aborted) throw new CancelledError();
+      if (context.signal?.aborted) throw abortError(context.signal);
       throw new ExecutorError(error instanceof Error ? error.message : String(error), false);
     }
     const target = parseLlmModel(config.model);
@@ -143,10 +136,10 @@ export class LlmExecutor implements Executor {
     let completion: LlmText;
     try {
       completion = target.kind === "cli"
-        ? await runSubscriptionCli(target.cli, target.model, prompt + note, step.output?.schema, context.signal)
+        ? await runSubscriptionCli(target.cli, target.model, prompt + note, step.output?.schema, context.signal, context.timeoutMs)
         : await runGateway(step, context, prompt + note);
     } catch (error) {
-      if (context.signal?.aborted) throw new CancelledError();
+      if (context.signal?.aborted) throw abortError(context.signal);
       if (isNonRetryable(error)) {
         throw error instanceof ExecutorError ? error : new ExecutorError(error instanceof Error ? error.message : String(error), false);
       }
