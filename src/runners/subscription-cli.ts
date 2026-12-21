@@ -14,9 +14,66 @@ export interface SubscriptionResult {
 const CLI_TIMEOUT_MS = 120_000;
 const TERMINATE_GRACE_MS = 2_000;
 const FORCE_WAIT_MS = 2_000;
+const UNIX = process.platform !== "win32";
 
 function childRunning(child: ChildProcess): boolean {
   return child.exitCode === null && child.signalCode === null;
+}
+
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function groupAlive(pid: number): boolean {
+  try {
+    process.kill(-pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function stdioHeld(child: ChildProcess): boolean {
+  return [child.stdout, child.stderr].some((stream) => Boolean(stream && !stream.destroyed && !stream.readableEnded));
+}
+
+function treeAlive(child: ChildProcess, grouped: boolean): boolean {
+  if (childRunning(child)) return true;
+  if (!child.pid) return false;
+  if (grouped && UNIX) return groupAlive(child.pid);
+  if (!UNIX) return processAlive(child.pid);
+  return false;
+}
+
+function killTree(child: ChildProcess, grouped: boolean, force: boolean): void {
+  const pid = child.pid;
+  if (!pid) return;
+  if (!UNIX) {
+    const args = force ? ["/pid", String(pid), "/T", "/F"] : ["/pid", String(pid), "/T"];
+    try {
+      spawn("taskkill", args, { stdio: "ignore", windowsHide: true });
+    } catch { /* taskkill may be unavailable; the wait limit still applies. */ }
+    return;
+  }
+  const signal = force ? "SIGKILL" : "SIGTERM";
+  if (grouped) {
+    try {
+      process.kill(-pid, signal);
+      return;
+    } catch { /* The process group may already be gone. */ }
+  }
+  try { child.kill(signal); } catch { /* The process may already be gone. */ }
+}
+
+function releaseStdio(child: ChildProcess): void {
+  child.stdin?.destroy();
+  child.stdout?.destroy();
+  child.stderr?.destroy();
 }
 
 const CLIS: Record<SubscriptionCli, { bin: string; label: string; status: string[]; login: string[]; loginCommand: string }> = {
@@ -48,7 +105,12 @@ function runCommand(command: string, args: string[], options: { input?: string; 
       reject(abortError(options.signal));
       return;
     }
-    const child = spawn(command, args, { stdio: options.inherit ? "inherit" : ["pipe", "pipe", "pipe"] });
+    const grouped = UNIX && !options.inherit;
+    const child = spawn(command, args, {
+      stdio: options.inherit ? "inherit" : ["pipe", "pipe", "pipe"],
+      detached: grouped,
+      windowsHide: true,
+    });
     let stdout = "";
     let stderr = "";
     const onStdout = (chunk: string) => { stdout += chunk; };
@@ -64,6 +126,7 @@ function runCommand(command: string, args: string[], options: { input?: string; 
       child.stdout?.off("data", onStdout);
       child.stderr?.off("data", onStderr);
     };
+    const unterminated = () => childRunning(child) || treeAlive(child, grouped) || stdioHeld(child);
     const stop = (error: Error) => {
       if (stopping || settled) return;
       stopping = error;
@@ -71,15 +134,20 @@ function runCommand(command: string, args: string[], options: { input?: string; 
         clearTimeout(timer);
         timer = undefined;
       }
-      try { child.kill("SIGTERM"); } catch { /* The process may already be gone. */ }
+      killTree(child, grouped, false);
       graceTimer = setTimeout(() => {
-        if (childRunning(child)) {
-          try { child.kill("SIGKILL"); } catch { /* The process may already be gone. */ }
-        }
+        if (settled) return;
+        if (unterminated()) killTree(child, grouped, true);
         forceTimer = setTimeout(() => {
-          if (settled || !childRunning(child)) return;
+          if (settled) return;
+          const stuck = unterminated();
+          releaseStdio(child);
           cleanup();
-          finish(() => reject(new ExecutorError(`${command} did not terminate after SIGTERM and SIGKILL`, false)));
+          if (stuck) {
+            finish(() => reject(new ExecutorError(`${command} did not terminate after SIGTERM and SIGKILL`, false)));
+            return;
+          }
+          finish(() => reject(stopping ?? error));
         }, FORCE_WAIT_MS);
       }, TERMINATE_GRACE_MS);
     };

@@ -122,8 +122,11 @@ export class LlmExecutor implements Executor {
         timeoutMs: context.timeoutMs,
       });
     } catch (error) {
+      if (error instanceof ExecutorError) throw error;
       if (context.signal?.aborted) throw abortError(context.signal);
-      throw new ExecutorError(error instanceof Error ? error.message : String(error), false);
+      const wrapped = new ExecutorError(error instanceof Error ? error.message : String(error), false);
+      if (error instanceof Error) wrapped.cause = error;
+      throw wrapped;
     }
     const target = parseLlmModel(config.model);
     let completion: LlmText;

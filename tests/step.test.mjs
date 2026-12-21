@@ -19,7 +19,8 @@ import { invokeStep } from '../dist/runtime/invoke.js';
 import { ExecutorRegistry } from '../dist/runtime/registry.js';
 import { WorkflowContext } from '../dist/runtime/context.js';
 import { EventPublisher } from '../dist/events/publisher.js';
-import { CancelledError, DEFAULT_STEP_TIMEOUT_MS, TimeoutError } from '../dist/runtime/errors.js';
+import { CancelledError, DEFAULT_STEP_TIMEOUT_MS, ExecutorError, TimeoutError } from '../dist/runtime/errors.js';
+import { LlmExecutor } from '../dist/executors/llm.js';
 import { buildWorkflowFile, executeBuiltProgram } from '../dist/app.js';
 
 const cli = resolve('dist/cli.js');
@@ -313,6 +314,136 @@ test('a subscription CLI that ignores SIGTERM is force-killed and does not hang 
   assert.equal(alive(pid), false);
 });
 
+async function leftoverPid(dir) {
+  try {
+    return Number(await readFile(join(dir, 'pid'), 'utf8'));
+  } catch {
+    return undefined;
+  }
+}
+
+function killPid(pid) {
+  if (!pid) return;
+  try { process.kill(pid, 'SIGKILL'); } catch { /* The leftover process may already be gone. */ }
+}
+
+test('a CLI parent that exits while a child holds stdout still times out and kills the leftover process', async () => {
+  const fake = await fakeCli('leftover-stdout');
+  const llm = join(fake.dir, 'llm.xml');
+  await writeFile(llm, `<workflow><step name="ask" executor="llm" config='{"model":"cursor"}' timeout="2000" retry="1">hello</step></workflow>`);
+  const started = Date.now();
+  let pid;
+  try {
+    const llmRun = spawnSync(process.execPath, [cli, 'exec', llm], { encoding: 'utf8', timeout: 20000, cwd: fake.dir, env: fake.env });
+    const elapsed = Date.now() - started;
+    pid = await leftoverPid(fake.dir);
+    assert.equal(llmRun.error, undefined, llmRun.error?.message);
+    assert.notEqual(llmRun.status, 0, llmRun.stderr);
+    assert.match(llmRun.stderr, /timed out after 2000ms/);
+    assert.match(llmRun.stderr, /retry 1/);
+    assert.ok(elapsed < 16000, `elapsed ${elapsed}ms: ${llmRun.stderr}`);
+    assert.ok(pid > 0);
+    assert.equal(alive(pid), false);
+  } finally {
+    killPid(pid ?? await leftoverPid(fake.dir));
+  }
+});
+
+test('a CLI parent that exits while a child holds stderr still times out within the cleanup bound', async () => {
+  const fake = await fakeCli('leftover-stderr');
+  const llm = join(fake.dir, 'llm.xml');
+  await writeFile(llm, `<workflow><step name="ask" executor="llm" config='{"model":"cursor"}' timeout="2000">hello</step></workflow>`);
+  const started = Date.now();
+  let pid;
+  try {
+    const llmRun = spawnSync(process.execPath, [cli, 'exec', llm], { encoding: 'utf8', timeout: 15000, cwd: fake.dir, env: fake.env });
+    const elapsed = Date.now() - started;
+    pid = await leftoverPid(fake.dir);
+    assert.equal(llmRun.error, undefined, llmRun.error?.message);
+    assert.notEqual(llmRun.status, 0, llmRun.stderr);
+    assert.match(llmRun.stderr, /timed out after 2000ms/);
+    assert.ok(elapsed < 12000, `elapsed ${elapsed}ms: ${llmRun.stderr}`);
+    assert.ok(pid > 0);
+    assert.equal(alive(pid), false);
+  } finally {
+    killPid(pid ?? await leftoverPid(fake.dir));
+  }
+});
+
+test('an unterminated leftover CLI process does not retry', async () => {
+  const fake = await fakeCli('leftover-detached');
+  const llm = join(fake.dir, 'llm.xml');
+  await writeFile(llm, `<workflow><step name="ask" executor="llm" config='{"model":"cursor"}' timeout="2000" retry="2">hello</step></workflow>`);
+  const started = Date.now();
+  let pid;
+  try {
+    const llmRun = spawnSync(process.execPath, [cli, 'exec', llm], { encoding: 'utf8', timeout: 15000, cwd: fake.dir, env: fake.env });
+    const elapsed = Date.now() - started;
+    pid = await leftoverPid(fake.dir);
+    assert.equal(llmRun.error, undefined, llmRun.error?.message);
+    assert.notEqual(llmRun.status, 0, llmRun.stderr);
+    assert.match(llmRun.stderr, /did not terminate after SIGTERM and SIGKILL/);
+    assert.doesNotMatch(llmRun.stderr, /retry /);
+    assert.ok(elapsed < 12000, `elapsed ${elapsed}ms: ${llmRun.stderr}`);
+    assert.ok(pid > 0);
+  } finally {
+    killPid(pid ?? await leftoverPid(fake.dir));
+  }
+});
+
+test('a safely terminated prompt expression timeout still retries', async () => {
+  const fake = await fakeCli('ready');
+  const llm = join(fake.dir, 'llm.xml');
+  await writeFile(llm, `<workflow><step name="ask" executor="llm" config='{"model":"cursor"}' timeout="2000" retry="1"><![CDATA[{{ (() => { const fs = process.getBuiltinModule("fs"); const n = Number(fs.existsSync("tries") ? fs.readFileSync("tries", "utf8") : "0") + 1; fs.writeFileSync("tries", String(n)); if (n < 2) { const start = Date.now(); while (Date.now() - start < 10000) {} } return "hello"; })() }}]]></step></workflow>`);
+  const llmRun = spawnSync(process.execPath, [cli, 'exec', llm], { encoding: 'utf8', timeout: 20000, cwd: fake.dir, env: fake.env });
+  assert.equal(llmRun.status, 0, llmRun.stderr);
+  assert.equal(llmRun.stdout, 'not-json\n');
+  assert.match(llmRun.stderr, /retry 1/);
+});
+
+test('prompt expression timeout with worker termination failure does not retry', async () => {
+  const calls = [];
+  const registry = new ExecutorRegistry();
+  registry.register(new LlmExecutor({
+    async evaluate(_expression, _wf, _scopes, call) {
+      calls.push(call);
+      await new Promise((_, reject) => {
+        const fail = () => reject(new ExecutorError('Worker did not terminate: close failed', false));
+        if (call?.signal?.aborted) fail();
+        else call?.signal?.addEventListener('abort', fail, { once: true });
+      });
+    },
+  }));
+  const events = new EventPublisher('prompt-terminate');
+  const published = [];
+  events.subscribe((event) => published.push(event));
+  await assert.rejects(
+    () => invokeStep({
+      type: 'step',
+      identity: { path: '/ask', scopes: [], name: 'ask', index: 0 },
+      name: 'ask',
+      executor: 'llm',
+      content: 'hello {{ hang }}',
+      config: { executor: 'llm', model: 'cursor' },
+      static: false,
+      retry: { retries: 2 },
+      timeout: 50,
+    }, { wf: new WorkflowContext([]), events, registry }),
+    /did not terminate/,
+  );
+  assert.equal(calls.length, 1);
+  assert.equal(published.some((event) => event.type === 'retry'), false);
+});
+
+test('a normal subscription CLI run still collects output', async () => {
+  const fake = await fakeCli('ok');
+  const llm = join(fake.dir, 'llm.xml');
+  await writeFile(llm, `<workflow><step name="ask" executor="llm" config='{"model":"cursor"}'>hello</step></workflow>`);
+  const llmRun = spawnSync(process.execPath, [cli, 'exec', llm], { encoding: 'utf8', timeout: 20000, cwd: fake.dir, env: fake.env });
+  assert.equal(llmRun.status, 0, llmRun.stderr);
+  assert.equal(llmRun.stdout, 'cursor-ok\n');
+});
+
 test('goto, exit, scope, and input keep their previous behavior', async () => {
   const { dir, file } = await writeWorkflow('control.xml', `<workflow>
     <input name="label">"kept"</input>
@@ -352,6 +483,7 @@ async function fakeCli(mode) {
   const pidFile = join(dir, 'pid');
   await writeFile(script, `#!/usr/bin/env node
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
 const args = process.argv.slice(2);
 appendFileSync(${JSON.stringify(log)}, args.map((arg) => JSON.stringify(arg)).join(' ') + '\\n');
 if (args[0] === 'status') {
@@ -365,6 +497,15 @@ if (args.includes('--print')) {
     process.on('SIGTERM', () => {});
     writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
     setInterval(() => {}, 1000);
+  } else if (mode === 'leftover-stdout' || mode === 'leftover-stderr' || mode === 'leftover-detached') {
+    const stdio = mode === 'leftover-stderr' ? ['ignore', 'ignore', 'inherit'] : ['ignore', 'inherit', 'inherit'];
+    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+      detached: mode === 'leftover-detached',
+      stdio,
+    });
+    if (mode === 'leftover-detached') child.unref();
+    writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));
+    process.exit(0);
   } else if (mode === 'hang-once') {
     const n = Number(existsSync(${JSON.stringify(tries)}) ? readFileSync(${JSON.stringify(tries)}, 'utf8') : '0') + 1;
     writeFileSync(${JSON.stringify(tries)}, String(n));
