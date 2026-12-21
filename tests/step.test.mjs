@@ -370,6 +370,26 @@ test('a CLI parent that exits while a child holds stderr still times out within 
   }
 });
 
+test('stdio close after SIGTERM does not treat a live process tree as terminated', async () => {
+  const fake = await fakeCli('close-stdio-descendant');
+  const llm = join(fake.dir, 'llm.xml');
+  await writeFile(llm, `<workflow><step name="ask" executor="llm" config='{"model":"cursor"}' timeout="2000" retry="1">hello</step></workflow>`);
+  const started = Date.now();
+  let pid;
+  try {
+    const llmRun = spawnSync(process.execPath, [cli, 'exec', llm], { encoding: 'utf8', timeout: 20000, cwd: fake.dir, env: fake.env });
+    const elapsed = Date.now() - started;
+    pid = await leftoverPid(fake.dir);
+    assert.equal(llmRun.error, undefined, llmRun.error?.message);
+    assert.notEqual(llmRun.status, 0, llmRun.stderr);
+    assert.ok(elapsed < 16000, `elapsed ${elapsed}ms: ${llmRun.stderr}`);
+    assert.ok(pid > 0);
+    assert.equal(alive(pid), false);
+  } finally {
+    killPid(pid ?? await leftoverPid(fake.dir));
+  }
+});
+
 test('an unterminated leftover CLI process does not retry', async () => {
   const fake = await fakeCli('leftover-detached');
   const llm = join(fake.dir, 'llm.xml');
@@ -496,6 +516,13 @@ if (args.includes('--print')) {
   if (mode === 'ignore-term') {
     process.on('SIGTERM', () => {});
     writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+    setInterval(() => {}, 1000);
+  } else if (mode === 'close-stdio-descendant') {
+    const child = spawn(process.execPath, ['-e', 'import { closeSync } from "node:fs"; process.on("SIGTERM", () => { try { closeSync(1); } catch {} try { closeSync(2); } catch {} }); setInterval(() => {}, 1000);'], {
+      stdio: ['ignore', 'inherit', 'inherit'],
+    });
+    writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));
+    process.on('SIGTERM', () => process.exit(0));
     setInterval(() => {}, 1000);
   } else if (mode === 'leftover-stdout' || mode === 'leftover-stderr' || mode === 'leftover-detached') {
     const stdio = mode === 'leftover-stderr' ? ['ignore', 'ignore', 'inherit'] : ['ignore', 'inherit', 'inherit'];

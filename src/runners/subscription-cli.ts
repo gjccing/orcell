@@ -50,6 +50,13 @@ function treeAlive(child: ChildProcess, grouped: boolean): boolean {
   return false;
 }
 
+/** stdio close only means the pipes ended. The process tree is gone only when no member remains. */
+function treeGone(child: ChildProcess, grouped: boolean): boolean {
+  if (childRunning(child) || treeAlive(child, grouped)) return false;
+  if (!UNIX && child.pid) return false;
+  return true;
+}
+
 function killTree(child: ChildProcess, grouped: boolean, force: boolean): void {
   const pid = child.pid;
   if (!pid) return;
@@ -173,9 +180,14 @@ function runCommand(command: string, args: string[], options: { input?: string; 
       child.stdin.end(options.input ?? "");
     }
     child.once("close", (code) => {
+      if (stopping) {
+        if (!treeGone(child, grouped)) return;
+        cleanup();
+        finish(() => reject(stopping));
+        return;
+      }
       cleanup();
-      if (stopping) finish(() => reject(stopping));
-      else finish(() => resolve({ code: code ?? 1, stdout, stderr }));
+      finish(() => resolve({ code: code ?? 1, stdout, stderr }));
     });
   });
 }
