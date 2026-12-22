@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { access, readFile } from "node:fs/promises";
 import { join } from "node:path";
-import type { Workflow, WorkflowNode } from "../core/types.js";
+import type { ContainerNode, Workflow } from "../core/types.js";
 import type { BuildResult } from "../builder/types.js";
 import { atomicWrite } from "../resources/fs.js";
 import { canonicalJson, sha256 } from "../resources/identity.js";
@@ -35,7 +35,7 @@ async function fileExists(path: string): Promise<boolean> {
   catch { return false; }
 }
 
-function executionNodes(nodes: readonly WorkflowNode[]): unknown[] {
+function executionNodes(nodes: readonly ContainerNode[]): unknown[] {
   const result: unknown[] = [];
   for (const node of nodes) {
     if (node.type === "description") continue;
@@ -77,10 +77,10 @@ export function programIdentity(input: {
 }): string {
   return sha256(canonicalJson({
     workflow: {
-      lang: input.workflow.lang,
-      version: input.workflow.version ?? null,
-      dependencies: input.workflow.dependencies ?? null,
-      nodes: executionNodes(input.workflow.nodes),
+      lang: input.workflow.environment.lang,
+      version: input.workflow.environment.version ?? null,
+      dependencies: input.workflow.environment.dependencies ?? null,
+      nodes: executionNodes(input.workflow.root.nodes),
     },
     artifacts: input.build.artifacts.map((artifact) => ({
       id: artifact.id,

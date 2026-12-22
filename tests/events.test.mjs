@@ -201,11 +201,13 @@ test('timeout and crash publish worker failure events and clean up before recove
     static: false,
   };
   const build = await buildWorkflow({
-    type: 'workflow',
-    identity: { path: '/', scopes: [], index: 0 },
-    lang: 'javascript',
-    mode: 'sequential',
-    nodes: [hang, next],
+    environment: { lang: 'javascript' },
+    root: {
+      type: 'workflow',
+      identity: { path: '/', scopes: [], index: 0 },
+      mode: 'sequential',
+      nodes: [hang, next],
+    },
   }, environment, new NodeArtifactBuilder(environment), join(recover, '.workflow'));
   const events = collect(new EventPublisher('recover-run'));
   const workers = new WorkerManager(() => createNodeWorker(environment), events);

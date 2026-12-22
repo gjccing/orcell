@@ -1,4 +1,5 @@
-import type { LlmExecutorConfig, Step, Workflow, WorkflowNode } from "../core/types.js";
+import { walkWorkflowNodes } from "../core/container.js";
+import type { LlmExecutorConfig, Step, Workflow } from "../core/types.js";
 import { validateOutputSchema } from "../runtime/output.js";
 
 const LLM_CONFIG_KEYS = new Set(["executor", "model", "key", "maxOutputTokens", "temperature", "reasoningEffort"]);
@@ -99,17 +100,9 @@ export function validateStepExecutor(step: Step): void {
   if (step.output !== undefined) validateOutputSchema(step.output.schema, step.name);
 }
 
-function walk(nodes: readonly WorkflowNode[]): void {
-  for (const node of nodes) {
-    if (node.type === "scope") {
-      walk(node.nodes);
-      continue;
-    }
-    if (node.type === "step") validateStepExecutor(node);
-  }
-}
-
 /** Executor config and output schema checks. Does not create a worker or prepare an environment. */
 export function validateWorkflowContracts(workflow: Workflow): void {
-  walk(workflow.nodes);
+  walkWorkflowNodes(workflow, (node) => {
+    if (node.type === "step") validateStepExecutor(node);
+  });
 }

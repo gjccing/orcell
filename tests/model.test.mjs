@@ -5,23 +5,24 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { loadWorkflow, validateWorkflow } from '../dist/xml/workflow.js';
 import { validateWorkflowSemantics } from '../dist/core/semantic.js';
+import {
+  collectContainerInputs,
+  collectWorkflowInputs,
+  findNestedContainer,
+  findStep,
+  walkWorkflowContainers,
+  walkWorkflowNodes,
+} from '../dist/core/container.js';
+import { resolveReturnPath } from '../dist/runtime/path.js';
+import { resolveResources } from '../dist/resources/resolver.js';
+import { collectBuildUnits } from '../dist/builder/collect.js';
+import { describeProgram } from '../dist/generator/javascript.js';
 
 async function writeWorkflow(name, xml) {
   const dir = await mkdtemp(join(tmpdir(), 'orcell-model-'));
   const file = join(dir, name);
   await writeFile(file, xml);
   return file;
-}
-
-function findNode(nodes, predicate) {
-  for (const node of nodes) {
-    if (predicate(node)) return node;
-    if (node.type === 'scope') {
-      const nested = findNode(node.nodes, predicate);
-      if (nested) return nested;
-    }
-  }
-  return undefined;
 }
 
 test('parser keeps nested scopes and maps code and llm to one step model', async () => {
@@ -36,17 +37,18 @@ test('parser keeps nested scopes and maps code and llm to one step model', async
     </scope>
   </workflow>`);
   const workflow = await loadWorkflow(file);
-  assert.equal(workflow.type, 'workflow');
-  assert.equal(workflow.mode, 'sequential');
-  assert.equal(workflow.lang, 'typescript');
-  assert.equal(workflow.dependencies, '{"left-pad":"1.3.0"}');
-  assert.equal(workflow.identity.path, '/');
-  assert.deepEqual(workflow.identity.scopes, []);
-  assert.equal(workflow.nodes[0].type, 'description');
-  assert.equal(workflow.nodes[0].text, 'Root note.');
-  assert.equal(workflow.nodes[0].static, true);
+  assert.equal(workflow.root.type, 'workflow');
+  assert.equal(workflow.root.mode, 'sequential');
+  assert.equal(workflow.environment.lang, 'typescript');
+  assert.equal(workflow.environment.dependencies, '{"left-pad":"1.3.0"}');
+  assert.equal(workflow.root.identity.path, '/');
+  assert.deepEqual(workflow.root.identity.scopes, []);
+  assert.equal(workflow.root.identity.name, undefined);
+  assert.equal(workflow.root.nodes[0].type, 'description');
+  assert.equal(workflow.root.nodes[0].text, 'Root note.');
+  assert.equal(workflow.root.nodes[0].static, true);
 
-  const root = workflow.nodes[1];
+  const root = workflow.root.nodes[1];
   assert.equal(root.type, 'step');
   assert.equal(root.executor, 'code');
   assert.equal(root.config.executor, 'code');
@@ -57,7 +59,7 @@ test('parser keeps nested scopes and maps code and llm to one step model', async
   assert.equal(root.output, undefined);
   assert.equal(root.retry, undefined);
 
-  const outer = workflow.nodes[2];
+  const outer = workflow.root.nodes[2];
   assert.equal(outer.type, 'scope');
   assert.equal(outer.mode, 'sequential');
   assert.equal(outer.identity.path, '/outer');
@@ -106,22 +108,22 @@ test('parser keeps input, goto, and exit as independent nodes', async () => {
     <step name="after" executor="code">export default () => 2</step>
   </workflow>`);
   const workflow = await loadWorkflow(file);
-  assert.deepEqual(workflow.nodes.map((node) => node.type), ['input', 'goto', 'scope', 'exit', 'step']);
-  assert.equal(workflow.nodes[0].name, 'label');
-  assert.equal(workflow.nodes[0].expression, '"kept"');
-  assert.equal(workflow.nodes[0].identity.path, '/label');
-  assert.equal(workflow.nodes[1].target, '/after');
-  assert.equal(workflow.nodes[1].condition, 'false');
-  assert.equal(workflow.nodes[1].identity.path, '/');
-  assert.equal(workflow.nodes[1].identity.name, undefined);
-  const box = workflow.nodes[2];
+  assert.deepEqual(workflow.root.nodes.map((node) => node.type), ['input', 'goto', 'scope', 'exit', 'step']);
+  assert.equal(workflow.root.nodes[0].name, 'label');
+  assert.equal(workflow.root.nodes[0].expression, '"kept"');
+  assert.equal(workflow.root.nodes[0].identity.path, '/label');
+  assert.equal(workflow.root.nodes[1].target, '/after');
+  assert.equal(workflow.root.nodes[1].condition, 'false');
+  assert.equal(workflow.root.nodes[1].identity.path, '/');
+  assert.equal(workflow.root.nodes[1].identity.name, undefined);
+  const box = workflow.root.nodes[2];
   assert.equal(box.nodes[0].type, 'input');
   assert.equal(box.nodes[0].identity.path, '/box/inside');
   assert.deepEqual(box.nodes[0].identity.scopes, ['box']);
   assert.equal(box.nodes[1].type, 'exit');
   assert.equal(box.nodes[1].stop, 'all');
   assert.equal(box.nodes[1].identity.path, '/box');
-  assert.equal(workflow.nodes[3].stop, 'scope');
+  assert.equal(workflow.root.nodes[3].stop, 'scope');
 });
 
 test('comment markers and CDATA stay out of execution content', async () => {
@@ -135,11 +137,15 @@ test('comment markers and CDATA stay out of execution content', async () => {
     <comment-end id="root">after</comment-end>
   </workflow>`);
   const workflow = await loadWorkflow(file);
-  const show = findNode(workflow.nodes, (node) => node.type === 'step' && node.name === 'show');
-  const ask = findNode(workflow.nodes, (node) => node.type === 'step' && node.name === 'ask');
-  const input = findNode(workflow.nodes, (node) => node.type === 'input');
-  const goto = findNode(workflow.nodes, (node) => node.type === 'goto');
-  const exit = findNode(workflow.nodes, (node) => node.type === 'exit');
+  const show = findStep(workflow, '/show');
+  const ask = findStep(workflow, '/ask');
+  const input = collectWorkflowInputs(workflow)[0];
+  let goto;
+  let exit;
+  walkWorkflowNodes(workflow, (node) => {
+    if (node.type === 'goto') goto = node;
+    if (node.type === 'exit') exit = node;
+  });
   assert.equal(show.content.includes('not code'), false);
   assert.match(show.content, /export default \(\) => 2;/);
   assert.equal(ask.content.includes('not prompt'), false);
@@ -149,7 +155,7 @@ test('comment markers and CDATA stay out of execution content', async () => {
   assert.equal(input.expression, '"kept"');
   assert.equal(goto.condition, 'false');
   assert.equal(exit.condition, 'false');
-  assert.equal(workflow.nodes.some((node) => node.type === 'comment-start'), false);
+  assert.equal(workflow.root.nodes.some((node) => node.type === 'comment-start'), false);
 });
 
 test('node identity is stable and follows scope paths', async () => {
@@ -162,12 +168,12 @@ test('node identity is stable and follows scope paths', async () => {
   const file = await writeWorkflow('identity.xml', xml);
   const first = await loadWorkflow(file);
   const second = await loadWorkflow(file);
-  assert.deepEqual(first.nodes[0].identity, second.nodes[0].identity);
-  assert.equal(first.nodes[0].identity.path, '/root');
-  assert.equal(first.nodes[1].identity.path, '/box');
-  assert.equal(first.nodes[1].nodes[0].identity.path, '/box/inside');
-  assert.equal(first.nodes[0].identity.source.line, 2);
-  assert.equal(first.nodes[1].nodes[0].identity.index, 0);
+  assert.deepEqual(first.root.nodes[0].identity, second.root.nodes[0].identity);
+  assert.equal(first.root.nodes[0].identity.path, '/root');
+  assert.equal(first.root.nodes[1].identity.path, '/box');
+  assert.equal(first.root.nodes[1].nodes[0].identity.path, '/box/inside');
+  assert.equal(first.root.nodes[0].identity.source.line, 2);
+  assert.equal(first.root.nodes[1].nodes[0].identity.index, 0);
 });
 
 test('semantic validation rejects names, nested goto, and missing targets', async () => {
@@ -184,6 +190,114 @@ test('semantic validation rejects names, nested goto, and missing targets', asyn
   await assert.rejects(() => validateWorkflow(nestedGoto));
 
   const workflow = await loadWorkflow(await writeWorkflow('ok.xml', `<workflow><step name="a" executor="code">export default () => 1</step></workflow>`));
-  workflow.nodes[0].identity.path = '/wrong';
+  workflow.root.nodes[0].identity.path = '/wrong';
   assert.throws(() => validateWorkflowSemantics(workflow), /identity path/);
+});
+
+test('workflow parses as a root container and scope parses as a nested container', async () => {
+  const file = await writeWorkflow('containers.xml', `<workflow env="javascript">
+    <step name="top" executor="code">export default () => 1</step>
+    <scope name="box">
+      <step name="inside" executor="code">export default () => 2</step>
+    </scope>
+  </workflow>`);
+  const workflow = await loadWorkflow(file);
+  assert.equal(workflow.root.type, 'workflow');
+  assert.equal(workflow.root.identity.path, '/');
+  assert.equal(workflow.root.identity.name, undefined);
+  assert.equal('name' in workflow.root, false);
+  assert.equal(workflow.root.nodes[1].type, 'scope');
+  assert.equal(workflow.root.nodes[1].name, 'box');
+  assert.equal(workflow.root.nodes[1].identity.path, '/box');
+  assert.deepEqual(Object.keys(workflow).sort(), ['environment', 'root']);
+  assert.equal('lang' in workflow, false);
+  assert.equal('nodes' in workflow, false);
+});
+
+test('unified container traversal visits nested containers and keeps path identity', async () => {
+  const file = await writeWorkflow('traverse.xml', `<workflow>
+    <input name="rootLabel">"root"</input>
+    <step name="top" executor="code">export default () => 1</step>
+    <scope name="outer">
+      <input name="outerLabel">"outer"</input>
+      <scope name="inner">
+        <input name="innerLabel">"inner"</input>
+        <step name="deep" executor="code">export default () => 3</step>
+      </scope>
+    </scope>
+  </workflow>`);
+  const workflow = await loadWorkflow(file);
+  const containers = [];
+  walkWorkflowContainers(workflow, ({ container, scopes }) => {
+    containers.push({ type: container.type, path: container.identity.path, scopes: [...scopes] });
+  });
+  assert.deepEqual(containers, [
+    { type: 'workflow', path: '/', scopes: [] },
+    { type: 'scope', path: '/outer', scopes: ['outer'] },
+    { type: 'scope', path: '/outer/inner', scopes: ['outer', 'inner'] },
+  ]);
+
+  const nodePaths = [];
+  walkWorkflowNodes(workflow, (node) => nodePaths.push(node.identity.path));
+  assert.deepEqual(nodePaths, ['/rootLabel', '/top', '/outer', '/outer/outerLabel', '/outer/inner', '/outer/inner/innerLabel', '/outer/inner/deep']);
+
+  assert.equal(findStep(workflow, '/outer/inner/deep').name, 'deep');
+  assert.equal(findNestedContainer(workflow, '/outer/inner').name, 'inner');
+  assert.equal(resolveReturnPath('/outer/inner/deep', []), '/outer/inner/deep');
+  assert.equal(resolveReturnPath('deep', ['outer', 'inner']), '/outer/inner/deep');
+  assert.equal(resolveReturnPath('../deep', ['outer', 'inner']), '/outer/deep');
+});
+
+test('root and nested container inputs stay on their own container', async () => {
+  const file = await writeWorkflow('inputs.xml', `<workflow>
+    <input name="rootLabel">"root"</input>
+    <scope name="box">
+      <input name="boxLabel">"box"</input>
+      <step name="keep" executor="code">export default (wf) => [wf.input("rootLabel"), wf.input("boxLabel")].join(",")</step>
+    </scope>
+  </workflow>`);
+  const workflow = await loadWorkflow(file);
+  assert.deepEqual(collectContainerInputs(workflow.root).map((node) => node.name), ['rootLabel']);
+  assert.deepEqual(collectContainerInputs(findNestedContainer(workflow, '/box')).map((node) => node.name), ['boxLabel']);
+  assert.deepEqual(collectWorkflowInputs(workflow).map((node) => node.identity.path), ['/rootLabel', '/box/boxLabel']);
+});
+
+test('environment configuration stays separate from the container tree', async () => {
+  const file = await writeWorkflow('env.xml', `<workflow env="typescript@20.11.1" dependencies='{"left-pad":"1.3.0"}'>
+    <scope name="box">
+      <step name="inside" executor="code">export default () => 1</step>
+    </scope>
+  </workflow>`);
+  const workflow = await loadWorkflow(file);
+  assert.deepEqual(workflow.environment, {
+    lang: 'typescript',
+    version: '20.11.1',
+    dependencies: '{"left-pad":"1.3.0"}',
+  });
+  assert.equal('lang' in workflow.root, false);
+  assert.equal('dependencies' in workflow.root, false);
+  assert.equal('environment' in workflow.root.nodes[0], false);
+  const requirements = resolveResources(workflow.environment);
+  assert.equal(requirements.language, 'typescript');
+  assert.equal(requirements.resolvedRuntime, 'node@20.11.1');
+  assert.deepEqual(requirements.dependencies, { 'left-pad': '1.3.0' });
+});
+
+test('semantic validation, artifact collection, and program description handle nested containers', async () => {
+  const file = await writeWorkflow('nested-build.xml', `<workflow>
+    <step name="top" executor="code">export default () => 1</step>
+    <scope name="outer">
+      <step name="mid" executor="code">export default () => 2</step>
+      <scope name="inner">
+        <step name="deep" executor="code">export default () => 3</step>
+      </scope>
+    </scope>
+  </workflow>`);
+  const workflow = await loadWorkflow(file);
+  validateWorkflowSemantics(workflow);
+  const collected = collectBuildUnits(workflow);
+  assert.deepEqual(collected.code.map((cell) => cell.identity.path), ['/top', '/outer/mid', '/outer/inner/deep']);
+  const described = describeProgram(workflow);
+  assert.deepEqual(described.nodes.map((node) => node.nodeId), ['/top', '/outer/mid', '/outer/inner/deep']);
+  assert.deepEqual(described.nodes.map((node) => node.scope), ['/', '/outer', '/outer/inner']);
 });

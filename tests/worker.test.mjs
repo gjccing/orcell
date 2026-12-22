@@ -152,11 +152,13 @@ test('timeout kills the worker and a later invocation starts a new one', async (
     static: false,
   };
   const build = await buildWorkflow({
-    type: 'workflow',
-    identity: { path: '/', scopes: [], index: 0 },
-    lang: 'javascript',
-    mode: 'sequential',
-    nodes: [hang, next],
+    environment: { lang: 'javascript' },
+    root: {
+      type: 'workflow',
+      identity: { path: '/', scopes: [], index: 0 },
+      mode: 'sequential',
+      nodes: [hang, next],
+    },
   }, environment, new NodeArtifactBuilder(environment), join(dir, '.workflow'));
   const workers = new WorkerManager(() => createNodeWorker(environment));
   const registry = new ExecutorRegistry();
@@ -301,11 +303,13 @@ test('a failed invocation does not commit state through the worker', async () =>
     static: false,
   };
   const build = await buildWorkflow({
-    type: 'workflow',
-    identity: { path: '/', scopes: [], index: 0 },
-    lang: 'javascript',
-    mode: 'sequential',
-    nodes: [step],
+    environment: { lang: 'javascript' },
+    root: {
+      type: 'workflow',
+      identity: { path: '/', scopes: [], index: 0 },
+      mode: 'sequential',
+      nodes: [step],
+    },
   }, environment, new NodeArtifactBuilder(environment), join(dir, '.workflow'));
   const workers = new WorkerManager(() => createNodeWorker(environment));
   const registry = new ExecutorRegistry();

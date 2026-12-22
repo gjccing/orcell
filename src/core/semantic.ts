@@ -1,5 +1,6 @@
 import { cellReturnPath, resolveReturnPath } from "../runtime/path.js";
-import type { Scope, Step, Workflow, WorkflowNode } from "./types.js";
+import { containerScopes, isRootContainer } from "./container.js";
+import type { Container, ContainerNode, NestedContainer, Step, Workflow } from "./types.js";
 
 function segmentName(kind: string, name: string): void {
   if (!name || name.includes("/") || name === "." || name === "..") {
@@ -30,8 +31,32 @@ interface WalkState {
   gotos: { target: string; scopes: readonly string[] }[];
 }
 
-function walk(nodes: readonly WorkflowNode[], scopes: readonly string[], root: boolean, state: WalkState): void {
-  for (const node of nodes) {
+function assertContainerIdentity(container: Container): void {
+  if (container.mode !== "sequential") {
+    const label = isRootContainer(container) ? "Workflow" : `Scope '${container.name}'`;
+    throw new Error(`${label} has an unsupported execution mode '${container.mode}'`);
+  }
+  if (isRootContainer(container)) {
+    if (container.identity.path !== "/") {
+      throw new Error(`Workflow identity path '${container.identity.path}' does not match '/'`);
+    }
+    if (container.identity.name !== undefined) {
+      throw new Error("Workflow root container must not have a scope name");
+    }
+    return;
+  }
+  segmentName("scope", container.name);
+  const path = cellReturnPath(container.identity.scopes, container.name);
+  if (container.identity.path !== path) {
+    throw new Error(`Scope '${container.name}' identity path '${container.identity.path}' does not match '${path}'`);
+  }
+}
+
+function validateContainer(container: Container, state: WalkState): void {
+  assertContainerIdentity(container);
+  const scopes = containerScopes(container);
+  const root = isRootContainer(container);
+  for (const node of container.nodes) {
     if (node.type === "description") continue;
     if (node.type === "input") {
       segmentName("input", node.name);
@@ -64,36 +89,29 @@ function walk(nodes: readonly WorkflowNode[], scopes: readonly string[], root: b
       continue;
     }
     if (node.type === "scope") {
-      assertScope(node, scopes, state);
+      validateNestedContainer(node, scopes, state);
       continue;
     }
     const unknown: never = node;
-    throw new Error(`Unsupported workflow node '${(unknown as WorkflowNode).type}'`);
+    throw new Error(`Unsupported workflow node '${(unknown as ContainerNode).type}'`);
   }
 }
 
-function assertScope(scope: Scope, enclosing: readonly string[], state: WalkState): void {
-  segmentName("scope", scope.name);
-  if (state.scopes.has(scope.name)) throw new Error(`Scope name '${scope.name}' is not unique`);
-  state.scopes.add(scope.name);
-  if (scope.mode !== "sequential") throw new Error(`Scope '${scope.name}' has an unsupported execution mode '${scope.mode}'`);
-  const path = cellReturnPath(enclosing, scope.name);
-  if (scope.identity.path !== path) {
-    throw new Error(`Scope '${scope.name}' identity path '${scope.identity.path}' does not match '${path}'`);
+function validateNestedContainer(container: NestedContainer, enclosing: readonly string[], state: WalkState): void {
+  segmentName("scope", container.name);
+  if (state.scopes.has(container.name)) throw new Error(`Scope name '${container.name}' is not unique`);
+  state.scopes.add(container.name);
+  if (container.identity.scopes.length !== enclosing.length
+    || container.identity.scopes.some((name, index) => name !== enclosing[index])) {
+    throw new Error(`Scope '${container.name}' identity scopes do not match the enclosing container`);
   }
-  walk(scope.nodes, [...enclosing, scope.name], false, state);
+  validateContainer(container, state);
 }
 
 /** Name, path, scope, goto, and model-consistency checks on a parsed workflow. */
 export function validateWorkflowSemantics(workflow: Workflow): void {
-  if (workflow.mode !== "sequential") {
-    throw new Error(`Workflow has an unsupported execution mode '${workflow.mode}'`);
-  }
-  if (workflow.identity.path !== "/") {
-    throw new Error(`Workflow identity path '${workflow.identity.path}' does not match '/'`);
-  }
   const state: WalkState = { steps: new Map(), scopes: new Set(), inputs: new Set(), gotos: [] };
-  walk(workflow.nodes, [], true, state);
+  validateContainer(workflow.root, state);
   for (const goto of state.gotos) {
     const address = resolveReturnPath(goto.target, goto.scopes);
     if (!state.steps.has(address)) throw new Error(`Goto target '${goto.target}' was not found`);

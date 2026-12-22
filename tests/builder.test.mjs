@@ -14,7 +14,7 @@ import { loadWorkflow } from '../dist/xml/workflow.js';
 const cli = resolve('dist/cli.js');
 
 async function prepare(dir, workflow) {
-  const requirements = resolveResources(workflow);
+  const requirements = resolveResources(workflow.environment);
   const environment = await new EnvironmentManager(undefined, join(dir, '.workflow')).prepare(requirements);
   return environment;
 }
@@ -125,7 +125,7 @@ test('changing one cell does not reinstall dependencies', async () => {
     <step name="a" executor="code">export default () => 2</step>
   </workflow>`);
   const edited = await loadWorkflow(workflowPath);
-  const reused = await new EnvironmentManager(undefined, join(dir, '.workflow')).prepare(resolveResources(edited));
+  const reused = await new EnvironmentManager(undefined, join(dir, '.workflow')).prepare(resolveResources(edited.environment));
   await buildWorkflow(edited, reused, new NodeArtifactBuilder(reused), join(dir, '.workflow'));
   const after = await stat(marker);
   assert.equal(after.mtimeMs, before.mtimeMs);
@@ -166,7 +166,7 @@ test('concurrent builds do not publish a damaged artifact', async () => {
     import { buildWorkflow } from ${JSON.stringify(resolve('dist/builder/builder.js'))};
     import { NodeArtifactBuilder } from ${JSON.stringify(resolve('dist/adapters/node/artifacts.js'))};
     const workflow = await loadWorkflow(${JSON.stringify(workflowPath)});
-    const environment = await new EnvironmentManager(undefined, ${JSON.stringify(join(dir, '.workflow'))}).prepare(resolveResources(workflow));
+    const environment = await new EnvironmentManager(undefined, ${JSON.stringify(join(dir, '.workflow'))}).prepare(resolveResources(workflow.environment));
     const build = await buildWorkflow(workflow, environment, new NodeArtifactBuilder(environment), ${JSON.stringify(join(dir, '.workflow'))});
     console.log(build.code[0].artifactId);
   `;

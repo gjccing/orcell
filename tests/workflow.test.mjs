@@ -153,9 +153,9 @@ test('scope requires a name and flattens its cells', async () => {
   await writeFile(prompt, `<workflow><step name="ask" executor="llm" config='{"model":"cursor"}'><![CDATA[Keep {{ wf.getReturn("/score").n < 80 }}]]></step></workflow>`);
   assert.equal(invoke('validate', prompt, dir).status, 0);
   const loaded = await loadWorkflow(prompt);
-  assert.equal(loaded.nodes[0].type, 'step');
-  assert.equal(loaded.nodes[0].executor, 'llm');
-  assert.equal(loaded.nodes[0].content, 'Keep {{ wf.getReturn("/score").n < 80 }}');
+  assert.equal(loaded.root.nodes[0].type, 'step');
+  assert.equal(loaded.root.nodes[0].executor, 'llm');
+  assert.equal(loaded.root.nodes[0].content, 'Keep {{ wf.getReturn("/score").n < 80 }}');
 });
 
 test('validate accepts a valid XML and rejects invalid schema', async () => {
@@ -269,16 +269,18 @@ const expressions = [
 ];
 function workflowFor(lang, lines) {
   return {
-    type: 'workflow',
-    identity: { path: '/', scopes: [], index: 0 },
-    lang,
-    mode: 'sequential',
-    nodes: lines.map((expression, index) => ({
-      type: 'input',
-      identity: { path: '/', scopes: [], name: 'e' + index, index },
-      name: 'e' + index,
-      expression,
-    })),
+    environment: { lang },
+    root: {
+      type: 'workflow',
+      identity: { path: '/', scopes: [], index: 0 },
+      mode: 'sequential',
+      nodes: lines.map((expression, index) => ({
+        type: 'input',
+        identity: { path: '/', scopes: [], name: 'e' + index, index },
+        name: 'e' + index,
+        expression,
+      })),
+    },
   };
 }
 const jsBuild = await buildWorkflow(workflowFor('javascript', expressions), js, new NodeArtifactBuilder(js));
@@ -409,12 +411,12 @@ test('input runs before the other steps in its scope', async () => {
     </scope>
   </workflow>`);
   const loaded = await loadWorkflow(file);
-  assert.deepEqual(loaded.nodes.map((node) => `${node.type}:${node.name ?? ''}`), [
+  assert.deepEqual(loaded.root.nodes.map((node) => `${node.type}:${node.name ?? ''}`), [
     'step:root-cell',
     'input:first',
     'scope:box',
   ]);
-  const box = loaded.nodes[2];
+  const box = loaded.root.nodes[2];
   assert.equal(box.type, 'scope');
   assert.deepEqual(box.nodes.map((node) => `${node.type}:${node.name ?? ''}`), [
     'step:before-inner',
@@ -955,11 +957,13 @@ const hang = {
   static: false,
 };
 const build = await buildWorkflow({
-  type: 'workflow',
-  identity: { path: '/', scopes: [], index: 0 },
-  lang: 'javascript',
-  mode: 'sequential',
-  nodes: [hang],
+  environment: { lang: 'javascript' },
+  root: {
+    type: 'workflow',
+    identity: { path: '/', scopes: [], index: 0 },
+    mode: 'sequential',
+    nodes: [hang],
+  },
 }, environment, new NodeArtifactBuilder(environment));
 const wf = new WorkflowContext([]);
 const events = new EventPublisher('timeout-run');

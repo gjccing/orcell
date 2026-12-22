@@ -3,17 +3,18 @@ import { cellReturnPath } from "../runtime/path.js";
 import { validateWorkflowSemantics } from "../core/semantic.js";
 import { validateWorkflowContracts } from "../executors/validate.js";
 import type {
+  ContainerNode,
   DescriptionNode,
+  EnvironmentConfiguration,
   ExecutorConfig,
   ExitNode,
   GotoNode,
   InputNode,
+  NestedContainer,
   NodeIdentity,
-  Scope,
   SourceLocation,
   Step,
   Workflow,
-  WorkflowNode,
 } from "../core/types.js";
 import { openValidatedDocument } from "./schema.js";
 
@@ -144,8 +145,8 @@ function parseStep(element: XmlElement, scopes: readonly string[], index: number
   };
 }
 
-function parseNodes(root: XmlElement, scopes: readonly string[]): WorkflowNode[] {
-  const nodes: WorkflowNode[] = [];
+function parseNodes(root: XmlElement, scopes: readonly string[]): ContainerNode[] {
+  const nodes: ContainerNode[] = [];
   for (let node = root.firstChild; node; node = node.next) {
     if (!(node instanceof XmlElement)) continue;
     if (node.name === "comment-start" || node.name === "comment-end") continue;
@@ -172,14 +173,14 @@ function parseNodes(root: XmlElement, scopes: readonly string[]): WorkflowNode[]
     }
     if (node.name === "scope") {
       const name = required(node, "name");
-      const scope: Scope = {
+      const nested: NestedContainer = {
         type: "scope",
         identity: identity(scopes, index, node, name),
         name,
         mode: "sequential",
         nodes: parseNodes(node, [...scopes, name]),
       };
-      nodes.push(scope);
+      nodes.push(nested);
       continue;
     }
     if (node.name === "goto") {
@@ -223,22 +224,30 @@ function workflowEnv(value: string | undefined): { lang: "javascript" | "typescr
   return { lang, version };
 }
 
-/** Map a validated XML document onto the hierarchical workflow model. Document order is preserved. */
-export function parseWorkflow(root: XmlElement): Workflow {
+function parseEnvironment(root: XmlElement): EnvironmentConfiguration {
   const { lang, version } = workflowEnv(optional(root, "env"));
   return {
-    type: "workflow",
-    identity: {
-      path: "/",
-      scopes: [],
-      index: 0,
-      ...(sourceOf(root) ? { source: sourceOf(root) } : {}),
-    },
     lang,
     version,
     dependencies: optional(root, "dependencies"),
-    mode: "sequential",
-    nodes: parseNodes(root, []),
+  };
+}
+
+/** Map a validated XML document onto the hierarchical workflow model. Document order is preserved. */
+export function parseWorkflow(root: XmlElement): Workflow {
+  return {
+    environment: parseEnvironment(root),
+    root: {
+      type: "workflow",
+      identity: {
+        path: "/",
+        scopes: [],
+        index: 0,
+        ...(sourceOf(root) ? { source: sourceOf(root) } : {}),
+      },
+      mode: "sequential",
+      nodes: parseNodes(root, []),
+    },
   };
 }
 

@@ -47,11 +47,11 @@ test('step parses in workflow and nested scopes with text, CDATA, and comments',
     </scope>
   </workflow>`);
   const workflow = await loadWorkflow(file);
-  assert.equal(workflow.nodes[0].identity.path, '/root');
-  assert.equal(workflow.nodes[1].nodes[0].content.includes('not prompt'), false);
-  assert.match(workflow.nodes[1].nodes[0].content, /Keep \{\{ wf\.getReturn\("\/root"\) \}\}/);
-  assert.equal(workflow.nodes[1].nodes[1].nodes[0].identity.path, '/outer/inner/deep');
-  assert.equal(workflow.nodes[1].nodes[1].nodes[0].content, 'export default () => 3');
+  assert.equal(workflow.root.nodes[0].identity.path, '/root');
+  assert.equal(workflow.root.nodes[1].nodes[0].content.includes('not prompt'), false);
+  assert.match(workflow.root.nodes[1].nodes[0].content, /Keep \{\{ wf\.getReturn\("\/root"\) \}\}/);
+  assert.equal(workflow.root.nodes[1].nodes[1].nodes[0].identity.path, '/outer/inner/deep');
+  assert.equal(workflow.root.nodes[1].nodes[1].nodes[0].content, 'export default () => 3');
 });
 
 test('retired XML tags and attributes are rejected', async () => {
@@ -263,7 +263,7 @@ test('timeout accepts 1 and 2147483647 and rejects values outside that range', a
   for (const timeout of ['1', '2147483647']) {
     const { file } = await writeWorkflow('timeout-ok.xml', `<workflow><step name="n" executor="code" timeout="${timeout}">export default () => 1</step></workflow>`);
     const workflow = await loadWorkflow(file);
-    assert.equal(workflow.nodes[0].timeout, Number(timeout));
+    assert.equal(workflow.root.nodes[0].timeout, Number(timeout));
   }
   for (const timeout of ['2147483648', '0', '-1', '1.5']) {
     const { dir, file } = await writeWorkflow('timeout-bad.xml', `<workflow><step name="n" executor="code" timeout="${timeout}">export default () => 1</step></workflow>`);

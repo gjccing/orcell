@@ -71,7 +71,7 @@ export async function buildWorkflowFile(path: string): Promise<BuildProduct> {
   let environment;
   let requirements;
   try {
-    requirements = resolveResources(workflow);
+    requirements = resolveResources(workflow.environment);
     environment = await new EnvironmentManager().prepare(requirements);
   } catch (error) {
     throw wrap("resource", error);

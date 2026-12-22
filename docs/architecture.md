@@ -12,8 +12,8 @@ The application API is `validateWorkflow`, `buildWorkflowFile`, `executeBuiltPro
 CLI
   └─ Application API
      └─ XML Structure Validation (schemas/workflow.xsd)
-     └─ XML Parser → hierarchical Workflow Model
-        └─ Semantic Validation (names, paths, scopes, goto targets)
+     └─ XML Parser → Workflow (Environment Configuration + Root Container)
+        └─ Semantic Validation (names, paths, nested containers, goto targets)
            └─ Executor config and output-schema validation
            └─ Resource Resolver → Resource Requirements
               └─ Environment Manager → Prepared Environment
@@ -36,11 +36,13 @@ CLI
 
 ## Workflow Model
 
-The core model is independent of XML, Node.js processes, and executor instances. `Workflow` is the root container. `Scope` is a recursive container with an execution mode; this version uses `sequential` only. XML `<step>` maps to one `Step`: `executor` is `code` or `llm`, `content` is the code source or the prompt, executor configuration is a typed object, an optional output contract holds the JSON Schema, an optional retry policy holds extra attempts, and an optional timeout is the per-attempt deadline in milliseconds. `input`, `goto`, and `exit` stay separate node types. `<description>` is a non-executable node. Comment markers are stripped from execution content and are not mixed into `content`, expressions, or schemas.
+The core model is independent of XML, Node.js processes, and executor instances. A loaded `Workflow` holds two separate parts: `EnvironmentConfiguration` (`env`, `dependencies`, and the resolved language/runtime declaration) and a root `ContainerDefinition`. The root container is the workflow itself and has no scope name. XML `<scope>` maps to a nested container with the same identity, child-node, document-order, and path structure. Nested containers inherit the workflow environment; they do not declare their own `env` or `dependencies`. XML `<step>` maps to one `Step`: `executor` is `code` or `llm`, `content` is the code source or the prompt, executor configuration is a typed object, an optional output contract holds the JSON Schema, an optional retry policy holds extra attempts, and an optional timeout is the per-attempt deadline in milliseconds. `input`, `goto`, and `exit` stay separate node types. `<description>` is a non-executable node. Comment markers are stripped from execution content and are not mixed into `content`, expressions, or schemas. Container definitions hold only static structure. They do not hold runtime state.
+
+`src/core/container.ts` walks containers and child nodes in document order. The same walk is used for nested lookup, input collection, artifact collection, and executor-contract checks. Path resolution stays in `src/runtime/path.ts`. This version unifies the static container model only. Container output, isolated containers, triggers, concurrency, container timeout, and container lifecycle are not implemented.
 
 Named nodes keep the existing scope path and node name. A step inside nested scopes is `/outer/inner/cell`. Unnamed `goto`, `exit`, and `description` nodes use the enclosing scope path. Identity may include the XML line number. It does not use a random id or a new XML id attribute.
 
-The parser preserves workflow and scope hierarchy and document order. It does not flatten scopes into a cell list. XML structure validation checks the XSD only. The parser then reads generic step attributes: `config` must be a JSON object, `output` must be JSON, and `retry` must be a positive integer, and `timeout` must be an integer from 1 through 2147483647. Semantic validation checks path-segment names, scope relationships, and goto target resolution through `src/runtime/path.ts`. Executor validation then checks supported executor names, executor-specific config, and JSON Schema legality. That check does not create a worker, download resources, call a model, or prepare an environment. `schemas/workflow.xsd` remains the external language specification.
+The parser preserves root and nested container hierarchy and document order. It does not flatten nested containers into a cell list. XML structure validation checks the XSD only. The parser then reads generic step attributes: `config` must be a JSON object, `output` must be JSON, and `retry` must be a positive integer, and `timeout` must be an integer from 1 through 2147483647. Semantic validation checks path-segment names, container relationships, and goto target resolution through `src/runtime/path.ts`. Executor validation then checks supported executor names, executor-specific config, and JSON Schema legality. That check does not create a worker, download resources, call a model, or prepare an environment. `schemas/workflow.xsd` remains the external language specification.
 
 After the environment is prepared, the workflow builder compiles every code cell and every expression into artifacts. The code generator then turns the hierarchical model into a JavaScript program. That program owns control flow and calls the runtime library for each step. There is no runtime workflow interpreter.
 
@@ -52,7 +54,7 @@ The public surface is `Runtime`, `WorkflowContext`, `ExecutorRegistry`, `invokeS
 
 ## Builder and artifacts
 
-`src/builder` walks the hierarchical workflow model, collects code cells and expressions, and asks a language-specific `ArtifactBuilder` to compile them. It does not parse XML, provision a runtime, install dependencies, schedule steps, call an LLM, execute a cell, or touch workflow context. Prompt `{{ }}` extraction lives in `src/runtime/expressions.ts` and is shared with interpolation. Expression values are still computed at runtime.
+`src/builder` walks the hierarchical container model, collects code cells and expressions, and asks a language-specific `ArtifactBuilder` to compile them. It does not parse XML, provision a runtime, install dependencies, schedule steps, call an LLM, execute a cell, or touch workflow context. Prompt `{{ }}` extraction lives in `src/runtime/expressions.ts` and is shared with interpolation. Expression values are still computed at runtime.
 
 An `Artifact` records id, kind (`code` or `expression`), language, format, environment identity, relative entry point, content hash, and compiler identity. LLM steps keep prompt, config, output contract, retry policy, and timeout on the workflow model; they do not get a fake module. The contract is not limited to JavaScript: a later language can emit a script or binary.
 
@@ -94,7 +96,7 @@ The code executor looks up a built artifact and invokes it through the run worke
 
 A run follows this order: load the workflow, resolve resource requirements, prepare one environment, build artifacts, generate the program, initialize the runtime, then execute that program. Resource resolution and environment materialization are separate. `validate` still performs only validation, including executor config and output schemas, and does not prepare an environment, build artifacts, or generate a program. `build` prepares, compiles, and generates without executing.
 
-`src/resources/resolver.ts` reads the workflow language, runtime version, and dependency declaration, selects a language adapter, and returns standardized `ResourceRequirements` plus a repeatable identity. It does not download a runtime, install dependencies, compile a cell, or start a process.
+`src/resources/resolver.ts` reads the workflow `EnvironmentConfiguration` language, runtime version, and dependency declaration, selects a language adapter, and returns standardized `ResourceRequirements` plus a repeatable identity. It does not walk the container tree, download a runtime, install dependencies, compile a cell, or start a process.
 
 `LanguageAdapter` is the language-specific contract: language support, runtime version resolution, dependency normalization, runtime provisioning, dependency install, lock reading, and environment validation. The Node adapter serves both JavaScript and TypeScript. A later Python, Go, or Rust adapter is registered in the adapter registry; the environment manager does not branch on language.
 

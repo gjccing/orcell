@@ -18,7 +18,7 @@ export interface NodeIdentity {
   source?: SourceLocation;
 }
 
-/** Current scopes execute in document order. Other modes can be added later. */
+/** Current containers execute in document order. Other modes can be added later. */
 export type ExecutionMode = "sequential";
 
 /** Open executor name. Current XML maps `code` and `llm`; other executors can add their own kind. */
@@ -101,38 +101,53 @@ export interface DescriptionNode {
   static: boolean;
 }
 
-export interface Scope {
-  type: "scope";
+/**
+ * Shared static structure of the root container and every nested container.
+ * It holds identity, child nodes, document order, and path information. It does not hold runtime state.
+ */
+export interface ContainerDefinition {
   identity: NodeIdentity;
-  name: string;
   mode: ExecutionMode;
-  nodes: WorkflowNode[];
+  nodes: ContainerNode[];
 }
 
+/** Nested container. XML `<scope name>` maps here. The name is one path segment. */
+export interface NestedContainer extends ContainerDefinition {
+  type: "scope";
+  name: string;
+}
+
+/** Root container. XML `<workflow>` maps here. It has no scope name. */
+export interface RootContainer extends ContainerDefinition {
+  type: "workflow";
+}
+
+export type Container = RootContainer | NestedContainer;
+
 /**
- * Nodes a workflow or scope may contain.
+ * Nodes a container may contain.
  * A new node type is added here and handled by the parser, semantic validator, and runtime.
  */
-export type WorkflowNode = Step | InputNode | GotoNode | ExitNode | DescriptionNode | Scope;
+export type ContainerNode = Step | InputNode | GotoNode | ExitNode | DescriptionNode | NestedContainer;
 
-/** Root container. Independent of XML, process, and executor instances. */
-export interface Workflow {
-  type: "workflow";
-  identity: NodeIdentity;
+/**
+ * Workflow-level execution environment. Nested containers inherit this declaration.
+ * Resource resolution reads this object; it is not part of the container tree.
+ */
+export interface EnvironmentConfiguration {
   /** Language from `<workflow env>`. Omitted in XML means javascript. */
   lang: "javascript" | "typescript";
   /** Node.js runtime from `<workflow env="lang@version">`. Omitted means the Node running Orcell. */
   version?: string;
   /** JSON object of npm package names to versions, shared by the workflow. */
   dependencies?: string;
-  mode: ExecutionMode;
-  nodes: WorkflowNode[];
 }
 
-export function isStep(node: WorkflowNode): node is Step {
-  return node.type === "step";
-}
-
-export function isScope(node: WorkflowNode): node is Scope {
-  return node.type === "scope";
+/**
+ * Loaded workflow. Environment configuration stays separate from the root container.
+ * Independent of XML, process, and executor instances.
+ */
+export interface Workflow {
+  environment: EnvironmentConfiguration;
+  root: RootContainer;
 }

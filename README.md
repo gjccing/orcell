@@ -100,7 +100,7 @@ orcell exec examples/jobs.xml --resume /path/to/resume.pdf --max-jobs 8 --limit-
 
 - `src/loaders/js.ts` — JavaScript source loader (no compilation).
 - `src/loaders/ts.ts` — TypeScript transpilation to ESM.
-- `src/resources/resolver.ts` — workflow language, runtime version, and dependency requirements.
+- `src/resources/resolver.ts` — workflow environment language, runtime version, and dependency requirements.
 - `src/resources/manager.ts` — environment cache, lock, and prepared environment.
 - `src/builder/` — workflow cell and expression artifacts.
 - `src/generator/` — generated JavaScript workflow program.

@@ -1,5 +1,5 @@
 import { fileURLToPath, pathToFileURL } from "node:url";
-import type { ExitNode, GotoNode, InputNode, Step, Workflow, WorkflowNode } from "../core/types.js";
+import type { ContainerNode, ExitNode, GotoNode, InputNode, Step, Workflow } from "../core/types.js";
 import { nodeKey } from "../builder/collect.js";
 import type { BuildResult } from "../builder/types.js";
 import { loggedScope, stableNodeId } from "../events/identity.js";
@@ -16,7 +16,7 @@ interface ScheduledNode {
   scopes: readonly string[];
 }
 
-function schedule(nodes: readonly WorkflowNode[], scopes: readonly string[]): ScheduledNode[] {
+function schedule(nodes: readonly ContainerNode[], scopes: readonly string[]): ScheduledNode[] {
   const inputs: ScheduledNode[] = [];
   const rest: ScheduledNode[] = [];
   for (const node of nodes) {
@@ -97,7 +97,7 @@ export function describeProgram(workflow: Workflow): {
   sourceMap: GeneratedProgram["sourceMap"];
   nodes: NodeCatalogEntry[];
 } {
-  const steps = schedule(workflow.nodes, []);
+  const steps = schedule(workflow.root.nodes, []);
   return {
     sourceMap: steps.map((entry, pc) => ({
       path: entry.node.identity.path,
@@ -121,7 +121,7 @@ export class JavaScriptProgramGenerator implements ProgramGenerator {
     version: string | null;
     identity?: string;
   }): GeneratedProgram {
-    const steps = schedule(input.workflow.nodes, []);
+    const steps = schedule(input.workflow.root.nodes, []);
     const described = describeProgram(input.workflow);
     const targets = new Map<string, number>();
     steps.forEach((entry, index) => {

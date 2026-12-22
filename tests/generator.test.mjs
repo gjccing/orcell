@@ -16,7 +16,7 @@ import { sha256 } from '../dist/resources/identity.js';
 const cli = resolve('dist/cli.js');
 
 async function prepared(dir, workflow) {
-  const environment = await new EnvironmentManager(undefined, join(dir, '.workflow')).prepare(resolveResources(workflow));
+  const environment = await new EnvironmentManager(undefined, join(dir, '.workflow')).prepare(resolveResources(workflow.environment));
   const build = await buildWorkflow(workflow, environment, new NodeArtifactBuilder(environment), join(dir, '.workflow'));
   return { environment, build };
 }
@@ -215,7 +215,7 @@ test('generated programs serialize special strings without changing data', async
     <step name="quote" executor="code"><![CDATA[export default () => "a\\"b"]]></step>
   </workflow>`);
   const workflow = await loadWorkflow(workflowPath);
-  workflow.nodes[0].content = 'export default () => "line\u2028sep"';
+  workflow.root.nodes[0].content = 'export default () => "line\u2028sep"';
   const { environment, build } = await prepared(dir, workflow);
   const program = new JavaScriptProgramGenerator().generate({
     workflow, build, environment, workflowPath, version: null,
