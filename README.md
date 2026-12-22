@@ -163,4 +163,6 @@ Detailed architecture and IPC: [docs/architecture.md](docs/architecture.md).
 
 v0.1.0 froze the XSD, `wf`, and the environment rules. Those stay as they are.
 
-Each run writes typed execution events to `.workflow/<timestamp>-<id>.log`. Each event has `schemaVersion`, `runId`, `type`, `sequence`, `timestamp`, and a payload. Each step writes `cell-start` and `cell-end`. Both include `scope`: `/` at the workflow, and `/outer/inner` inside nested scopes. `cell-end` includes `duration`, the elapsed milliseconds, and a terminal status. Local logs can contain sensitive business data.
+Each run writes typed execution events to `.workflow/<timestamp>-<id>.log`. Each event has `schemaVersion`, `runId`, `type`, `sequence`, `timestamp`, and a payload. Each step writes `cell-start` and `cell-end`. Both include `scope`: `/` at the workflow, and `/outer/inner` inside nested scopes. `cell-end` includes `duration`, the elapsed milliseconds, and a terminal status. Each container execution and instance writes start and end events with their own execution id and instance id. Those events are not step visits. Local logs can contain sensitive business data.
+
+A run owns one root container execution and one worker manager. Nested scopes start child executions that borrow that worker. Leaving a scope closes that child execution and does not close the shared worker or reset workflow context. Container output, isolated containers, triggers, concurrency, and container timeout are not implemented.

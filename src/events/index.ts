@@ -4,5 +4,5 @@ export { loggedScope, newAttemptId, newRunId, newVisitId, newWorkerId, stableNod
 export { EventPublisher } from "./publisher.js";
 export { JsonlEventSink } from "./jsonl.js";
 export { RunStateProjector } from "./projector.js";
-export type { NodeRecord, RunSnapshot, VisitRecord } from "./projector.js";
+export type { ContainerExecutionRecord, ContainerInstanceRecord, NodeRecord, RunSnapshot, VisitRecord } from "./projector.js";
 export { parseEventLog, projectEvents, replayRunEvents } from "./replay.js";

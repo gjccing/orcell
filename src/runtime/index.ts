@@ -20,6 +20,10 @@ export { executeGeneratedProgram } from "./bootstrap.js";
 export type { RunHandle, RunOptions } from "./bootstrap.js";
 export { loggedScope, runNode } from "./lifecycle.js";
 export type { NodeCall } from "./lifecycle.js";
+export { ContainerExecution, ContainerInstance, ContainerLifecycle, ancestorPaths, containerPath, outcomeFromError } from "./container-execution.js";
+export type { ExecutionOutcome, LifecycleState } from "./lifecycle-state.js";
+export { ResourceBag } from "./resources.js";
+export type { CleanupResult, LifecycleResource, ResourceOwnership } from "./resources.js";
 export type {
   ContextOperation,
   Executor,

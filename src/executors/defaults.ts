@@ -8,6 +8,7 @@ import { CodeExecutor } from "./code.js";
 import { LlmExecutor } from "./llm.js";
 import { ExecutorRegistry } from "../runtime/registry.js";
 import { Runtime } from "../runtime/session.js";
+import { ContainerLifecycle } from "../runtime/container-execution.js";
 import type { WorkflowContext } from "../runtime/context.js";
 import type { PreparedEnvironment } from "../resources/types.js";
 import { WorkerManager } from "../workers/manager.js";
@@ -54,8 +55,9 @@ export function createDefaultRuntime(
   const registry = new ExecutorRegistry();
   registry.register(new CodeExecutor(environment, build, workers));
   registry.register(new LlmExecutor(expressions));
+  const lifecycle = new ContainerLifecycle(events, signal);
   return {
-    runtime: new Runtime(wf, events, registry, expressions, signal, projector),
+    runtime: new Runtime(wf, events, registry, expressions, signal, projector, lifecycle),
     workers,
   };
 }

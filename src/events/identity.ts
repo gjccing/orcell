@@ -19,6 +19,14 @@ export function newAttemptId(): string {
   return randomUUID();
 }
 
+export function newContainerExecutionId(): string {
+  return randomUUID();
+}
+
+export function newContainerInstanceId(): string {
+  return randomUUID();
+}
+
 export function newWorkerId(): string {
   return randomUUID();
 }

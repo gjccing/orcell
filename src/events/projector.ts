@@ -37,6 +37,30 @@ export interface NodeRecord {
   visits: VisitRecord[];
 }
 
+export interface ContainerInstanceRecord {
+  instanceId: string;
+  executionId: string;
+  parentInstanceId?: string;
+  status: "running" | "succeeded" | "failed" | "cancelled" | "timed-out";
+  startedAt?: string;
+  finishedAt?: string;
+  duration?: number;
+  error?: string;
+}
+
+export interface ContainerExecutionRecord {
+  executionId: string;
+  definitionPath: string;
+  parentExecutionId?: string;
+  parentInstanceId?: string;
+  status: "running" | "succeeded" | "failed" | "cancelled" | "timed-out";
+  startedAt?: string;
+  finishedAt?: string;
+  duration?: number;
+  error?: string;
+  instances: ContainerInstanceRecord[];
+}
+
 export interface RunSnapshot {
   runId?: string;
   status: RunStatus | "unknown";
@@ -44,6 +68,7 @@ export interface RunSnapshot {
   observed: true;
   terminal?: TerminalStatus;
   nodes: NodeRecord[];
+  containers: ContainerExecutionRecord[];
 }
 
 function clone<T>(value: T): T {
@@ -56,6 +81,7 @@ export class RunStateProjector implements EventSink {
   private status: RunStatus | "unknown" = "unknown";
   private terminal: TerminalStatus | undefined;
   private readonly nodes = new Map<string, NodeRecord>();
+  private readonly containers = new Map<string, ContainerExecutionRecord>();
 
   write(event: ExecutionEvent): Promise<void> {
     this.apply(event);
@@ -83,6 +109,51 @@ export class RunStateProjector implements EventSink {
     if (event.type === "run-cancelled" && !this.terminal) {
       this.status = "cancelled";
       this.terminal = "cancelled";
+    }
+    if (event.type === "container-execution-start") {
+      this.containers.set(event.payload.containerExecutionId, {
+        executionId: event.payload.containerExecutionId,
+        definitionPath: event.payload.definitionPath,
+        ...(event.payload.parentExecutionId ? { parentExecutionId: event.payload.parentExecutionId } : {}),
+        ...(event.payload.parentInstanceId ? { parentInstanceId: event.payload.parentInstanceId } : {}),
+        status: "running",
+        startedAt: event.timestamp,
+        instances: [],
+      });
+      return;
+    }
+    if (event.type === "container-instance-start") {
+      const execution = this.containers.get(event.payload.containerExecutionId);
+      if (!execution) return;
+      if (!execution.instances.some((instance) => instance.instanceId === event.payload.containerInstanceId)) {
+        execution.instances.push({
+          instanceId: event.payload.containerInstanceId,
+          executionId: event.payload.containerExecutionId,
+          ...(event.payload.parentInstanceId ? { parentInstanceId: event.payload.parentInstanceId } : {}),
+          status: "running",
+          startedAt: event.timestamp,
+        });
+      }
+      return;
+    }
+    if (event.type === "container-instance-end") {
+      const execution = this.containers.get(event.payload.containerExecutionId);
+      const instance = execution?.instances.find((item) => item.instanceId === event.payload.containerInstanceId);
+      if (!instance || instance.status !== "running") return;
+      instance.status = event.payload.outcome;
+      instance.finishedAt = event.timestamp;
+      instance.duration = event.payload.duration;
+      if (event.payload.message) instance.error = event.payload.message;
+      return;
+    }
+    if (event.type === "container-execution-end") {
+      const execution = this.containers.get(event.payload.containerExecutionId);
+      if (!execution || execution.status !== "running") return;
+      execution.status = event.payload.outcome;
+      execution.finishedAt = event.timestamp;
+      execution.duration = event.payload.duration;
+      if (event.payload.message) execution.error = event.payload.message;
+      return;
     }
     const nodeId = event.nodeId;
     if (!nodeId) return;
@@ -144,6 +215,7 @@ export class RunStateProjector implements EventSink {
       observed: true,
       terminal: this.terminal,
       nodes: [...this.nodes.values()],
+      containers: [...this.containers.values()],
     });
   }
 

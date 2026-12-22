@@ -21,7 +21,7 @@ Orcell is a step-based XML workflow engine, not a visual editor. Each workflow i
 - `src/xml`: parse and validate input.
 - `src/app.ts`: application API for validate, build, execute, run, and status.
 - `src/core`: workflow model, container definition, container traversal, and semantic validation. `src/runtime/path.ts` is the only state and return path resolver. `<goto target>` uses that same function. A loaded workflow keeps `EnvironmentConfiguration` separate from the root container. Nested `<scope>` containers share that container structure and inherit the workflow environment.
-- `src/runtime`: workflow context, invocation, bootstrap, and lifecycle helpers.
+- `src/runtime`: workflow context, invocation, bootstrap, node visits, and container execution lifecycle. Container definitions stay static. Runtime `ContainerExecution` and `ContainerInstance` own run-time identity, cancellation, resource ownership, and cleanup.
 - `src/events`: execution event contract, publisher, JSONL sink, run state projector, and replay.
 - `src/loaders/js.ts`: JavaScript loader; `src/loaders/ts.ts`: TypeScript loader.
 - `src/resources`: resource requirement resolution and environment cache.
@@ -49,7 +49,8 @@ After `pnpm install && pnpm run build`:
 - Environment reuse is an exact match of the workflow's Node.js version, platform, architecture, and dependency specs.
 - Only JavaScript/TypeScript code runners exist.
 - No sandbox, imported local TS compilation, parallelism, or persistence across runs.
-- Static container model unifies workflow and scope structure. Container output, isolated containers, triggers, concurrency, container timeout, and container lifecycle are not implemented.
+- Static container model unifies workflow and scope structure. Container execution lifecycle is implemented for sequential runs. Container output, isolated containers, triggers, concurrency, and container timeout are not implemented.
+- A CLI `SIGKILL` can still leave a detached process group. That remains technical debt.
 - v0.1.0 freezes the XSD, `wf`, and the environment rules. v0.0.0 keeps those and changes the CLI: `exec` runs a workflow file, `alias` records a name, and `run` executes that name.
 
 When changing this project, first preserve a working `validate` + `exec` path, and keep the CLI scope minimal.

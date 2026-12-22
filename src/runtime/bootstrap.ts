@@ -118,9 +118,11 @@ export async function executeGeneratedProgram(
   };
   options.onReady?.(handle);
   let workers: WorkerManager | undefined;
+  let runtime: Runtime | undefined;
   let terminal = false;
   const cancel = () => {
     controller.abort();
+    runtime?.cancelContainers();
     void closeWorkers(workers);
   };
   process.once("SIGINT", cancel);
@@ -130,6 +132,7 @@ export async function executeGeneratedProgram(
     if (controller.signal.aborted) throw new CancelledError();
     const session = createDefaultRuntime(wf, payload.environment, events, payload.build, controller.signal, projector);
     workers = session.workers;
+    runtime = session.runtime;
     await events.publish({
       type: "run-start",
       programIdentity: payload.programIdentity,
@@ -147,15 +150,30 @@ export async function executeGeneratedProgram(
         ...(payload.nodes ? { nodes: payload.nodes } : {}),
       },
     });
+    await runtime.openRoot();
+    runtime.lifecycle.ownRoot({
+      name: "worker-manager",
+      close: () => closeWorkers(workers),
+    });
     const result = await run(session.runtime);
+    const cleanup = await runtime.finishContainers("succeeded");
+    const cleanupError = runtime.cleanupFailure(cleanup);
     await closeWorkers(workers);
     workers = undefined;
+    if (cleanupError) throw cleanupError;
     if (!terminal) {
       terminal = true;
       await events.publish({ type: "run-end", payload: { status: "succeeded", result } });
     }
     return result;
   } catch (error) {
+    if (runtime) {
+      try {
+        await runtime.failContainers(error);
+      } catch (cleanupError) {
+        reportObservability(cleanupError);
+      }
+    }
     await closeWorkers(workers);
     workers = undefined;
     if (!terminal) {
@@ -176,6 +194,13 @@ export async function executeGeneratedProgram(
   } finally {
     process.off("SIGINT", cancel);
     process.off("SIGTERM", cancel);
+    if (runtime) {
+      try {
+        await runtime.finishContainers(controller.signal.aborted ? "cancelled" : "failed");
+      } catch (cleanupError) {
+        reportObservability(cleanupError);
+      }
+    }
     await closeWorkers(workers);
     try {
       await events.close();

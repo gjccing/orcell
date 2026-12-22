@@ -16,9 +16,25 @@ interface ScheduledNode {
   scopes: readonly string[];
 }
 
-function schedule(nodes: readonly ContainerNode[], scopes: readonly string[]): ScheduledNode[] {
-  const inputs: ScheduledNode[] = [];
-  const rest: ScheduledNode[] = [];
+interface ContainerBoundary {
+  type: "enter" | "leave";
+  path: string;
+  scopes: readonly string[];
+}
+
+type ProgramOp = ScheduledNode | ContainerBoundary;
+
+function isBoundary(op: ProgramOp): op is ContainerBoundary {
+  return "type" in op && (op.type === "enter" || op.type === "leave");
+}
+
+function containerPath(scopes: readonly string[]): string {
+  return scopes.length === 0 ? "/" : `/${scopes.join("/")}`;
+}
+
+function schedule(nodes: readonly ContainerNode[], scopes: readonly string[]): ProgramOp[] {
+  const inputs: ProgramOp[] = [];
+  const rest: ProgramOp[] = [];
   for (const node of nodes) {
     if (node.type === "description") continue;
     if (node.type === "input") {
@@ -26,7 +42,10 @@ function schedule(nodes: readonly ContainerNode[], scopes: readonly string[]): S
       continue;
     }
     if (node.type === "scope") {
-      rest.push(...schedule(node.nodes, [...scopes, node.name]));
+      const nested = [...scopes, node.name];
+      rest.push({ type: "enter", path: containerPath(nested), scopes: nested });
+      rest.push(...schedule(node.nodes, nested));
+      rest.push({ type: "leave", path: containerPath(nested), scopes: nested });
       continue;
     }
     rest.push({ node, scopes });
@@ -34,14 +53,22 @@ function schedule(nodes: readonly ContainerNode[], scopes: readonly string[]): S
   return [...inputs, ...rest];
 }
 
+function scheduledNodes(ops: readonly ProgramOp[]): ScheduledNode[] {
+  return ops.filter((op): op is ScheduledNode => !isBoundary(op));
+}
+
 function insideScope(scopes: readonly string[], boundary: readonly string[]): boolean {
   if (boundary.length === 0) return true;
   return scopes.length >= boundary.length && boundary.every((name, index) => scopes[index] === name);
 }
 
-function indexAfterScope(scheduleList: readonly ScheduledNode[], from: number, boundary: readonly string[]): number {
+function indexAfterScope(scheduleList: readonly ProgramOp[], from: number, boundary: readonly string[]): number {
+  if (boundary.length === 0) return scheduleList.length;
+  const path = containerPath(boundary);
   for (let index = from + 1; index < scheduleList.length; index += 1) {
-    if (!insideScope(scheduleList[index].scopes, boundary)) return index;
+    const op = scheduleList[index];
+    if (isBoundary(op) && op.type === "leave" && op.path === path) return index;
+    if (!isBoundary(op) && !insideScope(op.scopes, boundary)) return index;
   }
   return scheduleList.length;
 }
@@ -97,13 +124,14 @@ export function describeProgram(workflow: Workflow): {
   sourceMap: GeneratedProgram["sourceMap"];
   nodes: NodeCatalogEntry[];
 } {
-  const steps = schedule(workflow.root.nodes, []);
+  const ops = schedule(workflow.root.nodes, []);
+  const steps = scheduledNodes(ops);
   return {
-    sourceMap: steps.map((entry, pc) => ({
+    sourceMap: ops.flatMap((entry, pc) => isBoundary(entry) ? [] : [{
       path: entry.node.identity.path,
       line: entry.node.identity.source?.line,
       pc,
-    })),
+    }]),
     nodes: catalog(steps),
   };
 }
@@ -121,17 +149,30 @@ export class JavaScriptProgramGenerator implements ProgramGenerator {
     version: string | null;
     identity?: string;
   }): GeneratedProgram {
-    const steps = schedule(input.workflow.root.nodes, []);
+    const ops = schedule(input.workflow.root.nodes, []);
+    const steps = scheduledNodes(ops);
     const described = describeProgram(input.workflow);
     const targets = new Map<string, number>();
-    steps.forEach((entry, index) => {
-      if (entry.node.type === "step") targets.set(cellReturnPath(entry.scopes, entry.node.name), index);
+    ops.forEach((entry, index) => {
+      if (!isBoundary(entry) && entry.node.type === "step") {
+        targets.set(cellReturnPath(entry.scopes, entry.node.name), index);
+      }
     });
 
     const cases: string[] = [];
-    for (let index = 0; index < steps.length; index += 1) {
-      const { node, scopes } = steps[index];
+    for (let index = 0; index < ops.length; index += 1) {
+      const op = ops[index];
       const next = index + 1;
+      if (isBoundary(op)) {
+        const method = op.type === "enter" ? "enterContainer" : "leaveContainer";
+        cases.push(`    case ${index}: { // ${comment(`${op.type} ${op.path}`)}
+      await runtime.${method}(${literal(op.path)});
+      pc = ${next};
+      break;
+    }`);
+        continue;
+      }
+      const { node, scopes } = op;
       if (node.type === "input") {
         cases.push(`    case ${index}: { // ${comment(`input ${node.identity.path}${node.identity.source ? ` line ${node.identity.source.line}` : ""}`)}
       await runtime.runNode(${nodeMeta(node, scopes)}, async () => {
@@ -162,7 +203,7 @@ export class JavaScriptProgramGenerator implements ProgramGenerator {
       }
       if (node.type === "exit") {
         const boundary = node.stop === "all" ? [] : scopes;
-        const leaveTo = indexAfterScope(steps, index, boundary);
+        const leaveTo = indexAfterScope(ops, index, boundary);
         cases.push(`    case ${index}: { // ${comment(`exit ${node.identity.path}${node.identity.source ? ` line ${node.identity.source.line}` : ""}`)}
       await runtime.runNode(${nodeMeta(node, scopes)}, async () => {
         const value = await runtime.evaluate(${literal(node.condition)}, ${literal(scopes)});
@@ -209,7 +250,7 @@ const payload = ${literal(payload)};
 async function run(runtime) {
   let result;
   let pc = 0;
-  while (pc >= 0 && pc < ${steps.length}) {
+  while (pc >= 0 && pc < ${ops.length}) {
     switch (pc) {
 ${cases.join("\n")}
       default:

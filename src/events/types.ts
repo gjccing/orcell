@@ -80,7 +80,39 @@ export type ExecutionEvent =
     cachedInputTokens?: number;
     reasoningTokens?: number;
   }>
-  | Envelope<"environment", { cell: string; hash: string; path: string }>;
+  | Envelope<"environment", { cell: string; hash: string; path: string }>
+  | Envelope<"container-execution-start", {
+    definitionPath: string;
+    containerExecutionId: string;
+    parentExecutionId?: string;
+    parentInstanceId?: string;
+  }>
+  | Envelope<"container-execution-end", {
+    definitionPath: string;
+    containerExecutionId: string;
+    parentExecutionId?: string;
+    parentInstanceId?: string;
+    outcome: "succeeded" | "failed" | "cancelled" | "timed-out";
+    duration: number;
+    message?: string;
+  }>
+  | Envelope<"container-instance-start", {
+    definitionPath: string;
+    containerExecutionId: string;
+    containerInstanceId: string;
+    parentExecutionId?: string;
+    parentInstanceId?: string;
+  }>
+  | Envelope<"container-instance-end", {
+    definitionPath: string;
+    containerExecutionId: string;
+    containerInstanceId: string;
+    parentExecutionId?: string;
+    parentInstanceId?: string;
+    outcome: "succeeded" | "failed" | "cancelled" | "timed-out";
+    duration: number;
+    message?: string;
+  }>;
 
 export type EventType = ExecutionEvent["type"];
 export type EventPayload<T extends EventType> = Extract<ExecutionEvent, { type: T }>["payload"];
