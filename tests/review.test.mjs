@@ -14,7 +14,7 @@ import { ContainerScheduler } from '../dist/runtime/scheduler.js';
 import { createTestTriggerRegistry } from '../dist/triggers/defaults.js';
 import { cloneTriggerEvent } from '../dist/triggers/types.js';
 import { BaseTriggerSubscription } from '../dist/triggers/subscription.js';
-import { TimeoutError } from '../dist/runtime/errors.js';
+import { CancelledError, TimeoutError } from '../dist/runtime/errors.js';
 
 async function writeWorkflow(name, xml) {
   const dir = await mkdtemp(join(tmpdir(), 'orcell-review-'));
@@ -90,12 +90,13 @@ class DelayedOpenSubscription extends BaseTriggerSubscription {
   }
 }
 
-function delayedProvider(gate) {
+function delayedProvider(gate, entered) {
   return {
     type: 'delayed',
     continuous: true,
     validateConfig() {},
     async open(input) {
+      entered?.();
       await gate.promise;
       if (input.signal.aborted) throw input.signal.reason ?? new Error('aborted');
       return new DelayedOpenSubscription(input.signal);
@@ -133,9 +134,11 @@ async function collect(run) {
 test('lifetime during initialization and before provider.open resolves', async () => {
   const clock = new FakeClock();
   let release;
+  let entered;
+  const started = new Promise((resolve) => { entered = resolve; });
   const gate = { promise: new Promise((resolve) => { release = resolve; }) };
   const registry = createTestTriggerRegistry();
-  registry.register(delayedProvider(gate));
+  registry.register(delayedProvider(gate, entered));
   const { session, events } = runtime({ clock, triggers: registry });
   const seen = [];
   events.subscribe((event) => { seen.push(event); });
@@ -146,6 +149,7 @@ test('lifetime during initialization and before provider.open resolves', async (
     runs: 'unlimited',
     lifetime: 10,
   });
+  await started;
   clock.advance(10);
   release();
   await beginning;
@@ -162,12 +166,15 @@ test('provider late resolution after lifetime disposes the subscription', async 
   let release;
   const gate = { promise: new Promise((resolve) => { release = resolve; }) };
   let disposed = 0;
+  let entered;
+  const started = new Promise((resolve) => { entered = resolve; });
   const registry = createTestTriggerRegistry();
   registry.register({
     type: 'late',
     continuous: true,
     validateConfig() {},
     async open() {
+      entered();
       await gate.promise;
       return {
         async next() { return undefined; },
@@ -184,10 +191,12 @@ test('provider late resolution after lifetime disposes the subscription', async 
     runs: 'unlimited',
     lifetime: 5,
   });
+  await started;
   clock.advance(5);
   release();
   await beginning;
   assert.equal(disposed, 1);
+  assert.equal(session.scheduler.get('/')?.runsUsed, 0);
   assert.equal(await session.takeInstance('/', false), false);
   await session.finishContainers('succeeded');
   await events.close();
@@ -310,7 +319,7 @@ test('multiple activation cleanup failures do not skip later activations', async
   await session.beginActivation('/box', { path: '/box', trigger: { type: 'stop-throws', config: {} }, runs: 1 });
   assert.equal(await session.takeInstance('/box', false), true);
   await session.finishInstance('/box');
-  await session.leaveContainer('/box');
+  await assert.rejects(() => session.leaveContainer('/box'), /cleanup failed|stop failed/);
   await session.finishInstance('/');
   const cleanup = await session.finishContainers('succeeded');
   assert.equal(session.scheduler.activationCount(), 0);
@@ -351,6 +360,8 @@ test('lifetime cleanup failure is received and does not become unhandled', async
   const onReject = (error) => { rejections.push(error); };
   process.on('unhandledRejection', onReject);
   const { session, events } = runtime({ clock, triggers: registry });
+  const seen = [];
+  events.subscribe((event) => { seen.push(event); });
   await session.openRoot();
   await session.beginActivation('/', {
     path: '/',
@@ -360,9 +371,16 @@ test('lifetime cleanup failure is received and does not become unhandled', async
   });
   clock.advance(5);
   await new Promise((resolve) => setTimeout(resolve, 20));
-  await session.finishContainers('succeeded');
+  const pending = session.scheduler.get('/');
+  assert.equal(pending?.cleanup?.failures.some((failure) => failure.name === 'lifetime-stop:/' && failure.message === 'lifetime stop failed'), true);
+  const cleanup = await session.finishContainers('succeeded');
   process.off('unhandledRejection', onReject);
   assert.equal(rejections.length, 0);
+  assert.equal(cleanup.failures.some((failure) => failure.message === 'lifetime stop failed'), true);
+  assert.equal(session.scheduler.get('/')?.outcome, 'failed');
+  assert.equal(session.scheduler.get('/')?.reason, 'cleanup');
+  assert.equal(session.lifecycle.outcome, 'failed');
+  assert.equal(seen.find((event) => event.type === 'container-activation-end')?.payload.outcome, 'failed');
   await events.close();
 });
 
@@ -675,3 +693,584 @@ test('cleanup after body failure, goto unwind, and exit all leaves an empty acti
   </workflow>`);
   await runLogged(exitAll.dir, exitAll.file);
 });
+
+function terminalOf(seen, path = '/') {
+  return seen.find((event) => event.type === 'container-activation-end' && event.payload.definitionPath === path);
+}
+
+test('lifetime expiry and provider.next ordinary failure keeps the provider error', async () => {
+  const clock = new FakeClock();
+  const boom = new Error('provider boom');
+  const registry = createTestTriggerRegistry();
+  registry.register({
+    type: 'boom-next',
+    continuous: true,
+    validateConfig() {},
+    async open() {
+      return {
+        async next() {
+          clock.advance(11);
+          throw boom;
+        },
+        async stop() {},
+        async dispose() {},
+      };
+    },
+  });
+  const { session, events } = runtime({ clock, triggers: registry });
+  const seen = [];
+  events.subscribe((event) => { seen.push(event); });
+  await session.openRoot();
+  await session.beginActivation('/', { path: '/', trigger: { type: 'boom-next', config: {} }, runs: 1, lifetime: 10 });
+  await assert.rejects(() => session.takeInstance('/', false), (error) => error === boom);
+  const activation = session.scheduler.get('/');
+  assert.equal(activation?.outcome, 'failed');
+  assert.equal(activation?.reason, 'provider-next');
+  await session.finishContainers('failed');
+  assert.equal(session.lifecycle.outcome, 'failed');
+  assert.equal(terminalOf(seen)?.payload.outcome, 'failed');
+  assert.equal(terminalOf(seen)?.payload.reason, 'provider-next');
+  await events.close();
+});
+
+test('lifetime expiry and provider.open ordinary failure keeps the provider error', async () => {
+  const clock = new FakeClock();
+  const boom = new Error('open boom');
+  const registry = createTestTriggerRegistry();
+  registry.register({
+    type: 'boom-open',
+    continuous: true,
+    validateConfig() {},
+    async open() {
+      clock.advance(11);
+      throw boom;
+    },
+  });
+  const { session, events } = runtime({ clock, triggers: registry });
+  const seen = [];
+  events.subscribe((event) => { seen.push(event); });
+  await session.openRoot();
+  await assert.rejects(() => session.beginActivation('/', {
+    path: '/',
+    trigger: { type: 'boom-open', config: {} },
+    runs: 1,
+    lifetime: 10,
+  }), (error) => error === boom);
+  const activation = session.scheduler.get('/');
+  assert.equal(activation?.outcome, 'failed');
+  assert.equal(activation?.reason, 'provider-init');
+  await session.finishContainers('failed');
+  assert.equal(session.lifecycle.outcome, 'failed');
+  assert.equal(terminalOf(seen)?.payload.outcome, 'failed');
+  assert.equal(terminalOf(seen)?.payload.reason, 'provider-init');
+  await events.close();
+});
+
+test('lifetime stop cancellation drains without treating the run as failed', async () => {
+  const clock = new FakeClock();
+  const { session, events } = runtime({ clock });
+  const seen = [];
+  events.subscribe((event) => { seen.push(event); });
+  await session.openRoot();
+  await session.beginActivation('/', {
+    path: '/',
+    trigger: { type: 'controllable', config: {} },
+    runs: 'unlimited',
+    lifetime: 10,
+  });
+  const pending = session.takeInstance('/', false);
+  clock.advance(10);
+  assert.equal(await pending, false);
+  assert.equal(session.scheduler.get('/')?.lifetimeExpired, true);
+  await session.finishContainers('succeeded');
+  assert.equal(session.scheduler.get('/')?.outcome, 'succeeded');
+  assert.equal(session.scheduler.get('/')?.reason, 'lifetime');
+  assert.equal(session.lifecycle.outcome, 'succeeded');
+  assert.equal(terminalOf(seen)?.payload.outcome, 'succeeded');
+  assert.equal(terminalOf(seen)?.payload.reason, 'lifetime');
+  await events.close();
+});
+
+test('external cancellation and lifetime expiry keep cancellation', async () => {
+  const clock = new FakeClock();
+  const controller = new AbortController();
+  const { session, events } = runtime({ clock, signal: controller.signal });
+  const seen = [];
+  events.subscribe((event) => { seen.push(event); });
+  await session.openRoot();
+  await session.beginActivation('/', {
+    path: '/',
+    trigger: { type: 'controllable', config: {} },
+    runs: 'unlimited',
+    lifetime: 10,
+  });
+  const pending = session.takeInstance('/', false);
+  clock.advance(10);
+  controller.abort();
+  session.cancelContainers();
+  await assert.rejects(() => pending, (error) => error instanceof CancelledError);
+  await session.finishContainers('cancelled');
+  assert.equal(session.scheduler.get('/')?.outcome, 'cancelled');
+  assert.equal(session.lifecycle.outcome, 'cancelled');
+  assert.equal(terminalOf(seen)?.payload.outcome, 'cancelled');
+  await events.close();
+});
+
+test('parent timeout and lifetime expiry keep timeout', async () => {
+  const clock = new FakeClock();
+  const registry = createTestTriggerRegistry();
+  const { session, events } = runtime({ clock, triggers: registry });
+  const seen = [];
+  events.subscribe((event) => { seen.push(event); });
+  await session.openRoot();
+  await session.beginActivation('/', {
+    path: '/',
+    trigger: { type: 'cli', config: {} },
+    runs: 1,
+    timeout: 5,
+    lifetime: 10,
+  });
+  assert.equal(await session.takeInstance('/', false), true);
+  const timeout = session.scheduler.instanceSignal('/');
+  clock.advance(10);
+  assert.equal(timeout?.aborted, true);
+  assert.equal(timeout?.reason instanceof TimeoutError, true);
+  await assert.rejects(() => session.finishInstance('/'), (error) => error instanceof TimeoutError || /timed out/.test(String(error)));
+  await session.finishContainers('timed-out');
+  assert.equal(session.scheduler.get('/')?.outcome, 'timed-out');
+  assert.equal(session.lifecycle.outcome, 'timed-out');
+  assert.equal(terminalOf(seen)?.payload.outcome, 'timed-out');
+  await events.close();
+});
+
+test('provider failure after lifetime stop keeps the original failure', async () => {
+  const clock = new FakeClock();
+  const boom = new Error('late provider boom');
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const registry = createTestTriggerRegistry();
+  registry.register({
+    type: 'after-life',
+    continuous: true,
+    validateConfig() {},
+    async open() {
+      return {
+        async next() {
+          await gate;
+          throw boom;
+        },
+        async stop() {},
+        async dispose() {},
+      };
+    },
+  });
+  const { session, events } = runtime({ clock, triggers: registry });
+  const seen = [];
+  events.subscribe((event) => { seen.push(event); });
+  await session.openRoot();
+  await session.beginActivation('/', {
+    path: '/',
+    trigger: { type: 'after-life', config: {} },
+    runs: 1,
+    lifetime: 10,
+  });
+  const pending = session.takeInstance('/', false);
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  release();
+  await assert.rejects(() => pending, (error) => error === boom);
+  clock.advance(10);
+  assert.equal(session.scheduler.get('/')?.outcome, 'failed');
+  assert.equal(session.scheduler.get('/')?.reason, 'provider-next');
+  await session.finishContainers('failed');
+  assert.equal(session.lifecycle.outcome, 'failed');
+  assert.equal(terminalOf(seen)?.payload.reason, 'provider-next');
+  await events.close();
+});
+
+async function lateCleanupSession(kind) {
+  const clock = new FakeClock();
+  let release;
+  let entered;
+  const started = new Promise((resolve) => { entered = resolve; });
+  const gate = new Promise((resolve) => { release = resolve; });
+  const registry = createTestTriggerRegistry();
+  registry.register({
+    type: kind,
+    continuous: true,
+    validateConfig() {},
+    async open() {
+      entered();
+      await gate;
+      return {
+        async next() { return undefined; },
+        async stop() { if (kind !== 'late-dispose') throw new Error('late stop failed'); },
+        async dispose() { if (kind !== 'late-stop') throw new Error('late dispose failed'); },
+      };
+    },
+  });
+  const { session, events } = runtime({ clock, triggers: registry });
+  const seen = [];
+  events.subscribe((event) => { seen.push(event); });
+  await session.openRoot();
+  const beginning = session.beginActivation('/', { path: '/', trigger: { type: kind, config: {} }, runs: 1, lifetime: 5 });
+  await started;
+  clock.advance(5);
+  release();
+  await beginning;
+  return { session, events, seen };
+}
+
+test('late stop failure only is retained after close', async () => {
+  const { session, events, seen } = await lateCleanupSession('late-stop');
+  assert.equal(session.scheduler.get('/')?.cleanup?.failures.length, 1);
+  const cleanup = await session.finishContainers('succeeded');
+  assert.equal(cleanup.failures.length, 1);
+  assert.equal(cleanup.failures[0].name, 'late-stop:/');
+  assert.equal(cleanup.failures[0].message, 'late stop failed');
+  assert.equal(session.scheduler.get('/')?.outcome, 'failed');
+  assert.equal(session.scheduler.get('/')?.reason, 'cleanup');
+  assert.equal(session.lifecycle.outcome, 'failed');
+  assert.equal(terminalOf(seen)?.payload.outcome, 'failed');
+  await events.close();
+});
+
+test('late dispose failure only is retained after close', async () => {
+  const { session, events, seen } = await lateCleanupSession('late-dispose');
+  const cleanup = await session.finishContainers('succeeded');
+  assert.equal(cleanup.failures.length, 1);
+  assert.equal(cleanup.failures[0].name, 'late-dispose:/');
+  assert.equal(session.scheduler.get('/')?.outcome, 'failed');
+  assert.equal(session.lifecycle.outcome, 'failed');
+  assert.equal(terminalOf(seen)?.payload.outcome, 'failed');
+  await events.close();
+});
+
+test('late stop and dispose failures are both retained', async () => {
+  const { session, events, seen } = await lateCleanupSession('late-both');
+  assert.equal(session.scheduler.get('/')?.cleanup?.failures.length, 2);
+  const cleanup = await session.finishContainers('succeeded');
+  assert.equal(cleanup.failures.length, 2);
+  assert.deepEqual(cleanup.failures.map((failure) => failure.name).sort(), ['late-dispose:/', 'late-stop:/']);
+  assert.equal(session.scheduler.get('/')?.outcome, 'failed');
+  assert.equal(session.lifecycle.outcome, 'failed');
+  assert.equal(terminalOf(seen)?.payload.outcome, 'failed');
+  await events.close();
+});
+
+test('lifetime stop failure followed by successful cleanup is retained', async () => {
+  const clock = new FakeClock();
+  const registry = createTestTriggerRegistry();
+  registry.register({
+    type: 'life-stop',
+    continuous: true,
+    validateConfig() {},
+    async open() {
+      return {
+        async next() { return new Promise(() => {}); },
+        async stop() { throw new Error('lifetime stop failed'); },
+        async dispose() {},
+      };
+    },
+  });
+  const { session, events } = runtime({ clock, triggers: registry });
+  const seen = [];
+  events.subscribe((event) => { seen.push(event); });
+  await session.openRoot();
+  await session.beginActivation('/', { path: '/', trigger: { type: 'life-stop', config: {} }, runs: 'unlimited', lifetime: 5 });
+  clock.advance(5);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  const cleanup = await session.finishContainers('succeeded');
+  assert.equal(cleanup.failures.some((failure) => failure.name === 'lifetime-stop:/'), true);
+  assert.equal(session.scheduler.get('/')?.outcome, 'failed');
+  assert.equal(session.lifecycle.outcome, 'failed');
+  assert.equal(terminalOf(seen)?.payload.outcome, 'failed');
+  await events.close();
+});
+
+test('lifetime stop failure followed by another cleanup failure keeps both', async () => {
+  const clock = new FakeClock();
+  const registry = createTestTriggerRegistry();
+  registry.register({
+    type: 'life-both',
+    continuous: true,
+    validateConfig() {},
+    async open() {
+      return {
+        async next() { return new Promise(() => {}); },
+        async stop() { throw new Error('lifetime stop failed'); },
+        async dispose() { throw new Error('dispose failed'); },
+      };
+    },
+  });
+  const { session, events } = runtime({ clock, triggers: registry });
+  await session.openRoot();
+  await session.beginActivation('/', { path: '/', trigger: { type: 'life-both', config: {} }, runs: 'unlimited', lifetime: 5 });
+  clock.advance(5);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  const cleanup = await session.finishContainers('succeeded');
+  assert.equal(cleanup.failures.some((failure) => failure.name === 'lifetime-stop:/' && failure.message === 'lifetime stop failed'), true);
+  assert.equal(cleanup.failures.some((failure) => /dispose failed/.test(failure.message)), true);
+  assert.equal(session.scheduler.get('/')?.outcome, 'failed');
+  await events.close();
+});
+
+test('primary failure combined with cleanup failure keeps the primary outcome', async () => {
+  const registry = createTestTriggerRegistry();
+  registry.register(throwingSubscription('stop-throws'));
+  const { session, events } = runtime({ triggers: registry });
+  const seen = [];
+  events.subscribe((event) => { seen.push(event); });
+  await session.openRoot();
+  await session.beginActivation('/', { path: '/', trigger: { type: 'stop-throws', config: {} }, runs: 1 });
+  assert.equal(await session.takeInstance('/', false), true);
+  session.scheduler.recordOutcome('/', 'failed', 'body');
+  const cleanup = await session.finishContainers('failed');
+  assert.equal(session.scheduler.get('/')?.outcome, 'failed');
+  assert.equal(session.scheduler.get('/')?.reason, 'body');
+  assert.equal(cleanup.failures.some((failure) => /stop failed/.test(failure.message)), true);
+  assert.equal(session.lifecycle.outcome, 'failed');
+  assert.equal(terminalOf(seen)?.payload.outcome, 'failed');
+  assert.equal(terminalOf(seen)?.payload.reason, 'body');
+  await events.close();
+});
+
+test('timeout combined with cleanup failure keeps timeout', async () => {
+  const registry = createTestTriggerRegistry();
+  registry.register(throwingSubscription('stop-throws'));
+  const { session, events } = runtime({ triggers: registry });
+  await session.openRoot();
+  await session.beginActivation('/', { path: '/', trigger: { type: 'stop-throws', config: {} }, runs: 1 });
+  assert.equal(await session.takeInstance('/', false), true);
+  session.scheduler.recordOutcome('/', 'timed-out', 'timeout');
+  const cleanup = await session.finishContainers('timed-out');
+  assert.equal(session.scheduler.get('/')?.outcome, 'timed-out');
+  assert.equal(session.scheduler.get('/')?.reason, 'timeout');
+  assert.equal(cleanup.failures.length > 0, true);
+  await events.close();
+});
+
+test('external cancellation combined with cleanup failure keeps cancellation', async () => {
+  const registry = createTestTriggerRegistry();
+  registry.register(throwingSubscription('stop-throws'));
+  const controller = new AbortController();
+  const { session, events } = runtime({ triggers: registry, signal: controller.signal });
+  await session.openRoot();
+  await session.beginActivation('/', { path: '/', trigger: { type: 'stop-throws', config: {} }, runs: 1 });
+  assert.equal(await session.takeInstance('/', false), true);
+  controller.abort();
+  session.cancelContainers();
+  session.scheduler.recordOutcome('/', 'cancelled', 'cancelled');
+  const cleanup = await session.finishContainers('cancelled');
+  assert.equal(session.scheduler.get('/')?.outcome, 'cancelled');
+  assert.equal(cleanup.failures.length > 0, true);
+  assert.equal(session.lifecycle.outcome, 'cancelled');
+  await events.close();
+});
+
+test('nested cleanup failure propagates to the parent result', async () => {
+  const registry = createTestTriggerRegistry();
+  registry.register(throwingSubscription('both-throw'));
+  const { session, events } = runtime({ triggers: registry });
+  await session.openRoot();
+  await session.beginActivation('/', { path: '/', trigger: { type: 'cli', config: {} }, runs: 1 });
+  assert.equal(await session.takeInstance('/', false), true);
+  await session.enterContainer('/box');
+  await session.beginActivation('/box', { path: '/box', trigger: { type: 'both-throw', config: {} }, runs: 1 });
+  assert.equal(await session.takeInstance('/box', false), true);
+  await session.finishInstance('/box');
+  await assert.rejects(() => session.leaveContainer('/box'), /cleanup failed|stop failed|dispose failed/);
+  await session.finishInstance('/');
+  const cleanup = await session.finishContainers('failed');
+  assert.equal(cleanup.failures.some((failure) => /stop failed/.test(failure.message)), true);
+  assert.equal(cleanup.failures.some((failure) => /dispose failed/.test(failure.message)), true);
+  assert.equal(session.lifecycle.outcome, 'failed');
+  await events.close();
+});
+
+test('cleanup failures are not recorded twice', async () => {
+  const clock = new FakeClock();
+  let release;
+  let entered;
+  const started = new Promise((resolve) => { entered = resolve; });
+  const gate = new Promise((resolve) => { release = resolve; });
+  const registry = createTestTriggerRegistry();
+  registry.register({
+    type: 'dup-late',
+    continuous: true,
+    validateConfig() {},
+    async open() {
+      entered();
+      await gate;
+      return {
+        async next() {},
+        async stop() { throw new Error('late stop failed'); },
+        async dispose() { throw new Error('late dispose failed'); },
+      };
+    },
+  });
+  const { session, events } = runtime({ clock, triggers: registry });
+  await session.openRoot();
+  const beginning = session.beginActivation('/', { path: '/', trigger: { type: 'dup-late', config: {} }, runs: 1, lifetime: 5 });
+  await started;
+  clock.advance(5);
+  release();
+  await beginning;
+  const first = await session.scheduler.close('/');
+  const second = await session.scheduler.close('/');
+  assert.equal(first, second);
+  assert.equal(first?.cleanup?.failures.length, 2);
+  await session.finishContainers('succeeded');
+  await events.close();
+});
+
+test('cleanup failure does not become an unhandled rejection', async () => {
+  const rejections = [];
+  const onReject = (error) => { rejections.push(error); };
+  process.on('unhandledRejection', onReject);
+  const { session, events } = await lateCleanupSession('late-both');
+  const cleanup = await session.finishContainers('succeeded');
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  process.off('unhandledRejection', onReject);
+  assert.equal(rejections.length, 0);
+  assert.equal(cleanup.failures.length, 2);
+  await events.close();
+});
+
+test('duplicate sequential takeInstance is rejected without consuming another event', async () => {
+  let pulls = 0;
+  const registry = createTestTriggerRegistry();
+  registry.register({
+    type: 'count-next',
+    continuous: true,
+    validateConfig() {},
+    async open() {
+      return {
+        async next() {
+          pulls += 1;
+          return { id: `e${pulls}`, type: 'count-next', timestamp: '2026-01-01T00:00:00.000Z', payload: pulls };
+        },
+        async stop() {},
+        async dispose() {},
+      };
+    },
+  });
+  const events = new EventPublisher('admit-seq');
+  const scheduler = new ContainerScheduler(registry, events);
+  const signal = new AbortController().signal;
+  await scheduler.begin({ path: '/', trigger: { type: 'count-next', config: {} }, runs: 5 }, { args: [], signal });
+  const first = await scheduler.takeInstance('/', signal);
+  scheduler.bindInstance('/', 'one');
+  const lease = scheduler.get('/')?.currentInstance;
+  const timeout = lease?.timeoutController;
+  await assert.rejects(() => scheduler.takeInstance('/', signal), /already has an active instance admission/);
+  assert.equal(pulls, 1);
+  assert.equal(scheduler.get('/')?.runsUsed, 1);
+  assert.equal(scheduler.get('/')?.currentInstance, lease);
+  assert.equal(scheduler.get('/')?.currentInstance?.event.id, first.id);
+  assert.equal(scheduler.get('/')?.currentInstance?.instanceId, 'one');
+  assert.equal(scheduler.get('/')?.currentInstance?.timeoutController, timeout);
+  await scheduler.finishInstance('/', 'succeeded');
+  const second = await scheduler.takeInstance('/', signal);
+  assert.equal(second.id, 'e2');
+  assert.equal(pulls, 2);
+  assert.equal(scheduler.get('/')?.runsUsed, 2);
+  await scheduler.close('/');
+  await events.close();
+});
+
+test('concurrent takeInstance calls admit only one event', async () => {
+  let pulls = 0;
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const registry = createTestTriggerRegistry();
+  registry.register({
+    type: 'slow-next',
+    continuous: true,
+    validateConfig() {},
+    async open() {
+      return {
+        async next() {
+          pulls += 1;
+          await gate;
+          return { id: `e${pulls}`, type: 'slow-next', timestamp: '2026-01-01T00:00:00.000Z', payload: pulls };
+        },
+        async stop() {},
+        async dispose() {},
+      };
+    },
+  });
+  const events = new EventPublisher('admit-race');
+  const scheduler = new ContainerScheduler(registry, events);
+  const signal = new AbortController().signal;
+  await scheduler.begin({ path: '/', trigger: { type: 'slow-next', config: {} }, runs: 5, timeout: 50 }, { args: [], signal });
+  const first = scheduler.takeInstance('/', signal);
+  await assert.rejects(() => scheduler.takeInstance('/', signal), /already has an active instance admission/);
+  const raced = Promise.all([first, scheduler.takeInstance('/', signal).catch((error) => error)]);
+  release();
+  const [event, duplicate] = await raced;
+  assert.equal(event.id, 'e1');
+  assert.match(String(duplicate), /already has an active instance admission/);
+  assert.equal(pulls, 1);
+  assert.equal(scheduler.get('/')?.runsUsed, 1);
+  assert.equal(scheduler.get('/')?.currentInstance?.event.id, 'e1');
+  assert.equal(Boolean(scheduler.get('/')?.currentInstance?.timeoutController), true);
+  await scheduler.close('/');
+  await events.close();
+});
+
+test('expired activation before provider.open skips open and publishes lifetime once', async () => {
+  const clock = new FakeClock();
+  let opened = 0;
+  const registry = createTestTriggerRegistry();
+  registry.register({
+    type: 'count-open',
+    continuous: true,
+    validateConfig() {},
+    async open() {
+      opened += 1;
+      return { async next() {}, async stop() {}, async dispose() {} };
+    },
+  });
+  const { session, events } = runtime({ clock, triggers: registry });
+  const seen = [];
+  events.subscribe((event) => {
+    seen.push(event);
+    if (event.type === 'container-activation-start') clock.advance(11);
+  });
+  await session.openRoot();
+  await session.beginActivation('/', { path: '/', trigger: { type: 'count-open', config: {} }, runs: 1, lifetime: 10 });
+  assert.equal(opened, 0);
+  assert.equal(session.scheduler.get('/')?.runsUsed, 0);
+  assert.equal(session.scheduler.get('/')?.subscription, undefined);
+  assert.equal(session.lifecycle.current.currentInstance, undefined);
+  await events.flush();
+  assert.equal(seen.filter((event) => event.type === 'container-lifetime-expired').length, 1);
+  assert.equal(seen.filter((event) => event.type === 'container-draining').length, 1);
+  await session.finishContainers('succeeded');
+  assert.equal(seen.filter((event) => event.type === 'container-activation-end').length, 1);
+  const end = seen.findIndex((event) => event.type === 'container-activation-end');
+  assert.equal(seen.slice(end + 1).some((event) => event.type === 'container-lifetime-expired' || event.type === 'container-draining' || String(event.type).startsWith('trigger-')), false);
+  await events.close();
+});
+
+test('deadline check and lifetime timer do not publish duplicate lifetime events', async () => {
+  const clock = new FakeClock();
+  const { session, events } = runtime({ clock });
+  const seen = [];
+  events.subscribe((event) => { seen.push(event); });
+  await session.openRoot();
+  await session.beginActivation('/', {
+    path: '/',
+    trigger: { type: 'controllable', config: {} },
+    runs: 'unlimited',
+    lifetime: 10,
+  });
+  clock.advance(10);
+  await session.scheduler.close('/');
+  await events.flush();
+  assert.equal(seen.filter((event) => event.type === 'container-lifetime-expired').length, 1);
+  assert.equal(seen.filter((event) => event.type === 'container-draining').length, 1);
+  await session.finishContainers('succeeded');
+  await events.close();
+});
+

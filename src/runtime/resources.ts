@@ -73,7 +73,17 @@ export class ResourceBag {
 }
 
 export function combineCleanup(...results: CleanupResult[]): CleanupResult {
-  return { failures: results.flatMap((result) => result.failures) };
+  const failures: CleanupFailure[] = [];
+  const seen = new Set<string>();
+  for (const result of results) {
+    for (const failure of result.failures) {
+      const key = `${failure.name}\0${failure.message}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      failures.push(failure);
+    }
+  }
+  return { failures };
 }
 
 /** Share one close invocation so an early shutdown and later cleanup await the same result. */

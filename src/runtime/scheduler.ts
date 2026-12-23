@@ -7,7 +7,7 @@ import { cloneTriggerEvent } from "../triggers/types.js";
 import type { TriggerRegistry } from "../triggers/registry.js";
 import { combineSignals } from "../triggers/subscription.js";
 import type { ExecutionOutcome } from "./lifecycle-state.js";
-import { ResourceBag, type CleanupResult } from "./resources.js";
+import { ResourceBag, combineCleanup, type CleanupFailure, type CleanupResult } from "./resources.js";
 
 export type SchedulerState =
   | "initializing"
@@ -67,6 +67,9 @@ export interface SchedulerActivation {
   lifetimePublished: boolean;
   runsExhaustedPublished: boolean;
   terminalPublished: boolean;
+  admissionPending: boolean;
+  subscriptionStopped: boolean;
+  subscriptionDisposed: boolean;
   subscription?: TriggerSubscription;
   lastSuccessfulOutput: { present: boolean; value?: unknown };
   lifetimeTimer?: ClockTimer;
@@ -78,6 +81,7 @@ export interface SchedulerActivation {
   resources: ResourceBag;
   closing?: Promise<SchedulerActivation>;
   lifetimeTask?: Promise<void>;
+  lifetimeExpire?: Promise<void>;
   cleanup?: CleanupResult;
 }
 
@@ -136,6 +140,9 @@ export class ContainerScheduler {
       lifetimePublished: false,
       runsExhaustedPublished: false,
       terminalPublished: false,
+      admissionPending: false,
+      subscriptionStopped: false,
+      subscriptionDisposed: false,
       lastSuccessfulOutput: { present: false },
       lifetimeStop: new AbortController(),
       startedAt,
@@ -154,8 +161,12 @@ export class ContainerScheduler {
       }),
     });
     try {
-      if (input.signal.aborted) throw new CancelledError();
-      this.throwIfDeadlinePassed(activation);
+      this.throwIfSignalAborted(input.signal);
+      await this.observeDeadline(activation);
+      if (activation.lifetimeExpired || activation.closing) {
+        this.markDraining(activation);
+        return activation;
+      }
       const provider = this.registry.resolve(schedule.trigger.type);
       provider.validateConfig(schedule.trigger.config);
       const openSignal = combineSignals([input.signal, activation.lifetimeStop.signal]) ?? input.signal;
@@ -167,7 +178,8 @@ export class ContainerScheduler {
       });
       if (activation.lifetimeExpired || this.deadlinePassed(activation) || activation.closing) {
         await this.disposeLateSubscription(activation, subscription);
-        if (input.signal.aborted) throw new CancelledError();
+        this.throwIfSignalAborted(input.signal);
+        await this.observeDeadline(activation);
         this.markDraining(activation);
         return activation;
       }
@@ -182,26 +194,33 @@ export class ContainerScheduler {
         type: "trigger-initialized",
         payload: this.activationPayload(activation, { trigger: schedule.trigger.type }),
       });
-      if (input.signal.aborted) throw new CancelledError();
+      this.throwIfSignalAborted(input.signal);
+      await this.observeDeadline(activation);
       if (activation.lifetimeExpired || this.deadlinePassed(activation)) {
-        await this.expireLifetime(activation);
         this.markDraining(activation);
         return activation;
       }
       activation.state = "waiting";
       return activation;
     } catch (error) {
-      const lifetimeOnly = (activation.lifetimeExpired || this.deadlinePassed(activation)) && !input.signal.aborted
-        && (isCancelled(error) || this.isLifetimeAbort(error, activation));
-      if (lifetimeOnly) {
+      if (input.signal.aborted) {
+        this.recordOutcome(
+          schedule.path,
+          isTimeout(input.signal.reason) || isTimeout(error) ? "timed-out" : "cancelled",
+          isTimeout(input.signal.reason) || isTimeout(error) ? "timeout" : "cancelled",
+        );
+        await this.close(schedule.path);
+        throw this.signalError(input.signal, error);
+      }
+      if (this.isLifetimeCancellation(error, activation, activation.lifetimeStop.signal) && !isTimeout(error)) {
         await this.expireLifetime(activation);
         this.markDraining(activation);
         return activation;
       }
       this.recordOutcome(
         schedule.path,
-        isCancelled(error) ? "cancelled" : "failed",
-        isCancelled(error) ? "cancelled" : "provider-init",
+        isTimeout(error) ? "timed-out" : isCancelled(error) ? "cancelled" : "failed",
+        isTimeout(error) ? "timeout" : isCancelled(error) ? "cancelled" : "provider-init",
       );
       await this.close(schedule.path);
       throw error;
@@ -210,68 +229,78 @@ export class ContainerScheduler {
 
   async takeInstance(path: string, signal: AbortSignal): Promise<TriggerEvent | undefined> {
     const activation = this.require(path);
-    await this.observeDeadline(activation);
-    if (signal.aborted) throw new CancelledError();
-    if (activation.stopInstances || activation.lifetimeExpired || this.runsExhausted(activation)) {
-      if (activation.lifetimeExpired) this.markDraining(activation);
-      return undefined;
+    if (activation.admissionPending || activation.currentInstance) {
+      throw new Error(`Container '${path}' already has an active instance admission`);
     }
-    activation.state = "waiting";
-    await this.events.publish({
-      type: "trigger-waiting",
-      payload: this.activationPayload(activation, { trigger: activation.schedule.trigger.type }),
-    });
-    const waitSignal = combineSignals([signal, activation.lifetimeStop.signal]);
-    let event: TriggerEvent | undefined;
+    activation.admissionPending = true;
     try {
-      event = await activation.subscription?.next(waitSignal);
-    } catch (error) {
-      if (signal.aborted) throw isCancelled(error) || !(error instanceof Error) ? new CancelledError() : error;
-      if (activation.lifetimeExpired || this.deadlinePassed(activation)) {
-        await this.expireLifetime(activation);
-        this.markDraining(activation);
+      await this.observeDeadline(activation);
+      this.throwIfSignalAborted(signal);
+      if (activation.stopInstances || activation.lifetimeExpired || this.runsExhausted(activation)) {
+        if (activation.lifetimeExpired) this.markDraining(activation);
         return undefined;
       }
-      this.recordOutcome(path, isTimeout(error) ? "timed-out" : isCancelled(error) ? "cancelled" : "failed", isTimeout(error) ? "timeout" : isCancelled(error) ? "cancelled" : "provider-next");
-      throw error;
+      activation.state = "waiting";
+      await this.events.publish({
+        type: "trigger-waiting",
+        payload: this.activationPayload(activation, { trigger: activation.schedule.trigger.type }),
+      });
+      await this.observeDeadline(activation);
+      this.throwIfSignalAborted(signal);
+      if (activation.stopInstances || activation.lifetimeExpired || this.runsExhausted(activation)) {
+        if (activation.lifetimeExpired) this.markDraining(activation);
+        return undefined;
+      }
+      const waitSignal = combineSignals([signal, activation.lifetimeStop.signal]);
+      let event: TriggerEvent | undefined;
+      try {
+        event = await activation.subscription?.next(waitSignal);
+      } catch (error) {
+        if (await this.handleProviderFailure(activation, error, signal, waitSignal, "provider-next")) {
+          return undefined;
+        }
+        throw error;
+      }
+      this.throwIfSignalAborted(signal);
+      await this.observeDeadline(activation);
+      if (!event) return undefined;
+      if (activation.stopInstances || activation.lifetimeExpired || this.runsExhausted(activation)) {
+        activation.pendingEvent = cloneTriggerEvent(event);
+        if (activation.lifetimeExpired) this.markDraining(activation);
+        return undefined;
+      }
+      const cloned = cloneTriggerEvent(event);
+      activation.pendingEvent = undefined;
+      activation.currentInstance = {
+        index: activation.instanceIndex + 1,
+        event: cloned,
+      };
+      activation.runsUsed += 1;
+      activation.instanceIndex += 1;
+      activation.state = "running";
+      await this.events.publish({
+        type: "trigger-event",
+        payload: this.activationPayload(activation, {
+          trigger: cloned.type,
+          eventId: cloned.id,
+          timestamp: cloned.timestamp,
+          instanceIndex: activation.instanceIndex,
+          runsUsed: activation.runsUsed,
+        }),
+      });
+      this.armInstanceTimeout(activation);
+      return cloned;
+    } finally {
+      activation.admissionPending = false;
     }
-    if (signal.aborted) {
-      if (event) activation.pendingEvent = cloneTriggerEvent(event);
-      throw new CancelledError();
-    }
-    await this.observeDeadline(activation);
-    if (!event) return undefined;
-    if (activation.stopInstances || activation.lifetimeExpired || this.runsExhausted(activation)) {
-      activation.pendingEvent = cloneTriggerEvent(event);
-      if (activation.lifetimeExpired) this.markDraining(activation);
-      return undefined;
-    }
-    const cloned = cloneTriggerEvent(event);
-    activation.pendingEvent = undefined;
-    activation.currentInstance = {
-      index: activation.instanceIndex + 1,
-      event: cloned,
-    };
-    activation.runsUsed += 1;
-    activation.instanceIndex += 1;
-    activation.state = "running";
-    await this.events.publish({
-      type: "trigger-event",
-      payload: this.activationPayload(activation, {
-        trigger: cloned.type,
-        eventId: cloned.id,
-        timestamp: cloned.timestamp,
-        instanceIndex: activation.instanceIndex,
-        runsUsed: activation.runsUsed,
-      }),
-    });
-    this.armInstanceTimeout(activation);
-    return cloned;
   }
 
   bindInstance(path: string, instanceId: string): void {
     const activation = this.activations.get(path);
     if (!activation?.currentInstance) return;
+    if (activation.currentInstance.instanceId && activation.currentInstance.instanceId !== instanceId) {
+      throw new Error(`Container '${path}' instance lease is already bound`);
+    }
     activation.currentInstance.instanceId = instanceId;
   }
 
@@ -337,6 +366,7 @@ export class ContainerScheduler {
     this.clearInstanceTimeout(path);
     activation.currentInstance = undefined;
     activation.pendingEvent = undefined;
+    activation.admissionPending = false;
     if (outcome !== "succeeded") {
       this.recordOutcome(path, outcome, reason ?? (outcome === "cancelled" ? "cancelled" : outcome === "timed-out" ? "timeout" : "body"));
       return false;
@@ -382,7 +412,7 @@ export class ContainerScheduler {
         });
       }
     }
-    return { failures };
+    return combineCleanup({ failures });
   }
 
   private async closeOnce(
@@ -396,13 +426,20 @@ export class ContainerScheduler {
         /* Lifetime cleanup failures are recorded on the activation. */
       }
     }
+    if (activation.lifetimeExpire) {
+      try {
+        await activation.lifetimeExpire;
+      } catch {
+        /* Lifetime cleanup failures are recorded on the activation. */
+      }
+    }
     activation.lifetimeTimer?.clear();
     activation.lifetimeTimer = undefined;
     this.clearInstanceTimeout(activation.path);
     this.finalizeOutcome(activation, fallback);
     const cleanup = await activation.resources.close();
-    activation.cleanup = cleanup;
-    if (cleanup.failures.length > 0 && activation.outcome === "succeeded") {
+    this.mergeCleanup(activation, cleanup);
+    if ((activation.cleanup?.failures.length ?? 0) > 0 && activation.outcome === "succeeded") {
       activation.outcome = "failed";
       activation.reason = "cleanup";
       activation.state = "failed";
@@ -424,6 +461,7 @@ export class ContainerScheduler {
     activation.currentInstance = undefined;
     activation.pendingEvent = undefined;
     activation.subscription = undefined;
+    activation.admissionPending = false;
     return activation;
   }
 
@@ -468,17 +506,8 @@ export class ContainerScheduler {
     return activation.lifetimeDeadline !== undefined && this.clock.now() >= activation.lifetimeDeadline;
   }
 
-  private throwIfDeadlinePassed(activation: SchedulerActivation): void {
-    if (!this.deadlinePassed(activation) || activation.lifetimeExpired) return;
-    activation.lifetimeExpired = true;
-    activation.stopInstances = true;
-    if (!activation.lifetimeStop.signal.aborted) {
-      activation.lifetimeStop.abort(new CancelledError("Container lifetime expired"));
-    }
-  }
-
   private async observeDeadline(activation: SchedulerActivation): Promise<void> {
-    if (this.deadlinePassed(activation) && !activation.lifetimeExpired) {
+    if (this.deadlinePassed(activation) || activation.lifetimeStop.signal.aborted) {
       await this.expireLifetime(activation);
     }
   }
@@ -511,7 +540,12 @@ export class ContainerScheduler {
   }
 
   private async expireLifetime(activation: SchedulerActivation): Promise<void> {
-    if (activation.lifetimePublished && activation.lifetimeExpired) return;
+    if (activation.lifetimeExpire) return activation.lifetimeExpire;
+    activation.lifetimeExpire = this.expireLifetimeOnce(activation);
+    return activation.lifetimeExpire;
+  }
+
+  private async expireLifetimeOnce(activation: SchedulerActivation): Promise<void> {
     activation.lifetimeExpired = true;
     activation.stopInstances = true;
     if (!activation.lifetimeStop.signal.aborted) {
@@ -519,15 +553,15 @@ export class ContainerScheduler {
     }
     if (activation.state === "waiting" || activation.state === "initializing") this.markDraining(activation);
     if (activation.closing) return;
-    try {
-      await activation.subscription?.stop();
-    } catch (error) {
-      activation.cleanup = {
-        failures: [
-          ...(activation.cleanup?.failures ?? []),
-          { name: `lifetime-stop:${activation.path}`, message: error instanceof Error ? error.message : String(error) },
-        ],
-      };
+    if (activation.subscription) {
+      try {
+        await this.stopSubscription(activation, activation.subscription);
+      } catch (error) {
+        this.recordCleanup(activation, {
+          name: `lifetime-stop:${activation.path}`,
+          message: error instanceof Error ? error.message : String(error),
+        });
+      }
     }
     if (!activation.lifetimePublished && !activation.terminalPublished) {
       activation.lifetimePublished = true;
@@ -556,17 +590,29 @@ export class ContainerScheduler {
     });
   }
 
+  private async stopSubscription(activation: SchedulerActivation, subscription: TriggerSubscription): Promise<void> {
+    if (activation.subscriptionStopped) return;
+    activation.subscriptionStopped = true;
+    await subscription.stop();
+  }
+
+  private async disposeSubscription(activation: SchedulerActivation, subscription: TriggerSubscription): Promise<void> {
+    if (activation.subscriptionDisposed) return;
+    activation.subscriptionDisposed = true;
+    await subscription.dispose();
+  }
+
   private async closeSubscription(activation: SchedulerActivation): Promise<void> {
     const subscription = activation.subscription;
     if (!subscription) return;
-    const failures: CleanupResult["failures"] = [];
+    const failures: CleanupFailure[] = [];
     try {
-      await subscription.stop();
+      await this.stopSubscription(activation, subscription);
     } catch (error) {
       failures.push({ name: `trigger-stop:${activation.path}`, message: error instanceof Error ? error.message : String(error) });
     }
     try {
-      await subscription.dispose();
+      await this.disposeSubscription(activation, subscription);
     } catch (error) {
       failures.push({ name: `trigger-dispose:${activation.path}`, message: error instanceof Error ? error.message : String(error) });
     }
@@ -581,31 +627,84 @@ export class ContainerScheduler {
       failures.push({ name: `trigger-end:${activation.path}`, message: error instanceof Error ? error.message : String(error) });
     }
     activation.subscription = undefined;
-    if (failures.length > 0) {
-      activation.cleanup = { failures: [...(activation.cleanup?.failures ?? []), ...failures] };
-      throw new Error(failures.map((failure) => `${failure.name}: ${failure.message}`).join("; "));
-    }
+    for (const failure of failures) this.recordCleanup(activation, failure);
   }
 
   private async disposeLateSubscription(activation: SchedulerActivation, subscription: TriggerSubscription): Promise<void> {
-    const failures: CleanupResult["failures"] = [];
     try {
-      await subscription.stop();
+      await this.stopSubscription(activation, subscription);
     } catch (error) {
-      failures.push({ name: `late-stop:${activation.path}`, message: error instanceof Error ? error.message : String(error) });
+      this.recordCleanup(activation, {
+        name: `late-stop:${activation.path}`,
+        message: error instanceof Error ? error.message : String(error),
+      });
     }
     try {
-      await subscription.dispose();
+      await this.disposeSubscription(activation, subscription);
     } catch (error) {
-      failures.push({ name: `late-dispose:${activation.path}`, message: error instanceof Error ? error.message : String(error) });
-    }
-    if (failures.length > 0) {
-      activation.cleanup = { failures: [...(activation.cleanup?.failures ?? []), ...failures] };
+      this.recordCleanup(activation, {
+        name: `late-dispose:${activation.path}`,
+        message: error instanceof Error ? error.message : String(error),
+      });
     }
   }
 
-  private isLifetimeAbort(error: unknown, activation: SchedulerActivation): boolean {
-    return activation.lifetimeStop.signal.aborted && (isCancelled(error) || error === activation.lifetimeStop.signal.reason);
+  private recordCleanup(activation: SchedulerActivation, failure: CleanupFailure): void {
+    activation.cleanup = combineCleanup(activation.cleanup ?? { failures: [] }, { failures: [failure] });
+  }
+
+  private mergeCleanup(activation: SchedulerActivation, result: CleanupResult): void {
+    activation.cleanup = combineCleanup(activation.cleanup ?? { failures: [] }, result);
+  }
+
+  private async handleProviderFailure(
+    activation: SchedulerActivation,
+    error: unknown,
+    signal: AbortSignal,
+    waitSignal: AbortSignal | undefined,
+    reason: CompletionReason,
+  ): Promise<boolean> {
+    if (signal.aborted) throw this.signalError(signal, error);
+    if (isTimeout(error)) {
+      this.recordOutcome(activation.path, "timed-out", "timeout");
+      throw error;
+    }
+    if (this.isLifetimeCancellation(error, activation, waitSignal)) {
+      await this.expireLifetime(activation);
+      this.markDraining(activation);
+      return true;
+    }
+    this.recordOutcome(
+      activation.path,
+      isCancelled(error) ? "cancelled" : "failed",
+      isCancelled(error) ? "cancelled" : reason,
+    );
+    throw error;
+  }
+
+  private isLifetimeCancellation(error: unknown, activation: SchedulerActivation, waitSignal?: AbortSignal): boolean {
+    const lifetime = activation.lifetimeStop.signal;
+    if (!lifetime.aborted) return false;
+    if (error === lifetime.reason) return true;
+    if (waitSignal?.aborted && waitSignal.reason === lifetime.reason && isCancelled(error)) return true;
+    return false;
+  }
+
+  private throwIfSignalAborted(signal: AbortSignal): void {
+    if (!signal.aborted) return;
+    throw this.signalError(signal);
+  }
+
+  private signalError(signal: AbortSignal, error?: unknown): Error {
+    if (isTimeout(error) || isTimeout(signal.reason)) {
+      if (error instanceof TimeoutError) return error;
+      if (signal.reason instanceof TimeoutError) return signal.reason;
+      return new TimeoutError(String(signal.reason ?? error ?? "Container timed out"));
+    }
+    if (error instanceof CancelledError) return error;
+    if (signal.reason instanceof CancelledError) return signal.reason;
+    if (isCancelled(error) && error instanceof Error) return error;
+    return new CancelledError();
   }
 
   private activationPayload<T extends Record<string, unknown>>(activation: SchedulerActivation, extra: T): T & {

@@ -336,10 +336,12 @@ export class Runtime {
   async finishContainers(outcome: ExecutionOutcome = "succeeded", message?: string): Promise<CleanupResult> {
     const reason: CompletionReason = outcome === "cancelled" ? "cancelled" : outcome === "timed-out" ? "timeout" : outcome === "failed" ? "body" : "natural";
     const schedulerCleanup = await this.scheduler.closeAll({ outcome, reason });
-    const result = await this.lifecycle.finish(outcome, message);
+    const combinedScheduler = combineCleanup(this.schedulerCleanup, schedulerCleanup);
+    const finishOutcome = outcome === "succeeded" && combinedScheduler.failures.length > 0 ? "failed" : outcome;
+    const result = await this.lifecycle.finish(finishOutcome, message);
     this.reconcileIsolation();
     this.discardPendingOutputs();
-    return combineCleanup(this.schedulerCleanup, schedulerCleanup, result);
+    return combineCleanup(combinedScheduler, result);
   }
 
   async failContainers(error: unknown): Promise<CleanupResult> {
@@ -496,11 +498,21 @@ export class Runtime {
     this.wf.unbindTrigger(binding.token);
   }
 
+  private executionFor(path: string): ContainerExecution | undefined {
+    let current = this.lifecycle.current;
+    while (current) {
+      if (current.definitionPath === path) return current;
+      current = current.parent;
+    }
+    return undefined;
+  }
+
   private async closeActivation(path: string, fallback?: { outcome: ExecutionOutcome; reason: CompletionReason }): Promise<void> {
     this.unbindPath(path);
     const closed = await this.scheduler.close(path, fallback);
     if (closed?.cleanup?.failures.length) {
       this.schedulerCleanup = combineCleanup(this.schedulerCleanup, closed.cleanup);
+      this.executionFor(path)?.absorbCleanup(closed.cleanup);
     }
   }
 
