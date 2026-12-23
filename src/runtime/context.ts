@@ -60,7 +60,7 @@ export class WorkflowContext {
   private readonly root: ScopeNode = { state: {}, children: new Map() };
   private readonly frames: ContextFrame[] = [{ inputs: {}, returns: {}, isolation: [] }];
   private importing = false;
-  private readonly triggerEvents: TriggerEvent[] = [];
+  private readonly triggerEvents: Array<{ token: symbol; event: TriggerEvent }> = [];
 
   private frame(): ContextFrame {
     return this.frames.at(-1) ?? this.frames[0]!;
@@ -145,18 +145,28 @@ export class WorkflowContext {
   }
 
   /** Bind the current container instance trigger event. The stored value is cloned. */
-  bindTrigger(event: TriggerEvent): void {
-    this.triggerEvents.push(cloneTriggerEvent(event));
+  bindTrigger(event: TriggerEvent): symbol {
+    const token = Symbol("trigger-binding");
+    this.triggerEvents.push({ token, event: cloneTriggerEvent(event) });
+    return token;
   }
 
-  /** Restore the parent instance trigger after a nested container leaves. */
-  unbindTrigger(): void {
-    this.triggerEvents.pop();
+  /** Restore the parent instance trigger. A token unbinds only that ownership. */
+  unbindTrigger(token?: symbol): void {
+    if (token === undefined) {
+      this.triggerEvents.pop();
+      return;
+    }
+    if (this.triggerEvents.at(-1)?.token === token) this.triggerEvents.pop();
+  }
+
+  triggerDepth(): number {
+    return this.triggerEvents.length;
   }
 
   /** The trigger event for the current container instance. */
   trigger(): TriggerEvent | undefined {
-    const event = this.triggerEvents.at(-1);
+    const event = this.triggerEvents.at(-1)?.event;
     return event ? cloneTriggerEvent(event) : undefined;
   }
 

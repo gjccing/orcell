@@ -139,26 +139,69 @@ export type ExecutionEvent =
     parentInstanceId?: string;
     value?: unknown;
   }>
-  | Envelope<"trigger-initialized", { definitionPath: string; trigger: string }>
-  | Envelope<"trigger-waiting", { definitionPath: string; trigger: string }>
-  | Envelope<"trigger-event", { definitionPath: string; trigger: string; eventId: string; timestamp: string }>
-  | Envelope<"trigger-end", { definitionPath: string; trigger: string }>
+  | Envelope<"trigger-initialized", {
+    definitionPath: string;
+    trigger: string;
+    containerExecutionId?: string;
+    runId?: string;
+  }>
+  | Envelope<"trigger-waiting", {
+    definitionPath: string;
+    trigger: string;
+    containerExecutionId?: string;
+    runId?: string;
+  }>
+  | Envelope<"trigger-event", {
+    definitionPath: string;
+    trigger: string;
+    eventId: string;
+    timestamp: string;
+    containerExecutionId?: string;
+    runId?: string;
+    instanceIndex?: number;
+    runsUsed?: number;
+  }>
+  | Envelope<"trigger-end", {
+    definitionPath: string;
+    trigger: string;
+    containerExecutionId?: string;
+    runId?: string;
+  }>
   | Envelope<"container-activation-start", {
     definitionPath: string;
     trigger: string;
     runs: number | "unlimited";
     lifetime?: number;
     timeout?: number;
+    containerExecutionId?: string;
+    runId?: string;
   }>
   | Envelope<"container-activation-end", {
     definitionPath: string;
     runsUsed: number;
     state: string;
     reason?: string;
+    outcome?: "succeeded" | "failed" | "cancelled" | "timed-out";
+    containerExecutionId?: string;
+    runId?: string;
   }>
-  | Envelope<"container-runs-exhausted", { definitionPath: string; runsUsed: number }>
-  | Envelope<"container-lifetime-expired", { definitionPath: string }>
-  | Envelope<"container-draining", { definitionPath: string; reason: string }>;
+  | Envelope<"container-runs-exhausted", {
+    definitionPath: string;
+    runsUsed: number;
+    containerExecutionId?: string;
+    runId?: string;
+  }>
+  | Envelope<"container-lifetime-expired", {
+    definitionPath: string;
+    containerExecutionId?: string;
+    runId?: string;
+  }>
+  | Envelope<"container-draining", {
+    definitionPath: string;
+    reason: string;
+    containerExecutionId?: string;
+    runId?: string;
+  }>;
 
 export type EventType = ExecutionEvent["type"];
 export type EventPayload<T extends EventType> = Extract<ExecutionEvent, { type: T }>["payload"];

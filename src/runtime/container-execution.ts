@@ -208,9 +208,12 @@ export class ContainerExecution {
   readonly startedAt: string;
   endedAt?: string;
   currentInstance?: ContainerInstance;
+  lastInstance?: Pick<ContainerInstance, "instanceId" | "outcome" | "startedAt" | "endedAt">;
+  instanceCount = 0;
   private current: LifecycleState = "created";
   private terminal?: ExecutionOutcome;
   private lastCleanup: CleanupResult = { failures: [] };
+  private absorbedCleanup: CleanupResult = { failures: [] };
   private readonly controller = new AbortController();
   private readonly unlink: () => void;
   private readonly resources = new ResourceBag();
@@ -299,6 +302,7 @@ export class ContainerExecution {
     instance.start();
     this.instances.push(instance);
     this.currentInstance = instance;
+    this.instanceCount += 1;
     await this.events.publish({
       type: "container-instance-start",
       payload: this.instancePayload(instance),
@@ -310,6 +314,28 @@ export class ContainerExecution {
     const instance = this.currentInstance;
     if (!instance || instance.state === "closed") return;
     await instance.close(outcome, message);
+    this.releaseClosedInstance(instance);
+  }
+
+  absorbCleanup(result: CleanupResult): void {
+    this.absorbedCleanup = combineCleanup(this.absorbedCleanup, result);
+  }
+
+  releaseClosedChild(child: ContainerExecution): void {
+    this.absorbCleanup(child.cleanup);
+    const index = this.children.indexOf(child);
+    if (index >= 0) this.children.splice(index, 1);
+  }
+
+  private releaseClosedInstance(instance: ContainerInstance): void {
+    this.lastInstance = {
+      instanceId: instance.instanceId,
+      outcome: instance.outcome,
+      startedAt: instance.startedAt,
+      endedAt: instance.endedAt,
+    };
+    const index = this.instances.indexOf(instance);
+    if (index >= 0 && instance.state === "closed") this.instances.splice(index, 1);
   }
 
   cancel(): void {
@@ -394,8 +420,9 @@ export class ContainerExecution {
     }
 
     const owned = await this.resources.close();
-    const cleanup = combineCleanup(...childResults, instanceCleanup, owned);
+    const cleanup = combineCleanup(this.absorbedCleanup, ...childResults, instanceCleanup, owned);
     this.lastCleanup = cleanup;
+    if (instance) this.releaseClosedInstance(instance);
     const aborted = this.signal.aborted || Boolean(instance?.signal.aborted);
     this.terminal = commitOutcome(
       outcome,
@@ -502,7 +529,6 @@ export class ContainerLifecycle {
     parent.children.push(execution);
     try {
       await execution.start();
-      await execution.startInstance();
     } catch (error) {
       await execution.close(outcomeFromError(error, parent.currentInstance?.signal ?? parent.signal), asError(error).message);
       throw error;
@@ -521,6 +547,7 @@ export class ContainerLifecycle {
     }
     const cleanup = await current.close(outcome, message);
     this.stack.pop();
+    current.parent?.releaseClosedChild(current);
     throwIfCleanupFailed(cleanup);
     return cleanup;
   }
@@ -562,7 +589,23 @@ export class ContainerLifecycle {
   }
 
   private readyRoot(): boolean {
-    return Boolean(this.root && this.root.state !== "closed" && this.root.currentInstance && this.stack[0] === this.root);
+    return Boolean(this.root && this.root.state !== "closed" && this.stack[0] === this.root);
+  }
+
+  retainedInstanceCount(): number {
+    const visit = (execution: ContainerExecution | undefined): number => {
+      if (!execution) return 0;
+      return execution.instances.length + execution.children.reduce((sum, child) => sum + visit(child), 0);
+    };
+    return visit(this.root);
+  }
+
+  retainedChildCount(): number {
+    const visit = (execution: ContainerExecution | undefined): number => {
+      if (!execution) return 0;
+      return execution.children.length + execution.children.reduce((sum, child) => sum + visit(child), 0);
+    };
+    return visit(this.root);
   }
 
   private assertOpenable(): void {
@@ -580,7 +623,6 @@ export class ContainerLifecycle {
     this.root = execution;
     try {
       await execution.start();
-      await execution.startInstance();
     } catch (error) {
       await execution.close(outcomeFromError(error, this.runSignal), asError(error).message);
       throw error;
@@ -610,6 +652,7 @@ export class ContainerLifecycle {
       if (!current) break;
       await current.close(decided, message);
       this.stack.pop();
+      current.parent?.releaseClosedChild(current);
     }
     if (this.root && this.root.state !== "closed") {
       await this.root.close(decided, message);
