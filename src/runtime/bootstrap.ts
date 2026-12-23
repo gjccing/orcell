@@ -42,9 +42,14 @@ export interface RunOptions {
   onReady?: (handle: RunHandle) => void;
 }
 
-async function closeWorkers(workers: WorkerManager | undefined): Promise<void> {
-  if (!workers) return;
-  await workers.close();
+async function closeWorkers(workers: WorkerManager | undefined): Promise<unknown> {
+  if (!workers) return undefined;
+  try {
+    await workers.close();
+    return undefined;
+  } catch (error) {
+    return error;
+  }
 }
 
 async function assertRunnable(payload: GeneratedRunPayload): Promise<void> {
@@ -89,6 +94,10 @@ function reportObservability(error: unknown): void {
   }
 }
 
+function joinMessages(...parts: Array<string | undefined>): string {
+  return parts.filter(Boolean).join("; ");
+}
+
 /** Initialize context, events, runtime, and the run worker lifecycle. It does not interpret a workflow. */
 export async function executeGeneratedProgram(
   payload: GeneratedRunPayload,
@@ -103,9 +112,10 @@ export async function executeGeneratedProgram(
   events.addSink(jsonl);
   events.addSink(projector);
   const controller = new AbortController();
+  const onExternalAbort = () => controller.abort();
   if (options.signal) {
     if (options.signal.aborted) controller.abort();
-    else options.signal.addEventListener("abort", () => controller.abort(), { once: true });
+    else options.signal.addEventListener("abort", onExternalAbort);
   }
   if (options.subscribe) events.subscribe(options.subscribe);
   const handle: RunHandle = {
@@ -119,14 +129,37 @@ export async function executeGeneratedProgram(
   options.onReady?.(handle);
   let workers: WorkerManager | undefined;
   let runtime: Runtime | undefined;
+  let workersOwned = false;
   let terminal = false;
   const cancel = () => {
     controller.abort();
     runtime?.cancelContainers();
-    void closeWorkers(workers);
   };
   process.once("SIGINT", cancel);
   process.once("SIGTERM", cancel);
+
+  const closeUnownedWorkers = async (): Promise<void> => {
+    if (workersOwned) return;
+    const workerError = await closeWorkers(workers);
+    workers = undefined;
+    if (workerError) reportObservability(workerError);
+  };
+
+  const publishTerminal = async (
+    event:
+      | { type: "run-end"; payload: { status: "succeeded"; result?: unknown } }
+      | { type: "run-error"; payload: { status: "failed"; message: string } }
+      | { type: "run-cancelled"; payload: { status: "cancelled"; message: string } },
+  ): Promise<void> => {
+    if (terminal) return;
+    terminal = true;
+    try {
+      await events.publish(event);
+    } catch (error) {
+      reportObservability(error);
+    }
+  };
+
   try {
     await assertRunnable(payload);
     if (controller.signal.aborted) throw new CancelledError();
@@ -153,47 +186,49 @@ export async function executeGeneratedProgram(
     await runtime.openRoot();
     runtime.lifecycle.ownRoot({
       name: "worker-manager",
-      close: () => closeWorkers(workers),
+      close: () => workers!.close(),
     });
+    workersOwned = true;
     const result = await run(session.runtime);
+    if (controller.signal.aborted) throw new CancelledError();
     const cleanup = await runtime.finishContainers("succeeded");
     const cleanupError = runtime.cleanupFailure(cleanup);
-    await closeWorkers(workers);
-    workers = undefined;
     if (cleanupError) throw cleanupError;
-    if (!terminal) {
-      terminal = true;
-      await events.publish({ type: "run-end", payload: { status: "succeeded", result } });
+    if (controller.signal.aborted || runtime.lifecycle.outcome === "cancelled") throw new CancelledError();
+    if (runtime.lifecycle.outcome && runtime.lifecycle.outcome !== "succeeded") {
+      throw new Error(`Run finished with container outcome '${runtime.lifecycle.outcome}'`);
     }
+    await publishTerminal({ type: "run-end", payload: { status: "succeeded", result } });
     return result;
   } catch (error) {
+    let cleanupMessage: string | undefined;
     if (runtime) {
       try {
-        await runtime.failContainers(error);
+        const cleanup = await runtime.failContainers(error);
+        cleanupMessage = runtime.cleanupFailure(cleanup)?.message;
       } catch (cleanupError) {
         reportObservability(cleanupError);
       }
     }
-    await closeWorkers(workers);
-    workers = undefined;
-    if (!terminal) {
-      terminal = true;
-      if (controller.signal.aborted || isCancelled(error)) {
-        await events.publish({
-          type: "run-cancelled",
-          payload: { status: "cancelled", message: asError(error).message || new CancelledError().message },
-        });
-      } else {
-        await events.publish({
-          type: "run-error",
-          payload: { status: "failed", message: asError(error).message },
-        });
+    await closeUnownedWorkers();
+    const cancelled = controller.signal.aborted || isCancelled(error);
+    await publishTerminal(cancelled
+      ? {
+        type: "run-cancelled",
+        payload: {
+          status: "cancelled",
+          message: joinMessages(asError(error).message || new CancelledError().message, cleanupMessage),
+        },
       }
-    }
+      : {
+        type: "run-error",
+        payload: { status: "failed", message: joinMessages(asError(error).message, cleanupMessage) },
+      });
     throw error;
   } finally {
     process.off("SIGINT", cancel);
     process.off("SIGTERM", cancel);
+    options.signal?.removeEventListener("abort", onExternalAbort);
     if (runtime) {
       try {
         await runtime.finishContainers(controller.signal.aborted ? "cancelled" : "failed");
@@ -201,7 +236,7 @@ export async function executeGeneratedProgram(
         reportObservability(cleanupError);
       }
     }
-    await closeWorkers(workers);
+    await closeUnownedWorkers();
     try {
       await events.close();
     } catch (error) {

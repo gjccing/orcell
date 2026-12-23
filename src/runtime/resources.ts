@@ -80,3 +80,8 @@ export function cleanupMessage(result: CleanupResult): string | undefined {
   if (result.failures.length === 0) return undefined;
   return result.failures.map((failure) => `${failure.name}: ${failure.message}`).join("; ");
 }
+
+export function throwIfCleanupFailed(result: CleanupResult): void {
+  const message = cleanupMessage(result);
+  if (message) throw new Error(`Container cleanup failed: ${message}`);
+}
