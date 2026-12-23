@@ -46,6 +46,11 @@ export interface ContainerInstanceRecord {
   finishedAt?: string;
   duration?: number;
   error?: string;
+  output?: {
+    status: "running" | "evaluated" | "failed" | "cancelled" | "committed";
+    value?: unknown;
+    error?: string;
+  };
 }
 
 export interface ContainerExecutionRecord {
@@ -146,6 +151,31 @@ export class RunStateProjector implements EventSink {
       if (event.payload.message) instance.error = event.payload.message;
       return;
     }
+    if (event.type === "container-output-start") {
+      const instance = this.instance(event.payload.containerExecutionId, event.payload.containerInstanceId);
+      if (!instance) return;
+      instance.output = { status: "running" };
+      return;
+    }
+    if (event.type === "container-output-end") {
+      const instance = this.instance(event.payload.containerExecutionId, event.payload.containerInstanceId);
+      if (!instance) return;
+      instance.output = {
+        status: event.payload.status === "succeeded" ? "evaluated" : event.payload.status,
+        ...(event.payload.status === "succeeded" ? { value: event.payload.value } : {}),
+        ...(event.payload.message ? { error: event.payload.message } : {}),
+      };
+      return;
+    }
+    if (event.type === "container-return") {
+      const instance = this.instance(event.payload.containerExecutionId, event.payload.containerInstanceId);
+      if (!instance) return;
+      instance.output = {
+        status: "committed",
+        value: event.payload.value,
+      };
+      return;
+    }
     if (event.type === "container-execution-end") {
       const execution = this.containers.get(event.payload.containerExecutionId);
       if (!execution || execution.status !== "running") return;
@@ -243,6 +273,10 @@ export class RunStateProjector implements EventSink {
       this.nodes.set(nodeId, record);
     }
     return record;
+  }
+
+  private instance(executionId: string, instanceId: string): ContainerInstanceRecord | undefined {
+    return this.containers.get(executionId)?.instances.find((item) => item.instanceId === instanceId);
   }
 
   private visit(node: NodeRecord, visitId: string | undefined): VisitRecord | undefined {

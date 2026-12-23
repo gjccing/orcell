@@ -4,7 +4,7 @@ import type { EventListener } from "../events/types.js";
 import type { EventPublisher } from "../events/publisher.js";
 import type { RunStateProjector, RunSnapshot } from "../events/projector.js";
 import type { WorkflowContext } from "./context.js";
-import { throwIfAborted } from "./errors.js";
+import { asError, isCancelled, throwIfAborted } from "./errors.js";
 import type { ExpressionEvaluator } from "./executor.js";
 import { invokeStep } from "./invoke.js";
 import { runNode, type ActiveVisit, type NodeCall } from "./lifecycle.js";
@@ -12,14 +12,30 @@ import type { ExecutorRegistry } from "./registry.js";
 import {
   ContainerLifecycle,
   outcomeFromError,
+  type ContainerExecution,
+  type ContainerInstance,
   type ExecutionOutcome,
 } from "./container-execution.js";
 import { cleanupMessage, type CleanupResult } from "./resources.js";
+
+interface PendingOutput {
+  path: string;
+  value: unknown;
+  execution: ContainerExecution;
+  instance: ContainerInstance;
+}
+
+interface OutputCall {
+  expression: string;
+  scopes: readonly string[];
+}
 
 /** Runtime session for one run. It executes steps and expressions; it does not walk a workflow tree. */
 export class Runtime {
   current: ActiveVisit | undefined;
   readonly lifecycle: ContainerLifecycle;
+  private readonly evaluatedOutputs = new Set<string>();
+  private readonly pendingOutputs = new Map<string, PendingOutput>();
 
   constructor(
     readonly wf: WorkflowContext,
@@ -57,6 +73,52 @@ export class Runtime {
     const scopes = path === "/" ? [] : path.slice(1).split("/");
     const parent = scopes.slice(0, -1);
     await this.lifecycle.sync(parent);
+  }
+
+  /**
+   * Complete a nested container: evaluate output, hold it, close, then commit the return.
+   * Goto sync uses leaveContainer and skips output.
+   */
+  async completeContainer(path: string, output?: OutputCall): Promise<void> {
+    const execution = this.lifecycle.current;
+    if (!execution || execution.definitionPath !== path) {
+      throw new Error(`Cannot complete container '${path}' because the current container is '${execution?.definitionPath ?? "none"}'`);
+    }
+    const instance = execution.currentInstance;
+    if (!instance) throw new Error(`Container '${path}' has no running instance`);
+    if (output) await this.evaluateContainerOutput(execution, instance, output);
+    try {
+      await this.lifecycle.leave(path);
+    } catch (error) {
+      this.pendingOutputs.delete(instance.instanceId);
+      throw error;
+    }
+    await this.commitPendingOutput(instance.instanceId, execution.outcome === "succeeded" && instance.outcome === "succeeded");
+  }
+
+  /** Evaluate a declared root output while the worker is still open. Commit happens after root cleanup. */
+  async finishRootBody(fallback: unknown, output?: OutputCall): Promise<unknown> {
+    if (!output) return fallback;
+    const execution = this.lifecycle.current;
+    if (!execution || execution.definitionPath !== "/") {
+      throw new Error("Root output requires the root container");
+    }
+    const instance = execution.currentInstance;
+    if (!instance) throw new Error("Root container has no running instance");
+    const value = await this.evaluateContainerOutput(execution, instance, output);
+    return value;
+  }
+
+  /** Publish a successful root return after cleanup and terminal outcome commit. */
+  async commitRootOutput(): Promise<void> {
+    const pending = [...this.pendingOutputs.values()].find((item) => item.path === "/");
+    if (!pending) return;
+    const succeeded = pending.execution.outcome === "succeeded" && pending.instance.outcome === "succeeded";
+    await this.commitPendingOutput(pending.instance.instanceId, succeeded);
+  }
+
+  discardPendingOutputs(): void {
+    this.pendingOutputs.clear();
   }
 
   async syncContainers(scopes: readonly string[]): Promise<void> {
@@ -113,6 +175,77 @@ export class Runtime {
       nodeId: this.current?.nodeId,
       visitId: this.current?.visitId,
       payload: { scope: loggedScope(scopes), target, jump, value },
+    });
+  }
+
+  private async evaluateContainerOutput(
+    execution: ContainerExecution,
+    instance: ContainerInstance,
+    output: OutputCall,
+  ): Promise<unknown> {
+    throwIfAborted(this.signal);
+    if (this.evaluatedOutputs.has(instance.instanceId)) {
+      const pending = this.pendingOutputs.get(instance.instanceId);
+      if (pending) return pending.value;
+      throw new Error(`Container '${execution.definitionPath}' output was already evaluated`);
+    }
+    this.evaluatedOutputs.add(instance.instanceId);
+    const started = Date.now();
+    const identity = {
+      definitionPath: execution.definitionPath,
+      containerExecutionId: execution.executionId,
+      containerInstanceId: instance.instanceId,
+      ...(execution.parent ? { parentExecutionId: execution.parent.executionId } : {}),
+      ...(instance.parentInstanceId ? { parentInstanceId: instance.parentInstanceId } : {}),
+    };
+    await this.events.publish({ type: "container-output-start", payload: identity });
+    try {
+      const value = await this.expressions.evaluate(output.expression, this.wf, output.scopes, {
+        signal: this.signal,
+      });
+      throwIfAborted(this.signal);
+      if (value === undefined) throw new Error(`Output returned undefined: ${output.expression}`);
+      await this.events.publish({
+        type: "container-output-end",
+        payload: { ...identity, status: "succeeded", duration: Date.now() - started, value },
+      });
+      this.pendingOutputs.set(instance.instanceId, {
+        path: execution.definitionPath,
+        value,
+        execution,
+        instance,
+      });
+      return value;
+    } catch (error) {
+      const status = isCancelled(error) || this.signal?.aborted ? "cancelled" : "failed";
+      await this.events.publish({
+        type: "container-output-end",
+        payload: {
+          ...identity,
+          status,
+          duration: Date.now() - started,
+          message: asError(error).message,
+        },
+      });
+      throw error;
+    }
+  }
+
+  private async commitPendingOutput(instanceId: string, succeeded: boolean): Promise<void> {
+    const pending = this.pendingOutputs.get(instanceId);
+    this.pendingOutputs.delete(instanceId);
+    if (!pending || !succeeded) return;
+    if (pending.path !== "/") this.wf.recordReturn(pending.path, pending.value);
+    await this.events.publish({
+      type: "container-return",
+      payload: {
+        definitionPath: pending.execution.definitionPath,
+        containerExecutionId: pending.execution.executionId,
+        containerInstanceId: pending.instance.instanceId,
+        ...(pending.execution.parent ? { parentExecutionId: pending.execution.parent.executionId } : {}),
+        ...(pending.instance.parentInstanceId ? { parentInstanceId: pending.instance.parentInstanceId } : {}),
+        value: pending.value,
+      },
     });
   }
 

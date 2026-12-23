@@ -302,7 +302,7 @@ test('exit all closes nested and root containers and generated programs still ru
     <step name="later" executor="code">export default () => { throw new Error("later") }</step>
   </workflow>`);
   const product = await buildWorkflowFile(file);
-  assert.equal(product.runtimeAbi, '5');
+  assert.equal(product.runtimeAbi, '6');
   assert.equal(await executeBuiltProgram(product), 'kept');
   await rm(file);
   const direct = spawnSync(process.execPath, [product.programPath], { encoding: 'utf8', cwd: dir, timeout: 20000 });
@@ -324,8 +324,8 @@ test('program cache rejects an incompatible runtime ABI and old logs still repla
   const second = spawnSync(process.execPath, [cli, 'build', file], { encoding: 'utf8', cwd: dir, timeout: 20000 });
   assert.equal(second.stdout.trim(), program);
   const source = await readFile(program, 'utf8');
-  assert.match(source, /"runtimeAbi":"5"/);
-  await writeFile(program, source.replace(/"runtimeAbi":"5"/, '"runtimeAbi":"4"'));
+  assert.match(source, /"runtimeAbi":"6"/);
+  await writeFile(program, source.replace(/"runtimeAbi":"6"/, '"runtimeAbi":"5"'));
   const incompatible = spawnSync(process.execPath, [program], { encoding: 'utf8', cwd: dir, timeout: 20000 });
   assert.notEqual(incompatible.status, 0);
   assert.match(incompatible.stderr, /incompatible/);

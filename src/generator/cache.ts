@@ -40,7 +40,12 @@ function executionNodes(nodes: readonly ContainerNode[]): unknown[] {
   for (const node of nodes) {
     if (node.type === "description") continue;
     if (node.type === "scope") {
-      result.push({ type: "scope", name: node.name, nodes: executionNodes(node.nodes) });
+      result.push({
+        type: "scope",
+        name: node.name,
+        nodes: executionNodes(node.nodes),
+        output: node.output?.expression ?? null,
+      });
       continue;
     }
     if (node.type === "step") {
@@ -81,6 +86,7 @@ export function programIdentity(input: {
       version: input.workflow.environment.version ?? null,
       dependencies: input.workflow.environment.dependencies ?? null,
       nodes: executionNodes(input.workflow.root.nodes),
+      output: input.workflow.root.output?.expression ?? null,
     },
     artifacts: input.build.artifacts.map((artifact) => ({
       id: artifact.id,

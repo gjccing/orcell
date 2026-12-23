@@ -3,6 +3,7 @@ import type {
   ContainerNode,
   InputNode,
   NestedContainer,
+  OutputNode,
   RootContainer,
   Step,
   Workflow,
@@ -83,6 +84,19 @@ export function findNestedContainer(workflow: Workflow, path: string): NestedCon
 /** Inputs declared on one container, in document order. Nested containers keep their own inputs. */
 export function collectContainerInputs(container: Container): InputNode[] {
   return container.nodes.filter((node): node is InputNode => node.type === "input");
+}
+
+/** The optional container return expression. Nested containers keep their own output. */
+export function collectContainerOutput(container: Container): OutputNode | undefined {
+  return container.output;
+}
+
+export function findContainer(workflow: Workflow, path: string): Container | undefined {
+  let found: Container | undefined;
+  walkWorkflowContainers(workflow, ({ container }) => {
+    if (!found && container.identity.path === path) found = container;
+  });
+  return found;
 }
 
 export function collectWorkflowInputs(workflow: Workflow): InputNode[] {

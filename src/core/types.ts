@@ -77,6 +77,14 @@ export interface InputNode {
   expression: string;
 }
 
+/** Container return expression. XML `<output>` maps here. This is not a step JSON Schema. */
+export interface OutputNode {
+  type: "output";
+  identity: NodeIdentity;
+  /** One expression line. The value may be any result except undefined, including false, 0, null, and "". */
+  expression: string;
+}
+
 export interface GotoNode {
   type: "goto";
   identity: NodeIdentity;
@@ -109,6 +117,8 @@ export interface ContainerDefinition {
   identity: NodeIdentity;
   mode: ExecutionMode;
   nodes: ContainerNode[];
+  /** At most one container return expression. It is not scheduled as a sequential node. */
+  output?: OutputNode;
 }
 
 /** Nested container. XML `<scope name>` maps here. The name is one path segment. */

@@ -112,6 +112,32 @@ export type ExecutionEvent =
     outcome: "succeeded" | "failed" | "cancelled" | "timed-out";
     duration: number;
     message?: string;
+  }>
+  | Envelope<"container-output-start", {
+    definitionPath: string;
+    containerExecutionId: string;
+    containerInstanceId: string;
+    parentExecutionId?: string;
+    parentInstanceId?: string;
+  }>
+  | Envelope<"container-output-end", {
+    definitionPath: string;
+    containerExecutionId: string;
+    containerInstanceId: string;
+    parentExecutionId?: string;
+    parentInstanceId?: string;
+    status: TerminalStatus;
+    duration: number;
+    value?: unknown;
+    message?: string;
+  }>
+  | Envelope<"container-return", {
+    definitionPath: string;
+    containerExecutionId: string;
+    containerInstanceId: string;
+    parentExecutionId?: string;
+    parentInstanceId?: string;
+    value?: unknown;
   }>;
 
 export type EventType = ExecutionEvent["type"];

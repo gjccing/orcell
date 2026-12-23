@@ -1,4 +1,4 @@
-import { walkWorkflowNodes } from "../core/container.js";
+import { walkWorkflowContainers, walkWorkflowNodes } from "../core/container.js";
 import type { NodeIdentity, Workflow } from "../core/types.js";
 import { extractPromptExpressions } from "../runtime/expressions.js";
 
@@ -10,7 +10,7 @@ export interface CollectedCode {
 
 export interface CollectedExpression {
   identity: NodeIdentity;
-  role: "input" | "goto" | "exit" | "prompt";
+  role: "input" | "goto" | "exit" | "prompt" | "output";
   expression: string;
   index?: number;
 }
@@ -46,6 +46,14 @@ export function collectBuildUnits(workflow: Workflow): CollectedBuild {
     if (node.type === "exit") {
       expressions.push({ identity: node.identity, role: "exit", expression: node.condition });
     }
+  });
+  walkWorkflowContainers(workflow, ({ container }) => {
+    if (!container.output) return;
+    expressions.push({
+      identity: container.output.identity,
+      role: "output",
+      expression: container.output.expression,
+    });
   });
   return { code, expressions };
 }

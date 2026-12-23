@@ -1,6 +1,6 @@
 import { cellReturnPath, resolveReturnPath } from "../runtime/path.js";
-import { containerScopes, isRootContainer } from "./container.js";
-import type { Container, ContainerNode, NestedContainer, Step, Workflow } from "./types.js";
+import { containerScopes, isRootContainer, walkWorkflowContainers } from "./container.js";
+import type { Container, ContainerNode, NestedContainer, OutputNode, Step, Workflow } from "./types.js";
 
 function segmentName(kind: string, name: string): void {
   if (!name || name.includes("/") || name === "." || name === "..") {
@@ -11,9 +11,21 @@ function segmentName(kind: string, name: string): void {
 function singleLine(kind: string, noun: string, text: string): void {
   if (!text) throw new Error(`<${kind}> requires a ${noun}`);
   if (/[\r\n]/.test(text)) {
-    const label = kind === "goto" ? "Goto" : kind === "exit" ? "Exit" : "Input";
+    const label = kind === "goto" ? "Goto" : kind === "exit" ? "Exit" : kind === "output" ? "Output" : "Input";
     throw new Error(`${label} ${noun} must be a single line`);
   }
+}
+
+function assertOutput(container: Container, output: OutputNode): void {
+  const expected = container.identity.path;
+  if (output.identity.path !== expected) {
+    throw new Error(`Output identity path '${output.identity.path}' does not match '${expected}'`);
+  }
+  if (output.identity.scopes.length !== containerScopes(container).length
+    || output.identity.scopes.some((name, index) => name !== containerScopes(container)[index])) {
+    throw new Error(`Output identity scopes do not match the enclosing container`);
+  }
+  singleLine("output", "expression", output.expression);
 }
 
 function assertStep(step: Step): void {
@@ -56,6 +68,7 @@ function validateContainer(container: Container, state: WalkState): void {
   assertContainerIdentity(container);
   const scopes = containerScopes(container);
   const root = isRootContainer(container);
+  if (container.output) assertOutput(container, container.output);
   for (const node of container.nodes) {
     if (node.type === "description") continue;
     if (node.type === "input") {
@@ -116,4 +129,10 @@ export function validateWorkflowSemantics(workflow: Workflow): void {
     const address = resolveReturnPath(goto.target, goto.scopes);
     if (!state.steps.has(address)) throw new Error(`Goto target '${goto.target}' was not found`);
   }
+  walkWorkflowContainers(workflow, ({ container }) => {
+    if (!container.output) return;
+    if (state.steps.has(container.identity.path)) {
+      throw new Error(`Container output path '${container.identity.path}' conflicts with a step return`);
+    }
+  });
 }

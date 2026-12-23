@@ -1,4 +1,5 @@
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { findContainer } from "../core/container.js";
 import type { ContainerNode, ExitNode, GotoNode, InputNode, Step, Workflow } from "../core/types.js";
 import { nodeKey } from "../builder/collect.js";
 import type { BuildResult } from "../builder/types.js";
@@ -164,9 +165,18 @@ export class JavaScriptProgramGenerator implements ProgramGenerator {
       const op = ops[index];
       const next = index + 1;
       if (isBoundary(op)) {
-        const method = op.type === "enter" ? "enterContainer" : "leaveContainer";
+        if (op.type === "enter") {
+          cases.push(`    case ${index}: { // ${comment(`${op.type} ${op.path}`)}
+      await runtime.enterContainer(${literal(op.path)});
+      pc = ${next};
+      break;
+    }`);
+          continue;
+        }
+        const output = findContainer(input.workflow, op.path)?.output;
+        const outputArg = output ? literal({ expression: output.expression, scopes: op.scopes }) : "undefined";
         cases.push(`    case ${index}: { // ${comment(`${op.type} ${op.path}`)}
-      await runtime.${method}(${literal(op.path)});
+      await runtime.completeContainer(${literal(op.path)}, ${outputArg});
       pc = ${next};
       break;
     }`);
@@ -211,6 +221,7 @@ export class JavaScriptProgramGenerator implements ProgramGenerator {
         const leave = Boolean(value);
         await runtime.recordExit(${literal(node.stop)}, leave, value, ${literal(scopes)});
         pc = leave ? ${leaveTo} : ${next};
+        if (leave && ${literal(node.stop)} === "all") completed = false;
       });
       break;
     }`);
@@ -249,6 +260,7 @@ const payload = ${literal(payload)};
 
 async function run(runtime) {
   let result;
+  let completed = true;
   let pc = 0;
   while (pc >= 0 && pc < ${ops.length}) {
     switch (pc) {
@@ -256,6 +268,9 @@ ${cases.join("\n")}
       default:
         pc = -1;
     }
+  }
+  if (completed) {
+    result = await runtime.finishRootBody(result, ${input.workflow.root.output ? literal({ expression: input.workflow.root.output.expression, scopes: [] }) : "undefined"});
   }
   return result;
 }

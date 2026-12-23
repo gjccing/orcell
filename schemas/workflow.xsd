@@ -123,6 +123,13 @@
     </xs:attribute>
   </xs:complexType>
 
+  <xs:complexType name="outputStep" mixed="true">
+    <xs:annotation>
+      <xs:documentation>Container Return Expression。元素內容是一行 expression，可用 CDATA。前後空白會去掉。comment-start 與 comment-end 可插在文字中，不計入 expression。沒有 name。XML 位置不決定求值時機；所屬 workflow 或 scope 在符合條件的完成階段求值。這不是 step 的 @output JSON Schema。</xs:documentation>
+    </xs:annotation>
+    <xs:group ref="commentMarkers" minOccurs="0" maxOccurs="unbounded"/>
+  </xs:complexType>
+
   <xs:complexType name="descriptionBlock">
     <xs:complexContent mixed="true">
       <xs:extension base="annotatedText">
@@ -139,6 +146,7 @@
       <xs:element name="step" type="stepBlock"/>
       <xs:element name="description" type="descriptionBlock"/>
       <xs:element name="input" type="inputStep"/>
+      <xs:element name="output" type="outputStep"/>
       <xs:element name="exit" type="exitStep"/>
       <xs:element name="scope" type="scopeBlock"/>
       <xs:group ref="commentMarkers"/>
@@ -157,6 +165,7 @@
         <xs:element name="goto" type="gotoStep"/>
         <xs:element name="exit" type="exitStep"/>
         <xs:element name="input" type="inputStep"/>
+        <xs:element name="output" type="outputStep"/>
         <xs:element name="description" type="descriptionBlock"/>
         <xs:element name="scope" type="scopeBlock"/>
         <xs:group ref="commentMarkers"/>

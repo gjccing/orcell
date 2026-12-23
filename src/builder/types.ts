@@ -23,7 +23,7 @@ export interface CodeArtifactBinding {
 export interface ExpressionArtifactBinding {
   key: string;
   identity: NodeIdentity;
-  role: "input" | "goto" | "exit" | "prompt";
+  role: "input" | "goto" | "exit" | "prompt" | "output";
   expression: string;
   index?: number;
   artifactId: string;

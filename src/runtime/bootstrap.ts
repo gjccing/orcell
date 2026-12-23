@@ -238,9 +238,11 @@ export async function executeGeneratedProgram(
     const cleanupError = runtime.cleanupFailure(cleanup);
     const outcome = runtime.lifecycle.outcome;
     if (outcome === "succeeded") {
+      await runtime.commitRootOutput();
       await publishTerminal({ type: "run-end", payload: { status: "succeeded", result } });
       return result;
     }
+    runtime.discardPendingOutputs();
     if (cleanupError) throw cleanupError;
     if (outcome === "cancelled") throw new CancelledError();
     throw new Error(`Run finished with container outcome '${outcome ?? "unknown"}'`);
@@ -264,9 +266,11 @@ export async function executeGeneratedProgram(
       cleanupMessage,
     });
     if (decision.status === "succeeded") {
+      await runtime?.commitRootOutput();
       await publishTerminal({ type: "run-end", payload: { status: "succeeded", result } });
       return result;
     }
+    runtime?.discardPendingOutputs();
     await publishTerminal(decision.status === "cancelled"
       ? { type: "run-cancelled", payload: { status: "cancelled", message: decision.message } }
       : { type: "run-error", payload: { status: "failed", message: decision.message } });

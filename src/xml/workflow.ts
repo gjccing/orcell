@@ -12,6 +12,7 @@ import type {
   InputNode,
   NestedContainer,
   NodeIdentity,
+  OutputNode,
   SourceLocation,
   Step,
   Workflow,
@@ -63,7 +64,7 @@ function singleLine(node: XmlElement, noun: string): string {
   const text = textWithoutAnnotations(node).trim();
   if (!text) throw new Error(`<${node.name}> requires a ${noun}`);
   if (/[\r\n]/.test(text)) {
-    const label = node.name === "goto" ? "Goto" : node.name === "exit" ? "Exit" : "Input";
+    const label = node.name === "goto" ? "Goto" : node.name === "exit" ? "Exit" : node.name === "output" ? "Output" : "Input";
     throw new Error(`${label} ${noun} must be a single line`);
   }
   return text;
@@ -145,12 +146,27 @@ function parseStep(element: XmlElement, scopes: readonly string[], index: number
   };
 }
 
-function parseNodes(root: XmlElement, scopes: readonly string[]): ContainerNode[] {
+function parseOutput(element: XmlElement, scopes: readonly string[], index: number): OutputNode {
+  return {
+    type: "output",
+    identity: identity(scopes, index, element),
+    expression: singleLine(element, "expression"),
+  };
+}
+
+function parseNodes(root: XmlElement, scopes: readonly string[]): { nodes: ContainerNode[]; output?: OutputNode } {
   const nodes: ContainerNode[] = [];
+  let output: OutputNode | undefined;
+  let index = 0;
   for (let node = root.firstChild; node; node = node.next) {
     if (!(node instanceof XmlElement)) continue;
     if (node.name === "comment-start" || node.name === "comment-end") continue;
-    const index = nodes.length;
+    if (node.name === "output") {
+      if (output) throw new Error(`<${root.name}> already has an <output>`);
+      output = parseOutput(node, scopes, index);
+      index += 1;
+      continue;
+    }
     if (node.name === "description") {
       const description: DescriptionNode = {
         type: "description",
@@ -159,6 +175,7 @@ function parseNodes(root: XmlElement, scopes: readonly string[]): ContainerNode[
         static: flag(node, "static"),
       };
       nodes.push(description);
+      index += 1;
       continue;
     }
     if (node.name === "input") {
@@ -169,18 +186,22 @@ function parseNodes(root: XmlElement, scopes: readonly string[]): ContainerNode[
         expression: singleLine(node, "expression"),
       };
       nodes.push(input);
+      index += 1;
       continue;
     }
     if (node.name === "scope") {
       const name = required(node, "name");
+      const nestedContent = parseNodes(node, [...scopes, name]);
       const nested: NestedContainer = {
         type: "scope",
         identity: identity(scopes, index, node, name),
         name,
         mode: "sequential",
-        nodes: parseNodes(node, [...scopes, name]),
+        nodes: nestedContent.nodes,
+        ...(nestedContent.output ? { output: nestedContent.output } : {}),
       };
       nodes.push(nested);
+      index += 1;
       continue;
     }
     if (node.name === "goto") {
@@ -191,6 +212,7 @@ function parseNodes(root: XmlElement, scopes: readonly string[]): ContainerNode[
         target: required(node, "target"),
       };
       nodes.push(goto);
+      index += 1;
       continue;
     }
     if (node.name === "exit") {
@@ -203,14 +225,16 @@ function parseNodes(root: XmlElement, scopes: readonly string[]): ContainerNode[
         stop,
       };
       nodes.push(exit);
+      index += 1;
       continue;
     }
     if (node.name !== "step") {
       throw new Error(`Unsupported element <${node.name}> in <${root.name}>`);
     }
     nodes.push(parseStep(node, scopes, index));
+    index += 1;
   }
-  return nodes;
+  return { nodes, ...(output ? { output } : {}) };
 }
 
 /** `javascript`, `typescript`, or either followed by `@major.minor.patch`. */
@@ -235,6 +259,7 @@ function parseEnvironment(root: XmlElement): EnvironmentConfiguration {
 
 /** Map a validated XML document onto the hierarchical workflow model. Document order is preserved. */
 export function parseWorkflow(root: XmlElement): Workflow {
+  const content = parseNodes(root, []);
   return {
     environment: parseEnvironment(root),
     root: {
@@ -246,7 +271,8 @@ export function parseWorkflow(root: XmlElement): Workflow {
         ...(sourceOf(root) ? { source: sourceOf(root) } : {}),
       },
       mode: "sequential",
-      nodes: parseNodes(root, []),
+      nodes: content.nodes,
+      ...(content.output ? { output: content.output } : {}),
     },
   };
 }
