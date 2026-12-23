@@ -46,6 +46,8 @@ function executionNodes(nodes: readonly ContainerNode[]): unknown[] {
         nodes: executionNodes(node.nodes),
         output: node.output?.expression ?? null,
         isolated: node.isolated,
+        trigger: node.trigger,
+        triggerConfig: node.triggerConfig,
       });
       continue;
     }
@@ -88,6 +90,8 @@ export function programIdentity(input: {
       dependencies: input.workflow.environment.dependencies ?? null,
       nodes: executionNodes(input.workflow.root.nodes),
       output: input.workflow.root.output?.expression ?? null,
+      trigger: input.workflow.root.trigger,
+      triggerConfig: input.workflow.root.triggerConfig,
     },
     artifacts: input.build.artifacts.map((artifact) => ({
       id: artifact.id,

@@ -14,6 +14,7 @@ interface CodeWf {
   arg(index: number): string | undefined;
   args(): string[];
   input(name: string): unknown;
+  trigger(): unknown;
 }
 
 const requests = new AsyncLocalStorage<{ requestId: string }>();
@@ -80,6 +81,7 @@ function createCodeContext(snapshot: ContextSnapshot): {
     arg: (index) => argumentAt(snapshot.args ?? [], index),
     args: () => [...(snapshot.args ?? [])],
     input: (name) => readInput(snapshot.inputs ?? {}, name),
+    trigger: () => snapshot.trigger === undefined ? undefined : jsonClone(snapshot.trigger),
   };
   return { wf, changes, operations };
 }
@@ -97,6 +99,7 @@ function createExpressionContext(snapshot: ContextSnapshot): CodeWf {
     arg: (index) => argumentAt(snapshot.args ?? [], index),
     args: () => [...(snapshot.args ?? [])],
     input: (name) => readInput(snapshot.inputs ?? {}, name),
+    trigger: () => snapshot.trigger === undefined ? undefined : jsonClone(snapshot.trigger),
   };
 }
 

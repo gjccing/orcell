@@ -44,6 +44,8 @@ test('parser keeps nested scopes and maps code and llm to one step model', async
   assert.equal(workflow.root.identity.path, '/');
   assert.deepEqual(workflow.root.identity.scopes, []);
   assert.equal(workflow.root.identity.name, undefined);
+  assert.equal(workflow.root.trigger, 'cli');
+  assert.deepEqual(workflow.root.triggerConfig, {});
   assert.equal(workflow.root.nodes[0].type, 'description');
   assert.equal(workflow.root.nodes[0].text, 'Root note.');
   assert.equal(workflow.root.nodes[0].static, true);
@@ -64,6 +66,8 @@ test('parser keeps nested scopes and maps code and llm to one step model', async
   assert.equal(outer.mode, 'sequential');
   assert.equal(outer.identity.path, '/outer');
   assert.deepEqual(outer.identity.scopes, []);
+  assert.equal(outer.trigger, 'immediate');
+  assert.deepEqual(outer.triggerConfig, {});
   assert.equal(outer.nodes.length, 2);
 
   const ask = outer.nodes[0];

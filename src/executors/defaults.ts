@@ -13,6 +13,7 @@ import type { WorkflowContext } from "../runtime/context.js";
 import type { PreparedEnvironment } from "../resources/types.js";
 import { WorkerManager } from "../workers/manager.js";
 import type { WorkerOutput } from "../workers/types.js";
+import { createDefaultTriggerRegistry } from "../triggers/defaults.js";
 
 export interface RuntimeSession {
   runtime: Runtime;
@@ -57,7 +58,7 @@ export function createDefaultRuntime(
   registry.register(new LlmExecutor(expressions));
   const lifecycle = new ContainerLifecycle(events, signal);
   return {
-    runtime: new Runtime(wf, events, registry, expressions, signal, projector, lifecycle),
+    runtime: new Runtime(wf, events, registry, expressions, signal, projector, lifecycle, createDefaultTriggerRegistry()),
     workers,
   };
 }

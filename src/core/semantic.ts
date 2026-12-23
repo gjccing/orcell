@@ -72,6 +72,10 @@ function validateContainer(container: Container, state: WalkState): void {
   assertContainerIdentity(container);
   const scopes = containerScopes(container);
   const root = isRootContainer(container);
+  if (!container.trigger) throw new Error(`Container '${container.identity.path}' requires a trigger`);
+  if (container.triggerConfig === null || typeof container.triggerConfig !== "object" || Array.isArray(container.triggerConfig)) {
+    throw new Error(`Container '${container.identity.path}' trigger-config must be a JSON object`);
+  }
   if (container.output) assertOutput(container, container.output);
   for (const node of container.nodes) {
     if (node.type === "description") continue;

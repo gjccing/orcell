@@ -1,6 +1,6 @@
 import type { ContextOperation } from "../runtime/executor.js";
 
-export const WORKER_PROTOCOL_VERSION = "2";
+export const WORKER_PROTOCOL_VERSION = "3";
 
 export type WorkerState = "created" | "starting" | "ready" | "busy" | "closing" | "closed" | "failed";
 
@@ -18,6 +18,13 @@ export interface ContextSnapshot {
   returns: Record<string, unknown[]>;
   args: string[];
   inputs: Record<string, unknown>;
+  trigger?: {
+    id: string;
+    type: string;
+    timestamp: string;
+    payload: unknown;
+    metadata?: Record<string, unknown>;
+  };
 }
 
 export interface InvocationIdentity {

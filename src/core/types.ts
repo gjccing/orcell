@@ -119,6 +119,10 @@ export interface ContainerDefinition {
   nodes: ContainerNode[];
   /** At most one container return expression. It is not scheduled as a sequential node. */
   output?: OutputNode;
+  /** Trigger provider name. Workflow defaults to `cli`. Nested containers default to `immediate`. */
+  trigger: string;
+  /** Provider-specific JSON object. Empty when omitted. */
+  triggerConfig: Record<string, unknown>;
 }
 
 /** Nested container. XML `<scope name>` maps here. The name is one path segment. */

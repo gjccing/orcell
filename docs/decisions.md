@@ -13,5 +13,7 @@ These decisions are not fully recoverable from a single source file.
 - Generator version 8 and runtime ABI 7 reject older generated programs that do not emit isolated container entry, seal, and export.
 - Phase 2.5 allows `<goto>` on workflow and nested scopes. A goto may target only a direct step of the current sequential container or an ancestor. Jumping out unwinds inner containers without evaluating their output.
 - Generator version 9 and runtime ABI 8 reject older generated programs that still jump into a nested container or skip container unwinding.
-- Triggers, concurrency, container timeout, sandboxing, and cross-run persistence are deferred.
+- Phase 2.6 adds container `trigger` and `trigger-config`. Workflow defaults to `cli`. Nested containers default to `immediate`. Trigger providers emit serializable events. Build does not open a provider. Runtime opens a provider after the container instance starts and binds the first event to that instance.
+- Generator version 10 and runtime ABI 9 reject older generated programs that do not start container triggers.
+- Concurrency, container timeout, sandboxing, and cross-run persistence are deferred.
 - A CLI `SIGKILL` can still leave a detached process group. That remains technical debt.

@@ -1,4 +1,5 @@
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { walkWorkflowContainers } from "../core/container.js";
 import type { ContainerNode, ExitNode, GotoNode, InputNode, OutputNode, Step, Workflow } from "../core/types.js";
 import { nodeKey } from "../builder/collect.js";
 import type { BuildResult } from "../builder/types.js";
@@ -24,6 +25,7 @@ interface ContainerBoundary {
   scopes: readonly string[];
   isolated?: boolean;
   output?: OutputNode;
+  trigger?: { type: string; config: Record<string, unknown> };
 }
 
 type ProgramOp = ScheduledNode | ContainerBoundary;
@@ -181,6 +183,13 @@ export class JavaScriptProgramGenerator implements ProgramGenerator {
     identity?: string;
   }): GeneratedProgram {
     const ops = schedule(input.workflow.root.nodes, []);
+    const triggers = new Map<string, { type: string; config: Record<string, unknown> }>();
+    walkWorkflowContainers(input.workflow, ({ container }) => {
+      triggers.set(container.identity.path, { type: container.trigger, config: container.triggerConfig });
+    });
+    for (const op of ops) {
+      if (isBoundary(op) && op.type === "enter") op.trigger = triggers.get(op.path);
+    }
     const steps = scheduledNodes(ops);
     const described = describeProgram(input.workflow);
     const targets = new Map<string, { pc: number; scopes: readonly string[] }>();
@@ -198,6 +207,7 @@ export class JavaScriptProgramGenerator implements ProgramGenerator {
         if (op.type === "enter") {
           cases.push(`    case ${index}: { // ${comment(`${op.type} ${op.path}`)}
       await runtime.enterContainer(${literal(op.path)}, ${literal(Boolean(op.isolated))});
+      await runtime.startContainerTrigger(${literal(op.path)}, ${literal(op.trigger ?? { type: "immediate", config: {} })});
       pc = ${next};
       break;
     }`);
@@ -303,6 +313,10 @@ const payload = ${literal(payload)};
 async function run(runtime) {
   let result;
   let completed = true;
+  await runtime.startContainerTrigger("/", ${literal({
+    type: input.workflow.root.trigger,
+    config: input.workflow.root.triggerConfig,
+  })});
   let pc = 0;
   while (pc >= 0 && pc < ${ops.length}) {
     switch (pc) {

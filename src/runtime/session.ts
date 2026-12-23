@@ -17,6 +17,10 @@ import {
   type ExecutionOutcome,
 } from "./container-execution.js";
 import { cleanupMessage, type CleanupResult } from "./resources.js";
+import { activateTrigger, releaseTrigger, type TriggerActivation } from "../triggers/activation.js";
+import { createDefaultTriggerRegistry } from "../triggers/defaults.js";
+import type { TriggerDeclaration } from "../triggers/types.js";
+import type { TriggerRegistry } from "../triggers/registry.js";
 
 interface PendingOutput {
   path: string;
@@ -37,6 +41,8 @@ export class Runtime {
   private readonly evaluatedOutputs = new Set<string>();
   private readonly pendingOutputs = new Map<string, PendingOutput>();
   private readonly isolatedOpen: string[] = [];
+  private readonly triggers: TriggerRegistry;
+  private readonly activations = new Map<string, TriggerActivation>();
 
   constructor(
     readonly wf: WorkflowContext,
@@ -46,8 +52,10 @@ export class Runtime {
     readonly runSignal?: AbortSignal,
     private readonly projector?: RunStateProjector,
     lifecycle?: ContainerLifecycle,
+    triggers?: TriggerRegistry,
   ) {
     this.lifecycle = lifecycle ?? new ContainerLifecycle(events, runSignal);
+    this.triggers = triggers ?? createDefaultTriggerRegistry();
   }
 
   get signal(): AbortSignal | undefined {
@@ -79,6 +87,47 @@ export class Runtime {
       throw new Error(`Cannot seal isolation for '${path}'`);
     }
     this.wf.sealIsolation();
+  }
+
+  /**
+   * Open the container trigger and bind the first event to this instance.
+   * Build never calls this method.
+   */
+  async startContainerTrigger(path: string, declaration: TriggerDeclaration): Promise<void> {
+    const execution = this.lifecycle.current;
+    if (!execution || execution.definitionPath !== path) {
+      throw new Error(`Cannot start trigger for '${path}' because the current container is '${execution?.definitionPath ?? "none"}'`);
+    }
+    if (this.activations.has(path)) throw new Error(`Trigger for '${path}' is already active`);
+    const signal = execution.currentInstance?.signal ?? execution.signal;
+    const activation = await activateTrigger({
+      registry: this.triggers,
+      declaration,
+      path,
+      args: this.wf.args(),
+      signal,
+      events: this.events,
+    });
+    this.activations.set(path, activation);
+    this.wf.bindTrigger(activation.event);
+    execution.own({
+      name: `trigger:${path}`,
+      close: async () => {
+        await this.releaseContainerTrigger(path);
+      },
+    });
+  }
+
+  private async releaseContainerTrigger(path: string): Promise<void> {
+    const activation = this.activations.get(path);
+    if (!activation) return;
+    this.activations.delete(path);
+    if (this.wf.trigger()?.id === activation.event.id) this.wf.unbindTrigger();
+    await this.events.publish({
+      type: "trigger-end",
+      payload: { definitionPath: path, trigger: activation.declaration.type },
+    });
+    await releaseTrigger(activation);
   }
 
   async leaveContainer(path: string): Promise<void> {

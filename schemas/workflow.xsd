@@ -162,6 +162,16 @@
         <xs:documentation>true 時建立獨立的 Workflow Context 邊界。省略時為 false。只適用於 scope，workflow 不接受此屬性。</xs:documentation>
       </xs:annotation>
     </xs:attribute>
+    <xs:attribute name="trigger" type="nonEmptyToken" use="optional">
+      <xs:annotation>
+        <xs:documentation>觸發這個容器的 Provider 名稱。Scope 省略時為 immediate，進入時立即觸發，不會啟動 CLI 或等待外部事件。</xs:documentation>
+      </xs:annotation>
+    </xs:attribute>
+    <xs:attribute name="trigger-config" type="xs:string" use="optional">
+      <xs:annotation>
+        <xs:documentation>Trigger Provider 的 JSON Object 設定。省略時為空物件。核心層檢查 JSON 與 Provider 是否存在，Provider 檢查欄位語義。</xs:documentation>
+      </xs:annotation>
+    </xs:attribute>
   </xs:complexType>
 
   <xs:element name="workflow">
@@ -184,6 +194,16 @@
       <xs:attribute name="dependencies" type="xs:string" use="optional">
         <xs:annotation>
           <xs:documentation>整個 workflow 共用的 npm 套件。JSON 物件，鍵是套件名稱，值是版本選擇字串。</xs:documentation>
+        </xs:annotation>
+      </xs:attribute>
+      <xs:attribute name="trigger" type="nonEmptyToken" use="optional" default="cli">
+        <xs:annotation>
+          <xs:documentation>觸發根容器的 Provider 名稱。省略時為 cli。</xs:documentation>
+        </xs:annotation>
+      </xs:attribute>
+      <xs:attribute name="trigger-config" type="xs:string" use="optional">
+        <xs:annotation>
+          <xs:documentation>Trigger Provider 的 JSON Object 設定。省略時為空物件。</xs:documentation>
         </xs:annotation>
       </xs:attribute>
     </xs:complexType>

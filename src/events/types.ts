@@ -138,7 +138,11 @@ export type ExecutionEvent =
     parentExecutionId?: string;
     parentInstanceId?: string;
     value?: unknown;
-  }>;
+  }>
+  | Envelope<"trigger-initialized", { definitionPath: string; trigger: string }>
+  | Envelope<"trigger-waiting", { definitionPath: string; trigger: string }>
+  | Envelope<"trigger-event", { definitionPath: string; trigger: string; eventId: string; timestamp: string }>
+  | Envelope<"trigger-end", { definitionPath: string; trigger: string }>;
 
 export type EventType = ExecutionEvent["type"];
 export type EventPayload<T extends EventType> = Extract<ExecutionEvent, { type: T }>["payload"];

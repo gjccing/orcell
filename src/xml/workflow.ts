@@ -18,6 +18,8 @@ import type {
   Workflow,
 } from "../core/types.js";
 import { openValidatedDocument } from "./schema.js";
+import { defaultTriggerType } from "../triggers/defaults.js";
+import { validateWorkflowTriggers } from "../triggers/validate.js";
 
 function textWithoutAnnotations(element: XmlElement): string {
   let text = "";
@@ -76,6 +78,15 @@ function parseJson(raw: string, label: string): unknown {
   } catch {
     throw new Error(`${label} is not valid JSON`);
   }
+}
+
+function parseTrigger(element: XmlElement, root: boolean): { trigger: string; triggerConfig: Record<string, unknown> } {
+  const trigger = optional(element, "trigger")?.trim() || defaultTriggerType(root);
+  const raw = optional(element, "trigger-config");
+  const triggerConfig = raw === undefined || raw.trim() === ""
+    ? {}
+    : parseJsonObject(raw, `<${element.name}> @trigger-config`);
+  return { trigger, triggerConfig };
 }
 
 function parseJsonObject(raw: string, label: string): Record<string, unknown> {
@@ -192,12 +203,15 @@ function parseNodes(root: XmlElement, scopes: readonly string[]): { nodes: Conta
     if (node.name === "scope") {
       const name = required(node, "name");
       const nestedContent = parseNodes(node, [...scopes, name]);
+      const nestedTrigger = parseTrigger(node, false);
       const nested: NestedContainer = {
         type: "scope",
         identity: identity(scopes, index, node, name),
         name,
         mode: "sequential",
         isolated: flag(node, "isolated"),
+        trigger: nestedTrigger.trigger,
+        triggerConfig: nestedTrigger.triggerConfig,
         nodes: nestedContent.nodes,
         ...(nestedContent.output ? { output: nestedContent.output } : {}),
       };
@@ -261,6 +275,7 @@ function parseEnvironment(root: XmlElement): EnvironmentConfiguration {
 /** Map a validated XML document onto the hierarchical workflow model. Document order is preserved. */
 export function parseWorkflow(root: XmlElement): Workflow {
   const content = parseNodes(root, []);
+  const trigger = parseTrigger(root, true);
   return {
     environment: parseEnvironment(root),
     root: {
@@ -272,6 +287,8 @@ export function parseWorkflow(root: XmlElement): Workflow {
         ...(sourceOf(root) ? { source: sourceOf(root) } : {}),
       },
       mode: "sequential",
+      trigger: trigger.trigger,
+      triggerConfig: trigger.triggerConfig,
       nodes: content.nodes,
       ...(content.output ? { output: content.output } : {}),
     },
@@ -289,6 +306,7 @@ export async function loadWorkflow(path: string): Promise<Workflow> {
   try {
     const workflow = parseWorkflow(document.root);
     validateWorkflowSemantics(workflow);
+    validateWorkflowTriggers(workflow);
     validateWorkflowContracts(workflow);
     return workflow;
   } finally {

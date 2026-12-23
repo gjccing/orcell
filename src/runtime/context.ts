@@ -1,3 +1,5 @@
+import type { TriggerEvent } from "../triggers/types.js";
+import { cloneTriggerEvent } from "../triggers/types.js";
 import { readState, writableStateKey } from "./path.js";
 
 interface ScopeNode {
@@ -58,6 +60,7 @@ export class WorkflowContext {
   private readonly root: ScopeNode = { state: {}, children: new Map() };
   private readonly frames: ContextFrame[] = [{ inputs: {}, returns: {}, isolation: [] }];
   private importing = false;
+  private readonly triggerEvents: TriggerEvent[] = [];
 
   private frame(): ContextFrame {
     return this.frames.at(-1) ?? this.frames[0]!;
@@ -134,6 +137,22 @@ export class WorkflowContext {
     return readInput(this.visibleFrame().inputs, name);
   }
 
+  /** Bind the current container instance trigger event. The stored value is cloned. */
+  bindTrigger(event: TriggerEvent): void {
+    this.triggerEvents.push(cloneTriggerEvent(event));
+  }
+
+  /** Restore the parent instance trigger after a nested container leaves. */
+  unbindTrigger(): void {
+    this.triggerEvents.pop();
+  }
+
+  /** The trigger event for the current container instance. */
+  trigger(): TriggerEvent | undefined {
+    const event = this.triggerEvents.at(-1);
+    return event ? cloneTriggerEvent(event) : undefined;
+  }
+
   recordInput(name: string, value: unknown): void {
     const frame = this.frame();
     frame.inputs[name] = frame.isolation.length > 0 ? cloneData(value) : value;
@@ -146,9 +165,11 @@ export class WorkflowContext {
     returns: Record<string, unknown[]>;
     args: string[];
     inputs: Record<string, unknown>;
+    trigger?: TriggerEvent;
   } {
     const frame = this.visibleFrame();
     const isolation = frame.isolation;
+    const trigger = this.trigger();
     return {
       scopes: [...scopes],
       states: chain(this.root, scopes).map((node, index) => (
@@ -164,6 +185,7 @@ export class WorkflowContext {
           values.map((value) => cloneData(value)),
         ]),
       ),
+      ...(trigger ? { trigger } : {}),
     };
   }
 
