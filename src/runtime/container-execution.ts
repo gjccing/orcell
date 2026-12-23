@@ -27,8 +27,10 @@ export function ancestorPaths(scopes: readonly string[]): string[] {
 }
 
 export function outcomeFromError(error: unknown, signal?: AbortSignal): ExecutionOutcome {
-  if (signal?.aborted || isCancelled(error)) return "cancelled";
+  if (isCancelled(error)) return "cancelled";
   if (isTimeout(error)) return "timed-out";
+  if (error != null) return "failed";
+  if (signal?.aborted) return isTimeout(signal.reason) ? "timed-out" : "cancelled";
   return "failed";
 }
 

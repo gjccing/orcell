@@ -4,7 +4,7 @@ import { mkdtemp, readFile, readdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { buildWorkflowFile, executeBuiltProgram, runWorkflow } from '../dist/app.js';
+import { ApplicationError, buildWorkflowFile, executeBuiltProgram, runWorkflow } from '../dist/app.js';
 import { collectBuildUnits } from '../dist/builder/collect.js';
 import { collectContainerOutput, findContainer } from '../dist/core/container.js';
 import { EventPublisher } from '../dist/events/publisher.js';
@@ -447,4 +447,143 @@ test('generated programs, CLI, application API, live events, and replay stay ali
   const liveBox = live.find((event) => event.type === 'container-return' && event.payload.definitionPath === '/');
   assert.equal(replayed.containers.some((item) => item.definitionPath === '/box' && item.instances.some((instance) => instance.output?.status === 'committed')), true);
   assert.equal(Boolean(liveBox), true);
+});
+
+function assertFailedRun(seen, live, path) {
+  const outputEnd = seen.find((event) => event.type === 'container-output-end' && event.payload.definitionPath === path);
+  assert.equal(outputEnd.payload.status, 'failed');
+  assert.equal(seen.some((event) => event.type === 'container-return' && event.payload.definitionPath === path), false);
+  assert.equal(seen.find((event) => event.type === 'container-execution-end' && event.payload.definitionPath === path).payload.outcome, 'failed');
+  assert.equal(seen.find((event) => event.type === 'container-execution-end' && event.payload.definitionPath === '/').payload.outcome, 'failed');
+  assert.equal(seen.find((event) => event.type === 'run-error').payload.status, 'failed');
+  assert.equal(seen.some((event) => event.type === 'run-cancelled' || event.type === 'run-end'), false);
+  const snapshot = live.getRunSnapshot();
+  assert.equal(snapshot.status, 'failed');
+  assert.equal(snapshot.containers.find((container) => container.definitionPath === path).status, 'failed');
+  return snapshot;
+}
+
+test('output failure keeps failed classification when a subscriber then cancels', async () => {
+  const root = await writeWorkflow('root-fail-abort.xml', `<workflow>
+    <step name="n" executor="code">export default () => 1</step>
+    <output>missing.value</output>
+  </workflow>`);
+  const rootProduct = await buildWorkflowFile(root.file);
+  const rootSeen = [];
+  let rootLive;
+  await assert.rejects(() => executeBuiltProgram(rootProduct, [], {
+    onReady(handle) {
+      rootLive = handle;
+      handle.subscribe((event) => {
+        rootSeen.push(event);
+        if (event.type === 'container-output-end' && event.payload.status === 'failed') handle.abort();
+      });
+    },
+  }), (error) => {
+    assert.equal(error instanceof ApplicationError, true);
+    assert.equal(error.kind, 'execution');
+    return true;
+  });
+  const rootSnapshot = assertFailedRun(rootSeen, rootLive, '/');
+  assert.deepEqual(await replayRunEvents(rootLive.logPath), rootSnapshot);
+
+  const nested = await writeWorkflow('nested-fail-abort.xml', `<workflow>
+    <scope name="box">
+      <step name="n" executor="code">export default () => 1</step>
+      <output>missing.value</output>
+    </scope>
+    <step name="after" executor="code">export default () => { throw new Error("after") }</step>
+  </workflow>`);
+  const nestedProduct = await buildWorkflowFile(nested.file);
+  const nestedSeen = [];
+  let nestedLive;
+  await assert.rejects(() => executeBuiltProgram(nestedProduct, [], {
+    onReady(handle) {
+      nestedLive = handle;
+      handle.subscribe((event) => {
+        nestedSeen.push(event);
+        if (event.type === 'container-output-end' && event.payload.definitionPath === '/box' && event.payload.status === 'failed') {
+          handle.abort();
+        }
+      });
+    },
+  }), (error) => {
+    assert.equal(error instanceof ApplicationError, true);
+    assert.equal(error.kind, 'execution');
+    return true;
+  });
+  assert.equal(nestedSeen.some((event) => event.type === 'cell-start' && event.payload.cell === 'after'), false);
+  const nestedSnapshot = assertFailedRun(nestedSeen, nestedLive, '/box');
+  assert.deepEqual(await replayRunEvents(nestedLive.logPath), nestedSnapshot);
+});
+
+test('cancellation before, during, and after output evaluation stays cancelled and does not commit', async () => {
+  const before = await writeWorkflow('output-before-cancel.xml', `<workflow>
+    <step name="n" executor="code">export default () => 1</step>
+    <output>wf.getReturn("/n")</output>
+  </workflow>`);
+  const beforeProduct = await buildWorkflowFile(before.file);
+  const beforeSeen = [];
+  let beforeLive;
+  await assert.rejects(() => executeBuiltProgram(beforeProduct, [], {
+    onReady(handle) {
+      beforeLive = handle;
+      handle.subscribe((event) => {
+        beforeSeen.push(event);
+        if (event.type === 'cell-end' && event.payload.cell === 'n') handle.abort();
+      });
+    },
+  }), /cancel/i);
+  assert.equal(beforeSeen.some((event) => event.type === 'container-output-start'), false);
+  assert.equal(beforeSeen.some((event) => event.type === 'container-return'), false);
+  assert.equal(beforeSeen.find((event) => event.type === 'run-cancelled').payload.status, 'cancelled');
+  assert.equal(beforeLive.getRunSnapshot().status, 'cancelled');
+  assert.deepEqual(await replayRunEvents(beforeLive.logPath), beforeLive.getRunSnapshot());
+
+  const during = await writeWorkflow('output-during-cancel.xml', `<workflow>
+    <step name="n" executor="code">export default () => 1</step>
+    <output><![CDATA[new Promise(() => { setInterval(() => {}, 1000); })]]></output>
+  </workflow>`);
+  const duringProduct = await buildWorkflowFile(during.file);
+  const duringSeen = [];
+  let duringLive;
+  await assert.rejects(() => executeBuiltProgram(duringProduct, [], {
+    onReady(handle) {
+      duringLive = handle;
+      handle.subscribe((event) => {
+        duringSeen.push(event);
+        if (event.type === 'container-output-start' && event.payload.definitionPath === '/') handle.abort();
+      });
+    },
+  }), /cancel/i);
+  assert.equal(duringSeen.find((event) => event.type === 'container-output-end' && event.payload.definitionPath === '/').payload.status, 'cancelled');
+  assert.equal(duringSeen.some((event) => event.type === 'container-return'), false);
+  assert.equal(duringSeen.find((event) => event.type === 'container-execution-end' && event.payload.definitionPath === '/').payload.outcome, 'cancelled');
+  assert.equal(duringSeen.find((event) => event.type === 'run-cancelled').payload.status, 'cancelled');
+  assert.equal(duringLive.getRunSnapshot().status, 'cancelled');
+  assert.deepEqual(await replayRunEvents(duringLive.logPath), duringLive.getRunSnapshot());
+
+  const after = await writeWorkflow('output-after-cancel.xml', `<workflow>
+    <step name="n" executor="code">export default () => 1</step>
+    <output>wf.getReturn("/n")</output>
+  </workflow>`);
+  const afterProduct = await buildWorkflowFile(after.file);
+  const afterSeen = [];
+  let afterLive;
+  await assert.rejects(() => executeBuiltProgram(afterProduct, [], {
+    onReady(handle) {
+      afterLive = handle;
+      handle.subscribe((event) => {
+        afterSeen.push(event);
+        if (event.type === 'container-output-end' && event.payload.definitionPath === '/' && event.payload.status === 'succeeded') {
+          handle.abort();
+        }
+      });
+    },
+  }), /cancel/i);
+  assert.equal(afterSeen.some((event) => event.type === 'container-output-end' && event.payload.status === 'succeeded'), true);
+  assert.equal(afterSeen.some((event) => event.type === 'container-return'), false);
+  assert.equal(afterSeen.find((event) => event.type === 'run-cancelled').payload.status, 'cancelled');
+  assert.equal(afterLive.getRunSnapshot().status, 'cancelled');
+  assert.deepEqual(await replayRunEvents(afterLive.logPath), afterLive.getRunSnapshot());
 });

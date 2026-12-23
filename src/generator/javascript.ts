@@ -1,6 +1,5 @@
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { findContainer } from "../core/container.js";
-import type { ContainerNode, ExitNode, GotoNode, InputNode, Step, Workflow } from "../core/types.js";
+import type { ContainerNode, ExitNode, GotoNode, InputNode, OutputNode, Step, Workflow } from "../core/types.js";
 import { nodeKey } from "../builder/collect.js";
 import type { BuildResult } from "../builder/types.js";
 import { loggedScope, stableNodeId } from "../events/identity.js";
@@ -21,6 +20,7 @@ interface ContainerBoundary {
   type: "enter" | "leave";
   path: string;
   scopes: readonly string[];
+  output?: OutputNode;
 }
 
 type ProgramOp = ScheduledNode | ContainerBoundary;
@@ -46,7 +46,12 @@ function schedule(nodes: readonly ContainerNode[], scopes: readonly string[]): P
       const nested = [...scopes, node.name];
       rest.push({ type: "enter", path: containerPath(nested), scopes: nested });
       rest.push(...schedule(node.nodes, nested));
-      rest.push({ type: "leave", path: containerPath(nested), scopes: nested });
+      rest.push({
+        type: "leave",
+        path: containerPath(nested),
+        scopes: nested,
+        ...(node.output ? { output: node.output } : {}),
+      });
       continue;
     }
     rest.push({ node, scopes });
@@ -173,8 +178,7 @@ export class JavaScriptProgramGenerator implements ProgramGenerator {
     }`);
           continue;
         }
-        const output = findContainer(input.workflow, op.path)?.output;
-        const outputArg = output ? literal({ expression: output.expression, scopes: op.scopes }) : "undefined";
+        const outputArg = op.output ? literal({ expression: op.output.expression, scopes: op.scopes }) : "undefined";
         cases.push(`    case ${index}: { // ${comment(`${op.type} ${op.path}`)}
       await runtime.completeContainer(${literal(op.path)}, ${outputArg});
       pc = ${next};

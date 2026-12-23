@@ -217,7 +217,7 @@ export class Runtime {
       });
       return value;
     } catch (error) {
-      const status = isCancelled(error) || this.signal?.aborted ? "cancelled" : "failed";
+      const status = isCancelled(error) ? "cancelled" : "failed";
       await this.events.publish({
         type: "container-output-end",
         payload: {
