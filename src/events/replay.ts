@@ -31,7 +31,7 @@ export function parseEventLog(text: string): ExecutionEvent[] {
 }
 
 export function projectEvents(events: readonly ExecutionEvent[]): RunSnapshot {
-  const projector = new RunStateProjector();
+  const projector = new RunStateProjector({ history: "full" });
   for (const event of events) projector.apply(event);
   return projector.snapshot();
 }

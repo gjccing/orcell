@@ -15,6 +15,11 @@ import { WorkerManager } from '../dist/workers/manager.js';
 
 const cli = resolve('dist/cli.js');
 
+function observed(snapshot) {
+  const { history, ...rest } = snapshot;
+  return rest;
+}
+
 async function writeWorkflow(name, xml) {
   const dir = await mkdtemp(join(tmpdir(), 'orcell-life-'));
   const file = join(dir, name);
@@ -455,7 +460,9 @@ test('cancellation after the last step does not report success', async () => {
   assert.equal(events.find((event) => event.type === 'container-execution-end' && event.payload.definitionPath === '/').payload.outcome, 'cancelled');
   const replayed = await replayRunEvents(live.logPath);
   assert.equal(replayed.status, 'cancelled');
-  assert.deepEqual(replayed, live.getRunSnapshot());
+  assert.deepEqual(observed(replayed), observed(live.getRunSnapshot()));
+  assert.equal(replayed.history.mode, 'full');
+  assert.equal(live.getRunSnapshot().history.mode, 'bounded');
 });
 
 test('finished root lifecycle cannot restart and repeated finish returns the same cleanup', async () => {
@@ -515,7 +522,9 @@ test('worker cleanup failure does not skip remaining cleanup or the terminal eve
   assert.match(logEvents.find((event) => event.type === 'run-error').payload.message, /worker did not terminate|cleanup failed/);
   const replayed = await replayRunEvents(live.logPath);
   assert.equal(replayed.status, 'failed');
-  assert.deepEqual(replayed, live.getRunSnapshot());
+  assert.deepEqual(observed(replayed), observed(live.getRunSnapshot()));
+  assert.equal(replayed.history.mode, 'full');
+  assert.equal(live.getRunSnapshot().history.mode, 'bounded');
 });
 
 test('terminal container events stay aligned with live projection and JSONL replay', async () => {
@@ -542,7 +551,9 @@ test('terminal container events stay aligned with live projection and JSONL repl
   const replayed = await replayRunEvents(live.logPath);
   assert.equal(replayed.status, 'failed');
   assert.equal(replayed.containers.every((container) => container.status === 'failed'), true);
-  assert.deepEqual(replayed, live.getRunSnapshot());
+  assert.deepEqual(observed(replayed), observed(live.getRunSnapshot()));
+  assert.equal(replayed.history.mode, 'full');
+  assert.equal(live.getRunSnapshot().history.mode, 'bounded');
   assert.deepEqual(replayed, projectEvents(events));
 });
 
@@ -568,7 +579,9 @@ test('cancellation during worker cleanup keeps root and run outcomes aligned', a
   const replayed = await replayRunEvents(live.logPath);
   assert.equal(replayed.status, 'cancelled');
   assert.equal(replayed.containers.find((container) => container.definitionPath === '/').status, 'cancelled');
-  assert.deepEqual(replayed, live.getRunSnapshot());
+  assert.deepEqual(observed(replayed), observed(live.getRunSnapshot()));
+  assert.equal(replayed.history.mode, 'full');
+  assert.equal(live.getRunSnapshot().history.mode, 'bounded');
 });
 
 test('cancellation during instance cleanup does not commit success', async () => {
@@ -744,7 +757,9 @@ test('abort after committed root success keeps the run succeeded', async () => {
   const replayed = await replayRunEvents(live.logPath);
   assert.equal(replayed.status, 'succeeded');
   assert.equal(replayed.containers.find((container) => container.definitionPath === '/').status, 'succeeded');
-  assert.deepEqual(replayed, live.getRunSnapshot());
+  assert.deepEqual(observed(replayed), observed(live.getRunSnapshot()));
+  assert.equal(replayed.history.mode, 'full');
+  assert.equal(live.getRunSnapshot().history.mode, 'bounded');
 });
 
 test('abort during worker cleanup after a failed step keeps the run failed', async () => {
@@ -770,7 +785,9 @@ test('abort during worker cleanup after a failed step keeps the run failed', asy
   const replayed = await replayRunEvents(live.logPath);
   assert.equal(replayed.status, 'failed');
   assert.equal(replayed.containers.find((container) => container.definitionPath === '/').status, 'failed');
-  assert.deepEqual(replayed, live.getRunSnapshot());
+  assert.deepEqual(observed(replayed), observed(live.getRunSnapshot()));
+  assert.equal(replayed.history.mode, 'full');
+  assert.equal(live.getRunSnapshot().history.mode, 'bounded');
 });
 
 test('abort during cleanup after a timeout keeps the run timed-out as run-error', async () => {
@@ -796,7 +813,9 @@ test('abort during cleanup after a timeout keeps the run timed-out as run-error'
   const replayed = await replayRunEvents(live.logPath);
   assert.equal(replayed.status, 'failed');
   assert.equal(replayed.containers.find((container) => container.definitionPath === '/').status, 'timed-out');
-  assert.deepEqual(replayed, live.getRunSnapshot());
+  assert.deepEqual(observed(replayed), observed(live.getRunSnapshot()));
+  assert.equal(replayed.history.mode, 'full');
+  assert.equal(live.getRunSnapshot().history.mode, 'bounded');
 });
 
 test('abort before worker cleanup completes still reports cancelled', async () => {
@@ -821,5 +840,7 @@ test('abort before worker cleanup completes still reports cancelled', async () =
   const replayed = await replayRunEvents(live.logPath);
   assert.equal(replayed.status, 'cancelled');
   assert.equal(replayed.containers.find((container) => container.definitionPath === '/').status, 'cancelled');
-  assert.deepEqual(replayed, live.getRunSnapshot());
+  assert.deepEqual(observed(replayed), observed(live.getRunSnapshot()));
+  assert.equal(replayed.history.mode, 'full');
+  assert.equal(live.getRunSnapshot().history.mode, 'bounded');
 });

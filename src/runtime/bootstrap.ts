@@ -151,7 +151,7 @@ export async function executeGeneratedProgram(
   const wf = new WorkflowContext(args);
   const events = new EventPublisher(newRunId());
   const jsonl = new JsonlEventSink(options.logPath);
-  const projector = new RunStateProjector();
+  const projector = new RunStateProjector({ history: "bounded" });
   events.addSink(jsonl);
   events.addSink(projector);
   const controller = new AbortController();

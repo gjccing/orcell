@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventPublisher } from '../dist/events/publisher.js';
+import { RunStateProjector } from '../dist/events/projector.js';
 import { Runtime } from '../dist/runtime/session.js';
 import { WorkflowContext } from '../dist/runtime/context.js';
 import { ExecutorRegistry } from '../dist/runtime/registry.js';
@@ -8,21 +9,23 @@ import { createTestTriggerRegistry } from '../dist/triggers/defaults.js';
 
 function session() {
   const events = new EventPublisher('stress');
+  const projector = new RunStateProjector({ history: 'bounded' });
+  events.addSink(projector);
   const runtime = new Runtime(
     new WorkflowContext([]),
     events,
     new ExecutorRegistry(),
     { evaluate: async () => 1 },
     undefined,
-    undefined,
+    projector,
     undefined,
     createTestTriggerRegistry(),
   );
-  return { runtime, events };
+  return { runtime, events, projector };
 }
 
 test('10,000 lightweight instances keep retained runtime collections bounded', async () => {
-  const { runtime, events } = session();
+  const { runtime, events, projector } = session();
   await runtime.openRoot();
   await runtime.beginActivation('/', {
     path: '/',
@@ -42,6 +45,12 @@ test('10,000 lightweight instances keep retained runtime collections bounded', a
   assert.equal(runtime.lifecycle.retainedInstanceCount(), 0);
   assert.equal(runtime.scheduler.get('/')?.runsUsed, 10000);
   await runtime.finishContainers('succeeded');
+  await events.flush();
+  const snapshot = projector.snapshot();
+  assert.equal(snapshot.history.instances.started, 10000);
+  assert.equal(snapshot.history.truncated, true);
+  assert.equal(snapshot.history.retained.instances <= 64, true);
+  assert.equal(runtime.getRunSnapshot().history.retained.instances <= 64, true);
   assert.equal(runtime.scheduler.activationCount(), 0);
   assert.equal(runtime.scheduler.activeSubscriptionCount(), 0);
   assert.equal(runtime.scheduler.activeTimerCount(), 0);
@@ -50,7 +59,7 @@ test('10,000 lightweight instances keep retained runtime collections bounded', a
 });
 
 test('repeated nested activation, isolation, output, bind, and re-entry stay bounded', async () => {
-  const { runtime, events } = session();
+  const { runtime, events, projector } = session();
   await runtime.openRoot();
   await runtime.beginActivation('/', { path: '/', trigger: { type: 'cli', config: {} }, runs: 50 });
   for (let index = 0; index < 50; index += 1) {
@@ -80,5 +89,7 @@ test('repeated nested activation, isolation, output, bind, and re-entry stay bou
   assert.equal(runtime.pendingOutputCount(), 0);
   assert.equal(runtime.scheduler.activationCount(), 0);
   assert.equal(runtime.wf.triggerDepth(), 0);
+  await events.flush();
+  assert.equal(projector.retainedCounts().executions <= 65, true);
   await events.close();
 });

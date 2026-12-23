@@ -8,6 +8,11 @@ import { parseEventLog, projectEvents, replayRunEvents } from '../dist/events/re
 
 const cli = resolve('dist/cli.js');
 
+function observed(snapshot) {
+  const { history, ...rest } = snapshot;
+  return rest;
+}
+
 function invoke(args, cwd, timeout = 20000) {
   return spawnSync(process.execPath, [cli, ...args], { encoding: 'utf8', cwd, timeout });
 }
@@ -164,7 +169,9 @@ test('public api can subscribe before the first event and status shows unrun nod
   assert.equal(output.runId.length > 0, true);
   assert.equal(output.first, 'run-start');
   const replayed = await replayRunEvents(output.logPath);
-  assert.deepEqual(replayed, output.snapshot);
+  assert.deepEqual(observed(replayed), observed(output.snapshot));
+  assert.equal(replayed.history.mode, 'full');
+  assert.equal(output.snapshot.history.mode, 'bounded');
   assert.equal(output.snapshot.nodes.find((node) => node.nodeId === '/keep').status, 'succeeded');
   assert.equal(output.snapshot.nodes.find((node) => node.nodeId === '/skip').status, 'not-run');
   const status = invoke(['status', output.logPath], dir);

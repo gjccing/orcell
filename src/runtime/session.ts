@@ -2,7 +2,7 @@ import type { Step } from "../core/types.js";
 import { loggedScope } from "../events/identity.js";
 import type { EventListener } from "../events/types.js";
 import type { EventPublisher } from "../events/publisher.js";
-import type { RunStateProjector, RunSnapshot } from "../events/projector.js";
+import { DEFAULT_LIVE_HISTORY_LIMIT, type RunStateProjector, type RunSnapshot } from "../events/projector.js";
 import type { WorkflowContext } from "./context.js";
 import { CancelledError, asError, isCancelled, isTimeout, throwIfAborted, TimeoutError } from "./errors.js";
 import { ContainerScheduler, type CompletionReason, type ContainerSchedule } from "./scheduler.js";
@@ -83,7 +83,21 @@ export class Runtime {
   }
 
   getRunSnapshot(): RunSnapshot {
-    return this.projector?.snapshot() ?? { status: "unknown", observed: true, nodes: [], containers: [] };
+    return this.projector?.snapshot() ?? {
+      status: "unknown",
+      observed: true,
+      nodes: [],
+      containers: [],
+      history: {
+        mode: "bounded",
+        truncated: false,
+        limit: DEFAULT_LIVE_HISTORY_LIMIT,
+        retained: { executions: 0, instances: 0, visits: 0, attempts: 0 },
+        executions: { started: 0, succeeded: 0, failed: 0, cancelled: 0, timedOut: 0 },
+        instances: { started: 0, succeeded: 0, failed: 0, cancelled: 0, timedOut: 0 },
+        visits: { started: 0, succeeded: 0, failed: 0, cancelled: 0 },
+      },
+    };
   }
 
   pendingOutputCount(): number {

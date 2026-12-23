@@ -16,6 +16,11 @@ import { ExecutorRegistry } from '../dist/runtime/registry.js';
 
 const cli = resolve('dist/cli.js');
 
+function observed(snapshot) {
+  const { history, ...rest } = snapshot;
+  return rest;
+}
+
 async function writeWorkflow(name, xml) {
   const dir = await mkdtemp(join(tmpdir(), 'orcell-output-'));
   const file = join(dir, name);
@@ -497,7 +502,7 @@ test('output failure keeps failed classification when a subscriber then cancels'
     return true;
   });
   const rootSnapshot = assertFailedRun(rootSeen, rootLive, '/');
-  assert.deepEqual(await replayRunEvents(rootLive.logPath), rootSnapshot);
+  assert.deepEqual(observed(await replayRunEvents(rootLive.logPath)), observed(rootSnapshot));
 
   const nested = await writeWorkflow('nested-fail-abort.xml', `<workflow>
     <scope name="box">
@@ -526,7 +531,7 @@ test('output failure keeps failed classification when a subscriber then cancels'
   });
   assert.equal(nestedSeen.some((event) => event.type === 'cell-start' && event.payload.cell === 'after'), false);
   const nestedSnapshot = assertFailedRun(nestedSeen, nestedLive, '/box');
-  assert.deepEqual(await replayRunEvents(nestedLive.logPath), nestedSnapshot);
+  assert.deepEqual(observed(await replayRunEvents(nestedLive.logPath)), observed(nestedSnapshot));
 });
 
 test('cancellation before, during, and after output evaluation stays cancelled and does not commit', async () => {
@@ -550,7 +555,7 @@ test('cancellation before, during, and after output evaluation stays cancelled a
   assert.equal(beforeSeen.some((event) => event.type === 'container-return'), false);
   assert.equal(beforeSeen.find((event) => event.type === 'run-cancelled').payload.status, 'cancelled');
   assert.equal(beforeLive.getRunSnapshot().status, 'cancelled');
-  assert.deepEqual(await replayRunEvents(beforeLive.logPath), beforeLive.getRunSnapshot());
+  assert.deepEqual(observed(await replayRunEvents(beforeLive.logPath)), observed(beforeLive.getRunSnapshot()));
 
   const during = await writeWorkflow('output-during-cancel.xml', `<workflow>
     <step name="n" executor="code">export default () => 1</step>
@@ -573,7 +578,7 @@ test('cancellation before, during, and after output evaluation stays cancelled a
   assert.equal(duringSeen.find((event) => event.type === 'container-execution-end' && event.payload.definitionPath === '/').payload.outcome, 'cancelled');
   assert.equal(duringSeen.find((event) => event.type === 'run-cancelled').payload.status, 'cancelled');
   assert.equal(duringLive.getRunSnapshot().status, 'cancelled');
-  assert.deepEqual(await replayRunEvents(duringLive.logPath), duringLive.getRunSnapshot());
+  assert.deepEqual(observed(await replayRunEvents(duringLive.logPath)), observed(duringLive.getRunSnapshot()));
 
   const after = await writeWorkflow('output-after-cancel.xml', `<workflow>
     <step name="n" executor="code">export default () => 1</step>
@@ -597,5 +602,5 @@ test('cancellation before, during, and after output evaluation stays cancelled a
   assert.equal(afterSeen.some((event) => event.type === 'container-return'), false);
   assert.equal(afterSeen.find((event) => event.type === 'run-cancelled').payload.status, 'cancelled');
   assert.equal(afterLive.getRunSnapshot().status, 'cancelled');
-  assert.deepEqual(await replayRunEvents(afterLive.logPath), afterLive.getRunSnapshot());
+  assert.deepEqual(observed(await replayRunEvents(afterLive.logPath)), observed(afterLive.getRunSnapshot()));
 });
