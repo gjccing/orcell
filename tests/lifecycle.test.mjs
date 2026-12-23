@@ -700,3 +700,106 @@ test('onReady failure removes listeners and closes the publisher without masking
   assert.equal(process.listenerCount('SIGTERM'), beforeTerm);
   assert.equal(getEventListeners(external.signal, 'abort').length, beforeAbort);
 });
+
+test('abort after committed root success keeps the run succeeded', async () => {
+  const { file } = await writeWorkflow('commit-success.xml', `<workflow>
+    <step name="one" executor="code">export default () => 1</step>
+  </workflow>`);
+  const product = await buildWorkflowFile(file);
+  const seen = [];
+  let live;
+  const result = await executeBuiltProgram(product, [], {
+    onReady(handle) {
+      live = handle;
+      handle.subscribe((event) => {
+        seen.push(event);
+        if (event.type === 'container-execution-end' && event.payload.definitionPath === '/') handle.abort();
+      });
+    },
+  });
+  assert.equal(result, 1);
+  assert.equal(seen.find((event) => event.type === 'container-execution-end' && event.payload.definitionPath === '/').payload.outcome, 'succeeded');
+  assert.equal(seen.find((event) => event.type === 'run-end').payload.status, 'succeeded');
+  assert.equal(seen.some((event) => event.type === 'run-cancelled' || event.type === 'run-error'), false);
+  const replayed = await replayRunEvents(live.logPath);
+  assert.equal(replayed.status, 'succeeded');
+  assert.equal(replayed.containers.find((container) => container.definitionPath === '/').status, 'succeeded');
+  assert.deepEqual(replayed, live.getRunSnapshot());
+});
+
+test('abort during worker cleanup after a failed step keeps the run failed', async () => {
+  const { file } = await writeWorkflow('fail-cleanup.xml', `<workflow>
+    <step name="boom" executor="code">export default () => { throw new Error("boom") }</step>
+  </workflow>`);
+  const product = await buildWorkflowFile(file);
+  const seen = [];
+  let live;
+  await assert.rejects(() => executeBuiltProgram(product, [], {
+    onReady(handle) {
+      live = handle;
+      handle.subscribe((event) => {
+        seen.push(event);
+        if (event.type === 'worker-close') handle.abort();
+      });
+    },
+  }), /boom/);
+  assert.equal(seen.find((event) => event.type === 'container-execution-end' && event.payload.definitionPath === '/').payload.outcome, 'failed');
+  assert.equal(seen.find((event) => event.type === 'run-error').payload.status, 'failed');
+  assert.match(seen.find((event) => event.type === 'run-error').payload.message, /boom/);
+  assert.equal(seen.some((event) => event.type === 'run-cancelled' || event.type === 'run-end'), false);
+  const replayed = await replayRunEvents(live.logPath);
+  assert.equal(replayed.status, 'failed');
+  assert.equal(replayed.containers.find((container) => container.definitionPath === '/').status, 'failed');
+  assert.deepEqual(replayed, live.getRunSnapshot());
+});
+
+test('abort during cleanup after a timeout keeps the run timed-out as run-error', async () => {
+  const { file } = await writeWorkflow('timeout-cleanup.xml', `<workflow>
+    <step name="slow" executor="code" timeout="40">export default () => new Promise(() => { setInterval(() => {}, 1000); })</step>
+  </workflow>`);
+  const product = await buildWorkflowFile(file);
+  const seen = [];
+  let live;
+  await assert.rejects(() => executeBuiltProgram(product, [], {
+    onReady(handle) {
+      live = handle;
+      handle.subscribe((event) => {
+        seen.push(event);
+        if (event.type === 'worker-close') handle.abort();
+      });
+    },
+  }), /timed out after 40ms/);
+  assert.equal(seen.find((event) => event.type === 'container-execution-end' && event.payload.definitionPath === '/').payload.outcome, 'timed-out');
+  assert.equal(seen.find((event) => event.type === 'run-error').payload.status, 'failed');
+  assert.match(seen.find((event) => event.type === 'run-error').payload.message, /timed out after 40ms/);
+  assert.equal(seen.some((event) => event.type === 'run-cancelled' || event.type === 'run-end'), false);
+  const replayed = await replayRunEvents(live.logPath);
+  assert.equal(replayed.status, 'failed');
+  assert.equal(replayed.containers.find((container) => container.definitionPath === '/').status, 'timed-out');
+  assert.deepEqual(replayed, live.getRunSnapshot());
+});
+
+test('abort before worker cleanup completes still reports cancelled', async () => {
+  const { file } = await writeWorkflow('pre-commit-cancel.xml', `<workflow>
+    <step name="one" executor="code">export default () => 1</step>
+  </workflow>`);
+  const product = await buildWorkflowFile(file);
+  const seen = [];
+  let live;
+  await assert.rejects(() => executeBuiltProgram(product, [], {
+    onReady(handle) {
+      live = handle;
+      handle.subscribe((event) => {
+        seen.push(event);
+        if (event.type === 'worker-close') handle.abort();
+      });
+    },
+  }), /cancel/i);
+  assert.equal(seen.find((event) => event.type === 'container-execution-end' && event.payload.definitionPath === '/').payload.outcome, 'cancelled');
+  assert.equal(seen.find((event) => event.type === 'run-cancelled').payload.status, 'cancelled');
+  assert.equal(seen.some((event) => event.type === 'run-end' || event.type === 'run-error'), false);
+  const replayed = await replayRunEvents(live.logPath);
+  assert.equal(replayed.status, 'cancelled');
+  assert.equal(replayed.containers.find((container) => container.definitionPath === '/').status, 'cancelled');
+  assert.deepEqual(replayed, live.getRunSnapshot());
+});

@@ -11,7 +11,8 @@ import { EventPublisher } from "../events/publisher.js";
 import type { EventListener, NodeCatalogEntry } from "../events/types.js";
 import { RUNTIME_ABI_VERSION } from "../generator/version.js";
 import { WorkflowContext } from "./context.js";
-import { CancelledError, asError, isCancelled } from "./errors.js";
+import type { ExecutionOutcome } from "./container-execution.js";
+import { CancelledError, TimeoutError, asError, isCancelled } from "./errors.js";
 import type { Runtime } from "./session.js";
 import type { WorkerManager } from "../workers/manager.js";
 
@@ -98,6 +99,47 @@ function joinMessages(...parts: Array<string | undefined>): string {
   return parts.filter(Boolean).join("; ");
 }
 
+type RunTerminal =
+  | { status: "succeeded" }
+  | { status: "failed"; message: string }
+  | { status: "cancelled"; message: string };
+
+/** Committed root outcome is the run terminal authority. Signal fallback is only for a missing outcome. */
+function resolveRunTerminal(input: {
+  outcome?: ExecutionOutcome;
+  error?: unknown;
+  aborted: boolean;
+  cleanupMessage?: string;
+}): RunTerminal {
+  const errorMessage = input.error === undefined ? undefined : asError(input.error).message;
+  if (input.outcome === "succeeded") return { status: "succeeded" };
+  if (input.outcome === "cancelled") {
+    return {
+      status: "cancelled",
+      message: joinMessages(errorMessage || new CancelledError().message, input.cleanupMessage),
+    };
+  }
+  if (input.outcome === "failed" || input.outcome === "timed-out") {
+    return {
+      status: "failed",
+      message: joinMessages(
+        errorMessage || (input.outcome === "timed-out" ? new TimeoutError().message : "Run failed"),
+        input.cleanupMessage,
+      ),
+    };
+  }
+  if (input.aborted || isCancelled(input.error)) {
+    return {
+      status: "cancelled",
+      message: joinMessages(errorMessage || new CancelledError().message, input.cleanupMessage),
+    };
+  }
+  return {
+    status: "failed",
+    message: joinMessages(errorMessage || "Run failed", input.cleanupMessage),
+  };
+}
+
 /** Initialize context, events, runtime, and the run worker lifecycle. It does not interpret a workflow. */
 export async function executeGeneratedProgram(
   payload: GeneratedRunPayload,
@@ -130,6 +172,7 @@ export async function executeGeneratedProgram(
   let runtime: Runtime | undefined;
   let workersOwned = false;
   let terminal = false;
+  let result: unknown;
   const cancel = () => {
     controller.abort();
     runtime?.cancelContainers();
@@ -189,41 +232,45 @@ export async function executeGeneratedProgram(
       close: () => workers!.close(),
     });
     workersOwned = true;
-    const result = await run(session.runtime);
+    result = await run(session.runtime);
     if (controller.signal.aborted) throw new CancelledError();
     const cleanup = await runtime.finishContainers("succeeded");
     const cleanupError = runtime.cleanupFailure(cleanup);
-    if (cleanupError) throw cleanupError;
-    if (controller.signal.aborted || runtime.lifecycle.outcome === "cancelled") throw new CancelledError();
-    if (runtime.lifecycle.outcome && runtime.lifecycle.outcome !== "succeeded") {
-      throw new Error(`Run finished with container outcome '${runtime.lifecycle.outcome}'`);
+    const outcome = runtime.lifecycle.outcome;
+    if (outcome === "succeeded") {
+      await publishTerminal({ type: "run-end", payload: { status: "succeeded", result } });
+      return result;
     }
-    await publishTerminal({ type: "run-end", payload: { status: "succeeded", result } });
-    return result;
+    if (cleanupError) throw cleanupError;
+    if (outcome === "cancelled") throw new CancelledError();
+    throw new Error(`Run finished with container outcome '${outcome ?? "unknown"}'`);
   } catch (error) {
     let cleanupMessage: string | undefined;
     if (runtime) {
       try {
-        const cleanup = await runtime.failContainers(error);
+        const cleanup = runtime.lifecycle.outcome
+          ? await runtime.finishContainers(runtime.lifecycle.outcome)
+          : await runtime.failContainers(error);
         cleanupMessage = runtime.cleanupFailure(cleanup)?.message;
       } catch (cleanupError) {
         reportObservability(cleanupError);
       }
     }
     await closeUnownedWorkers();
-    const cancelled = controller.signal.aborted || isCancelled(error);
-    await publishTerminal(cancelled
-      ? {
-        type: "run-cancelled",
-        payload: {
-          status: "cancelled",
-          message: joinMessages(asError(error).message || new CancelledError().message, cleanupMessage),
-        },
-      }
-      : {
-        type: "run-error",
-        payload: { status: "failed", message: joinMessages(asError(error).message, cleanupMessage) },
-      });
+    const decision = resolveRunTerminal({
+      outcome: runtime?.lifecycle.outcome,
+      error,
+      aborted: controller.signal.aborted,
+      cleanupMessage,
+    });
+    if (decision.status === "succeeded") {
+      await publishTerminal({ type: "run-end", payload: { status: "succeeded", result } });
+      return result;
+    }
+    await publishTerminal(decision.status === "cancelled"
+      ? { type: "run-cancelled", payload: { status: "cancelled", message: decision.message } }
+      : { type: "run-error", payload: { status: "failed", message: decision.message } });
+    if (decision.status === "cancelled") throw isCancelled(error) ? error : new CancelledError(decision.message);
     throw error;
   } finally {
     process.off("SIGINT", cancel);
