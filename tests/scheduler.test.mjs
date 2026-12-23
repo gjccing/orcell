@@ -10,7 +10,7 @@ import { Runtime } from '../dist/runtime/session.js';
 import { WorkflowContext } from '../dist/runtime/context.js';
 import { ExecutorRegistry } from '../dist/runtime/registry.js';
 import { loadWorkflow } from '../dist/xml/workflow.js';
-import { createDefaultTriggerRegistry } from '../dist/triggers/defaults.js';
+import { createTestTriggerRegistry } from '../dist/triggers/defaults.js';
 import { TimeoutError } from '../dist/runtime/errors.js';
 
 const cli = resolve('dist/cli.js');
@@ -59,7 +59,8 @@ test('default runs, explicit runs, and invalid runs', async () => {
   const continuous = await writeWorkflow('cont.xml', `<workflow trigger="controllable" runs="unlimited">
     <step name="n" executor="code">export default () => 1</step>
   </workflow>`);
-  assert.equal((await loadWorkflow(continuous.file)).root.runs, 'unlimited');
+  assert.equal((await loadWorkflow(continuous.file, createTestTriggerRegistry())).root.runs, 'unlimited');
+  await assert.rejects(() => loadWorkflow(continuous.file), /Unknown trigger provider/);
 
   for (const runs of ['0', '-1', '1.5', 'NaN', 'Infinity', '', 'forever', '9007199254740993']) {
     const { file } = await writeWorkflow('bad.xml', `<workflow runs="${runs}"><step name="n" executor="code">export default () => 1</step></workflow>`);
@@ -91,12 +92,13 @@ test('finite trigger stops when events end even if runs remain', async () => {
     </scope>
     <output>wf.getReturn("/box")</output>
   </workflow>`);
+  const registry = createTestTriggerRegistry();
+  assert.equal(await runWorkflow(file, [], { triggers: registry }), 2);
   const run = invoke(['exec', file], dir);
-  assert.equal(run.status, 0, run.stderr);
-  assert.equal(run.stdout, '2\n');
+  assert.notEqual(run.status, 0);
 });
 
-test('retry and same-container goto do not consume extra runs', async () => {
+test('same-container goto does not consume extra runs', async () => {
   const { dir, file } = await writeWorkflow('goto.xml', `<workflow>
     <scope name="box" runs="2">
       <step name="start" executor="code"><![CDATA[export default (wf) => { const n = (wf.getState("n") ?? 0) + 1; wf.setState("n", n); return n; }]]></step>
@@ -120,6 +122,7 @@ test('failed later instance does not overwrite the last successful output', asyn
   </workflow>`);
   const run = invoke(['exec', file], dir);
   assert.notEqual(run.status, 0);
+  assert.match(run.stderr, /boom/);
 });
 
 test('zero successful instances produce no output', async () => {
@@ -130,9 +133,10 @@ test('zero successful instances produce no output', async () => {
     </scope>
     <step name="after" executor="code"><![CDATA[export default (wf) => wf.getReturn("/box") ?? "none"]]></step>
   </workflow>`);
-  const run = invoke(['exec', file], dir);
-  assert.equal(run.status, 0, run.stderr);
-  assert.equal(run.stdout, 'none\n');
+  const registry = createTestTriggerRegistry();
+  assert.equal(await runWorkflow(file, [], { triggers: registry }), 'none');
+  const after = invoke(['exec', file], dir);
+  assert.notEqual(after.status, 0);
 });
 
 test('isolated instances do not reuse private context', async () => {
@@ -174,7 +178,7 @@ test('lifetime expiry while waiting completes without failure', async () => {
     undefined,
     undefined,
     undefined,
-    createDefaultTriggerRegistry(),
+    createTestTriggerRegistry(),
     clock,
   );
   await runtime.openRoot();
@@ -228,3 +232,4 @@ test('determined timeout error stays a timeout', () => {
   const error = new TimeoutError('Container timed out');
   assert.equal(error.name, 'TimeoutError');
 });
+

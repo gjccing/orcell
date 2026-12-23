@@ -32,6 +32,13 @@ async function logs(dir) {
   return events;
 }
 
+async function startInstance(execution) {
+  if (!execution.currentInstance || execution.currentInstance.state === 'closed') {
+    await execution.startInstance();
+  }
+  return execution.currentInstance;
+}
+
 function pairs(events, startType, endType, idKey) {
   const starts = events.filter((event) => event.type === startType);
   const ends = events.filter((event) => event.type === endType);
@@ -114,7 +121,7 @@ test('lifecycle state rejects illegal transitions and a closed instance cannot r
   const events = new EventPublisher('unit-run');
   const lifecycle = new ContainerLifecycle(events);
   const root = await lifecycle.openRoot();
-  const instance = root.currentInstance;
+  const instance = await startInstance(root);
   await lifecycle.finish('succeeded');
   assert.equal(root.state, 'closed');
   assert.equal(instance.state, 'closed');
@@ -131,8 +138,10 @@ test('parent cancellation reaches children and a cancelled parent cannot start a
   const events = new EventPublisher('cancel-run');
   const lifecycle = new ContainerLifecycle(events);
   const root = await lifecycle.openRoot();
+  await startInstance(root);
   await lifecycle.enter('/box');
   const child = lifecycle.current;
+  await startInstance(child);
   lifecycle.cancel();
   assert.equal(root.signal.aborted, true);
   assert.equal(child.signal.aborted, true);
@@ -304,7 +313,7 @@ test('exit all closes nested and root containers and generated programs still ru
     <step name="later" executor="code">export default () => { throw new Error("later") }</step>
   </workflow>`);
   const product = await buildWorkflowFile(file);
-  assert.equal(product.runtimeAbi, '10');
+  assert.equal(product.runtimeAbi, '11');
   assert.equal(await executeBuiltProgram(product), 'kept');
   await rm(file);
   const direct = spawnSync(process.execPath, [product.programPath], { encoding: 'utf8', cwd: dir, timeout: 20000 });
@@ -326,8 +335,8 @@ test('program cache rejects an incompatible runtime ABI and old logs still repla
   const second = spawnSync(process.execPath, [cli, 'build', file], { encoding: 'utf8', cwd: dir, timeout: 20000 });
   assert.equal(second.stdout.trim(), program);
   const source = await readFile(program, 'utf8');
-  assert.match(source, /"runtimeAbi":"10"/);
-  await writeFile(program, source.replace(/"runtimeAbi":"10"/, '"runtimeAbi":"9"'));
+  assert.match(source, /"runtimeAbi":"11"/);
+  await writeFile(program, source.replace(/"runtimeAbi":"11"/, '"runtimeAbi":"9"'));
   const incompatible = spawnSync(process.execPath, [program], { encoding: 'utf8', cwd: dir, timeout: 20000 });
   assert.notEqual(incompatible.status, 0);
   assert.match(incompatible.stderr, /incompatible/);
@@ -351,7 +360,8 @@ test('nested container cleanup failure stops later sequential work and fails the
   const seen = [];
   events.subscribe((event) => { seen.push(event); });
   const lifecycle = new ContainerLifecycle(events);
-  await lifecycle.openRoot();
+  const root = await lifecycle.openRoot();
+  await startInstance(root);
   const child = await lifecycle.enter('/box');
   child.own({ name: 'box-temp', close: async () => { throw new Error('box cleanup failed'); } });
   await assert.rejects(() => lifecycle.sync([]), /cleanup failed|box cleanup failed/);
@@ -372,6 +382,7 @@ test('instance cleanup failure marks the instance and execution failed', async (
   events.subscribe((event) => { seen.push(event); });
   const lifecycle = new ContainerLifecycle(events);
   const root = await lifecycle.openRoot();
+  await startInstance(root);
   root.currentInstance.own({ name: 'instance-temp', close: async () => { throw new Error('instance cleanup failed'); } });
   const cleanup = await lifecycle.finish('succeeded');
   assert.equal(cleanup.failures.some((failure) => failure.name === 'instance-temp'), true);
@@ -389,6 +400,7 @@ test('already closed child cleanup failure is retained by the parent', async () 
   const events = new EventPublisher('cleanup-closed-child');
   const lifecycle = new ContainerLifecycle(events);
   const root = await lifecycle.openRoot();
+  await startInstance(root);
   const child = await lifecycle.enter('/box');
   child.own({ name: 'closed-child', close: async () => { throw new Error('closed child cleanup failed'); } });
   await child.close('succeeded');
@@ -404,7 +416,9 @@ test('parent instance cancellation reaches child execution and does not let a cl
   const events = new EventPublisher('parent-instance-cancel');
   const lifecycle = new ContainerLifecycle(events);
   const root = await lifecycle.openRoot();
+  await startInstance(root);
   const child = await lifecycle.enter('/box');
+  await startInstance(child);
   root.currentInstance.cancel();
   assert.equal(root.currentInstance.signal.aborted, true);
   assert.equal(child.signal.aborted, true);
@@ -563,6 +577,7 @@ test('cancellation during instance cleanup does not commit success', async () =>
   events.subscribe((event) => { seen.push(event); });
   const lifecycle = new ContainerLifecycle(events);
   const root = await lifecycle.openRoot();
+  await startInstance(root);
   root.currentInstance.own({
     name: 'slow-instance',
     close: async () => { root.currentInstance.cancel(); },
@@ -600,10 +615,10 @@ test('concurrent openRoot calls wait for one initialized root', async () => {
   release();
   const [one, two] = await Promise.all([first, second]);
   assert.equal(one, two);
-  assert.equal(one.currentInstance.state, 'running');
+  assert.equal(one.currentInstance, undefined);
   assert.equal(lifecycle.current, one);
   assert.equal(seen.filter((event) => event.type === 'container-execution-start').length, 1);
-  assert.equal(seen.filter((event) => event.type === 'container-instance-start').length, 1);
+  assert.equal(seen.filter((event) => event.type === 'container-instance-start').length, 0);
   await lifecycle.finish('succeeded');
   await events.close();
 });
@@ -628,7 +643,7 @@ test('finish waits for in-flight root initialization and closes the root', async
   const root = await opening;
   await finishing;
   assert.equal(root.state, 'closed');
-  assert.equal(root.currentInstance.state, 'closed');
+  assert.equal(root.currentInstance, undefined);
   await events.close();
 });
 
@@ -656,7 +671,9 @@ test('nested cleanup failure is recorded once and distinct resources keep the sa
   const events = new EventPublisher('cleanup-dedup');
   const lifecycle = new ContainerLifecycle(events);
   const root = await lifecycle.openRoot();
+  await startInstance(root);
   const outer = await lifecycle.enter('/outer');
+  await startInstance(outer);
   const inner = await lifecycle.enter('/outer/inner');
   inner.own({ name: 'inner-temp', close: async () => { throw new Error('same cleanup'); } });
   outer.own({ name: 'outer-temp', close: async () => { throw new Error('same cleanup'); } });
@@ -673,6 +690,7 @@ test('direct instance close still publishes one matching instance-end event', as
   events.subscribe((event) => { seen.push(event); });
   const lifecycle = new ContainerLifecycle(events);
   const root = await lifecycle.openRoot();
+  await startInstance(root);
   await root.currentInstance.close('succeeded');
   await lifecycle.finish('succeeded');
   const starts = seen.filter((event) => event.type === 'container-instance-start');

@@ -11,7 +11,7 @@ import { WorkflowContext } from '../dist/runtime/context.js';
 import { ExecutorRegistry } from '../dist/runtime/registry.js';
 import { loadWorkflow } from '../dist/xml/workflow.js';
 import { TriggerRegistry } from '../dist/triggers/registry.js';
-import { createDefaultTriggerRegistry } from '../dist/triggers/defaults.js';
+import { createDefaultTriggerRegistry, createTestTriggerRegistry } from '../dist/triggers/defaults.js';
 import { cliTrigger, controllableTrigger, finiteTrigger, immediateTrigger } from '../dist/triggers/providers.js';
 import { cloneTriggerEvent } from '../dist/triggers/types.js';
 
@@ -60,7 +60,7 @@ test('explicit trigger and trigger-config are preserved', async () => {
       <step name="n" executor="code">export default () => 1</step>
     </scope>
   </workflow>`);
-  const workflow = await loadWorkflow(file);
+  const workflow = await loadWorkflow(file, createTestTriggerRegistry());
   assert.equal(workflow.root.trigger, 'mock');
   assert.deepEqual(workflow.root.triggerConfig, { payload: { ok: true } });
   assert.equal(workflow.root.nodes[0].trigger, 'finite');
@@ -73,7 +73,7 @@ test('invalid trigger-config JSON, type, unknown provider, and provider fields f
     [`<workflow trigger-config='[]'><step name="n" executor="code">export default () => 1</step></workflow>`, /JSON object/],
     [`<workflow trigger="http"><step name="n" executor="code">export default () => 1</step></workflow>`, /Unknown trigger provider/],
     [`<workflow trigger="cli" trigger-config='{"port":1}'><step name="n" executor="code">export default () => 1</step></workflow>`, /does not support config field/],
-    [`<workflow trigger="finite" trigger-config='{}'><step name="n" executor="code">export default () => 1</step></workflow>`, /events must be an array/],
+    [`<workflow trigger="mock"><step name="n" executor="code">export default () => 1</step></workflow>`, /Unknown trigger provider/],
   ];
   for (const [xml, pattern] of cases) {
     const { dir, file } = await writeWorkflow('invalid.xml', xml);
@@ -82,6 +82,9 @@ test('invalid trigger-config JSON, type, unknown provider, and provider fields f
     assert.notEqual(run.status, 0);
     assert.equal(run.stdout, '');
   }
+  const finite = await writeWorkflow('finite-config.xml', `<workflow trigger="finite" trigger-config='{}'><step name="n" executor="code">export default () => 1</step></workflow>`);
+  await assert.rejects(() => validateWorkflow(finite.file, createTestTriggerRegistry()), /events must be an array/);
+  await assert.rejects(() => validateWorkflow(finite.file), /Unknown trigger provider/);
 });
 
 test('registry rejects duplicate and unknown providers', () => {
@@ -135,21 +138,19 @@ test('cli and immediate providers emit one serializable event', async () => {
 });
 
 test('initialization failure, runtime failure, and cancellation while waiting', async () => {
-  const registry = createDefaultTriggerRegistry();
+  const registry = createTestTriggerRegistry();
   const session = runtime(registry);
   await session.openRoot();
   await assert.rejects(
-    () => session.startContainerTrigger('/', { type: 'failing', config: { when: 'init' } }),
+    () => session.beginActivation('/', { path: '/', trigger: { type: 'failing', config: { when: 'init' } }, runs: 1 }),
     /initialization/,
   );
   await session.finishContainers('failed');
 
   const nextFail = runtime(registry);
   await nextFail.openRoot();
-  await assert.rejects(
-    () => nextFail.startContainerTrigger('/', { type: 'failing', config: { when: 'next' } }),
-    /waiting/,
-  );
+  await nextFail.beginActivation('/', { path: '/', trigger: { type: 'failing', config: { when: 'next' } }, runs: 1 });
+  await assert.rejects(() => nextFail.takeInstance('/', false), /waiting/);
   await nextFail.finishContainers('failed');
 
   const controller = new AbortController();
@@ -164,7 +165,8 @@ test('initialization failure, runtime failure, and cancellation while waiting', 
     registry,
   );
   await waiting.openRoot();
-  const pending = waiting.startContainerTrigger('/', { type: 'controllable', config: {} });
+  await waiting.beginActivation('/', { path: '/', trigger: { type: 'controllable', config: {} }, runs: 'unlimited' });
+  const pending = waiting.takeInstance('/', false);
   controller.abort();
   await assert.rejects(() => pending, /cancel/i);
   await waiting.finishContainers('cancelled');
@@ -173,18 +175,22 @@ test('initialization failure, runtime failure, and cancellation while waiting', 
 test('trigger events stay isolated and cloned', async () => {
   const session = runtime();
   await session.openRoot();
-  await session.startContainerTrigger('/', { type: 'cli', config: {} });
+  await session.beginActivation('/', { path: '/', trigger: { type: 'cli', config: {} }, runs: 1 });
+  assert.equal(await session.takeInstance('/', false), true);
   const first = session.wf.trigger();
   first.payload.args.push('mutated');
   assert.deepEqual(session.wf.trigger().payload, { args: ['alpha'] });
 
   await session.enterContainer('/box');
-  await session.startContainerTrigger('/box', { type: 'immediate', config: {} });
+  await session.beginActivation('/box', { path: '/box', trigger: { type: 'immediate', config: {} }, runs: 1 });
+  assert.equal(await session.takeInstance('/box', false), true);
   assert.equal(session.wf.trigger().type, 'immediate');
   assert.equal(session.wf.trigger().payload.path, '/box');
-  await session.completeContainer('/box');
+  await session.finishInstance('/box');
+  await session.leaveContainer('/box');
   assert.equal(session.wf.trigger().type, 'cli');
   assert.deepEqual(session.wf.trigger().payload, { args: ['alpha'] });
+  await session.finishInstance('/');
   await session.finishContainers('succeeded');
   assert.equal(session.wf.trigger(), undefined);
 });
@@ -196,12 +202,12 @@ test('generated programs expose trigger events and keep existing workflow result
     </scope>
     <step name="root" executor="code"><![CDATA[export default (wf) => wf.trigger().payload.n]]></step>
   </workflow>`);
-  const product = await buildWorkflowFile(file);
-  assert.equal(await executeBuiltProgram(product), 4);
+  const registry = createTestTriggerRegistry();
+  const product = await buildWorkflowFile(file, registry);
+  assert.equal(await executeBuiltProgram(product, [], { triggers: registry }), 4);
   const run = invoke(['exec', file], dir);
-  assert.equal(run.status, 0, run.stderr);
-  assert.equal(run.stdout, '4\n');
-  assert.equal(await runWorkflow(file), 4);
+  assert.notEqual(run.status, 0);
+  assert.equal(await runWorkflow(file, [], { triggers: registry }), 4);
 
   const hello = invoke(['exec', resolve('examples/hello.xml')], dir);
   assert.equal(hello.status, 0, hello.stderr);
@@ -209,7 +215,7 @@ test('generated programs expose trigger events and keep existing workflow result
 });
 
 test('build does not start triggers and trigger settings change program identity', async () => {
-  const waiting = await writeWorkflow('wait.xml', `<workflow trigger="controllable">
+  const waiting = await writeWorkflow('wait.xml', `<workflow trigger="cli">
     <step name="n" executor="code">export default () => 1</step>
   </workflow>`);
   const started = Date.now();
@@ -217,6 +223,9 @@ test('build does not start triggers and trigger settings change program identity
   assert.equal(built.status, 0, built.stderr);
   assert.ok(Date.now() - started < 5000);
   assert.equal(built.stdout.trim().endsWith('workflow.mjs'), true);
+  const official = await writeWorkflow('official.xml', `<workflow trigger="controllable"><step name="n" executor="code">export default () => 1</step></workflow>`);
+  const rejected = invoke(['build', official.file], official.dir);
+  assert.notEqual(rejected.status, 0);
 
   const first = await writeWorkflow('id.xml', `<workflow trigger="cli">
     <step name="n" executor="code">export default () => 1</step>
@@ -225,7 +234,7 @@ test('build does not start triggers and trigger settings change program identity
   assert.equal(run1.status, 0, run1.stderr);
   const a = await buildWorkflowFile(first.file);
   const envs = await readdir(join(first.dir, '.workflow', 'environments'));
-  await writeFile(first.file, `<workflow trigger="mock" trigger-config='{"payload":1}'>
+  await writeFile(first.file, `<workflow trigger="immediate">
     <step name="n" executor="code">export default () => 1</step>
   </workflow>`);
   const run2 = invoke(['exec', first.file], first.dir);
@@ -246,5 +255,5 @@ test('cloned trigger events reject functions and stay independent of provider da
   const cloned = cloneTriggerEvent(event);
   cloned.payload.n = 9;
   assert.equal(event.payload.n, 1);
-  assert.throws(() => cloneTriggerEvent({ ...event, payload: () => 1 }), /serializable/);
+  assert.throws(() => cloneTriggerEvent({ ...event, payload: () => 1 }), /function|JSON/);
 });
