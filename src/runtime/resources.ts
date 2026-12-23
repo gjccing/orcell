@@ -76,6 +76,15 @@ export function combineCleanup(...results: CleanupResult[]): CleanupResult {
   return { failures: results.flatMap((result) => result.failures) };
 }
 
+/** Share one close invocation so an early shutdown and later cleanup await the same result. */
+export function onceClose(close: () => Promise<void> | void): () => Promise<void> {
+  let pending: Promise<void> | undefined;
+  return () => {
+    if (!pending) pending = Promise.resolve().then(() => close());
+    return pending;
+  };
+}
+
 export function cleanupMessage(result: CleanupResult): string | undefined {
   if (result.failures.length === 0) return undefined;
   return result.failures.map((failure) => `${failure.name}: ${failure.message}`).join("; ");

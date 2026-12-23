@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { getEventListeners } from 'node:events';
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -527,4 +528,175 @@ test('terminal container events stay aligned with live projection and JSONL repl
   assert.equal(replayed.containers.every((container) => container.status === 'failed'), true);
   assert.deepEqual(replayed, live.getRunSnapshot());
   assert.deepEqual(replayed, projectEvents(events));
+});
+
+test('cancellation during worker cleanup keeps root and run outcomes aligned', async () => {
+  const { file } = await writeWorkflow('worker-abort.xml', `<workflow>
+    <step name="one" executor="code">export default () => 1</step>
+  </workflow>`);
+  const product = await buildWorkflowFile(file);
+  const seen = [];
+  let live;
+  await assert.rejects(() => executeBuiltProgram(product, [], {
+    onReady(handle) {
+      live = handle;
+      handle.subscribe((event) => {
+        seen.push(event);
+        if (event.type === 'worker-close') handle.abort();
+      });
+    },
+  }), /cancel/i);
+  assert.equal(seen.some((event) => event.type === 'run-end'), false);
+  assert.equal(seen.find((event) => event.type === 'run-cancelled').payload.status, 'cancelled');
+  assert.equal(seen.find((event) => event.type === 'container-execution-end' && event.payload.definitionPath === '/').payload.outcome, 'cancelled');
+  const replayed = await replayRunEvents(live.logPath);
+  assert.equal(replayed.status, 'cancelled');
+  assert.equal(replayed.containers.find((container) => container.definitionPath === '/').status, 'cancelled');
+  assert.deepEqual(replayed, live.getRunSnapshot());
+});
+
+test('cancellation during instance cleanup does not commit success', async () => {
+  const events = new EventPublisher('instance-cleanup-cancel');
+  const seen = [];
+  events.subscribe((event) => { seen.push(event); });
+  const lifecycle = new ContainerLifecycle(events);
+  const root = await lifecycle.openRoot();
+  root.currentInstance.own({
+    name: 'slow-instance',
+    close: async () => { root.currentInstance.cancel(); },
+  });
+  await lifecycle.finish('succeeded');
+  assert.equal(root.currentInstance.outcome, 'cancelled');
+  assert.equal(root.outcome, 'cancelled');
+  assert.equal(seen.find((event) => event.type === 'container-instance-end').payload.outcome, 'cancelled');
+  assert.equal(seen.find((event) => event.type === 'container-execution-end').payload.outcome, 'cancelled');
+  await events.close();
+});
+
+test('concurrent openRoot calls wait for one initialized root', async () => {
+  const events = new EventPublisher('open-root-race');
+  const seen = [];
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  let started;
+  const entered = new Promise((resolve) => { started = resolve; });
+  events.subscribe(async (event) => {
+    seen.push(event);
+    if (event.type === 'container-execution-start') {
+      started();
+      await gate;
+    }
+  });
+  const lifecycle = new ContainerLifecycle(events);
+  const first = lifecycle.openRoot();
+  await entered;
+  const second = lifecycle.openRoot();
+  let secondResolved = false;
+  void second.then(() => { secondResolved = true; });
+  await Promise.resolve();
+  assert.equal(secondResolved, false);
+  release();
+  const [one, two] = await Promise.all([first, second]);
+  assert.equal(one, two);
+  assert.equal(one.currentInstance.state, 'running');
+  assert.equal(lifecycle.current, one);
+  assert.equal(seen.filter((event) => event.type === 'container-execution-start').length, 1);
+  assert.equal(seen.filter((event) => event.type === 'container-instance-start').length, 1);
+  await lifecycle.finish('succeeded');
+  await events.close();
+});
+
+test('finish waits for in-flight root initialization and closes the root', async () => {
+  const events = new EventPublisher('finish-open-race');
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  let started;
+  const entered = new Promise((resolve) => { started = resolve; });
+  events.subscribe(async (event) => {
+    if (event.type === 'container-execution-start') {
+      started();
+      await gate;
+    }
+  });
+  const lifecycle = new ContainerLifecycle(events);
+  const opening = lifecycle.openRoot();
+  await entered;
+  const finishing = lifecycle.finish('cancelled');
+  release();
+  const root = await opening;
+  await finishing;
+  assert.equal(root.state, 'closed');
+  assert.equal(root.currentInstance.state, 'closed');
+  await events.close();
+});
+
+test('worker cleanup callback runs once and keeps an early close error', async () => {
+  const events = new EventPublisher('worker-once');
+  const lifecycle = new ContainerLifecycle(events);
+  await lifecycle.openRoot();
+  let calls = 0;
+  lifecycle.ownRoot({
+    name: 'worker-manager',
+    close: async () => {
+      calls += 1;
+      throw new Error('worker did not terminate');
+    },
+  });
+  lifecycle.cancel();
+  const cleanup = await lifecycle.finish('cancelled');
+  assert.equal(calls, 1);
+  assert.equal(cleanup.failures.some((failure) => failure.name === 'worker-manager'), true);
+  assert.equal(lifecycle.outcome, 'cancelled');
+  await events.close();
+});
+
+test('nested cleanup failure is recorded once and distinct resources keep the same message', async () => {
+  const events = new EventPublisher('cleanup-dedup');
+  const lifecycle = new ContainerLifecycle(events);
+  const root = await lifecycle.openRoot();
+  const outer = await lifecycle.enter('/outer');
+  const inner = await lifecycle.enter('/outer/inner');
+  inner.own({ name: 'inner-temp', close: async () => { throw new Error('same cleanup'); } });
+  outer.own({ name: 'outer-temp', close: async () => { throw new Error('same cleanup'); } });
+  root.own({ name: 'root-temp', close: async () => { throw new Error('same cleanup'); } });
+  const cleanup = await lifecycle.finish('succeeded');
+  assert.deepEqual(cleanup.failures.map((failure) => failure.name).sort(), ['inner-temp', 'outer-temp', 'root-temp']);
+  assert.equal(cleanup.failures.length, 3);
+  await events.close();
+});
+
+test('direct instance close still publishes one matching instance-end event', async () => {
+  const events = new EventPublisher('instance-end-pair');
+  const seen = [];
+  events.subscribe((event) => { seen.push(event); });
+  const lifecycle = new ContainerLifecycle(events);
+  const root = await lifecycle.openRoot();
+  await root.currentInstance.close('succeeded');
+  await lifecycle.finish('succeeded');
+  const starts = seen.filter((event) => event.type === 'container-instance-start');
+  const ends = seen.filter((event) => event.type === 'container-instance-end');
+  assert.equal(starts.length, 1);
+  assert.equal(ends.length, 1);
+  assert.equal(ends[0].payload.containerInstanceId, starts[0].payload.containerInstanceId);
+  assert.equal(ends[0].payload.outcome, root.currentInstance.outcome);
+  assert.equal(root.currentInstance.outcome, 'succeeded');
+  await events.close();
+});
+
+test('onReady failure removes listeners and closes the publisher without masking the error', async () => {
+  const { file } = await writeWorkflow('onready.xml', `<workflow>
+    <step name="one" executor="code">export default () => 1</step>
+  </workflow>`);
+  const product = await buildWorkflowFile(file);
+  const external = new AbortController();
+  const beforeInt = process.listenerCount('SIGINT');
+  const beforeTerm = process.listenerCount('SIGTERM');
+  const beforeAbort = getEventListeners(external.signal, 'abort').length;
+  await assert.rejects(() => executeBuiltProgram(product, [], {
+    signal: external.signal,
+    onReady() { throw new Error('ready failed'); },
+  }), /ready failed/);
+  assert.equal(process.listenerCount('SIGINT'), beforeInt);
+  assert.equal(process.listenerCount('SIGTERM'), beforeTerm);
+  assert.equal(getEventListeners(external.signal, 'abort').length, beforeAbort);
 });

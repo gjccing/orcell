@@ -6,6 +6,7 @@ import {
   ResourceBag,
   cleanupMessage,
   combineCleanup,
+  onceClose,
   throwIfCleanupFailed,
   type CleanupResult,
   type LifecycleResource,
@@ -53,14 +54,25 @@ function linkAbort(parents: readonly (AbortSignal | undefined)[], child: AbortCo
   };
 }
 
-function resolveOutcome(
+/**
+ * Commit a terminal outcome after cleanup.
+ * Failure and timeout stay ahead of later cancellation.
+ * Cancellation before commit overrides provisional success.
+ * Cleanup failure overrides provisional success and does not replace failure, timeout, or cancellation.
+ */
+function commitOutcome(
   requested: ExecutionOutcome,
-  current: ExecutionOutcome | undefined,
+  committed: ExecutionOutcome | undefined,
   aborted: boolean,
+  cleanupFailed: boolean,
+  inherited?: ExecutionOutcome,
 ): ExecutionOutcome {
-  if (current) return current;
-  if (requested === "succeeded" && aborted) return "cancelled";
-  return requested;
+  if (committed) return committed;
+  let outcome = requested;
+  if (outcome === "succeeded" && inherited && inherited !== "succeeded") outcome = inherited;
+  if (outcome === "succeeded" && aborted) outcome = "cancelled";
+  if (outcome === "succeeded" && cleanupFailed) outcome = "failed";
+  return outcome;
 }
 
 function joinMessages(...parts: Array<string | undefined>): string | undefined {
@@ -72,6 +84,7 @@ export class ContainerInstance {
   readonly instanceId: string;
   readonly executionId: string;
   readonly parentInstanceId?: string;
+  readonly parentExecutionId?: string;
   readonly definitionPath: string;
   readonly startedAt: string;
   endedAt?: string;
@@ -81,18 +94,24 @@ export class ContainerInstance {
   private readonly controller = new AbortController();
   private readonly unlink: () => void;
   private readonly resources = new ResourceBag();
+  private readonly events: EventPublisher;
   private closing: Promise<CleanupResult> | undefined;
+  private ended = false;
 
   constructor(input: {
+    events: EventPublisher;
     executionId: string;
     definitionPath: string;
     parentInstanceId?: string;
+    parentExecutionId?: string;
     parentSignals?: readonly (AbortSignal | undefined)[];
   }) {
+    this.events = input.events;
     this.instanceId = newContainerInstanceId();
     this.executionId = input.executionId;
     this.definitionPath = input.definitionPath;
     this.parentInstanceId = input.parentInstanceId;
+    this.parentExecutionId = input.parentExecutionId;
     this.startedAt = now();
     this.unlink = linkAbort(input.parentSignals ?? [], this.controller);
     this.resources.own({
@@ -145,15 +164,35 @@ export class ContainerInstance {
       assertTransition(this.current, "closing", `Container instance '${this.instanceId}'`);
     }
     this.current = "closing";
-    this.terminal = resolveOutcome(outcome, this.terminal, this.signal.aborted);
-    if (this.terminal !== "succeeded") this.cancel(message);
+    if (outcome !== "succeeded") this.cancel(message);
     const cleanup = await this.resources.close();
     this.lastCleanup = cleanup;
-    if (cleanup.failures.length > 0 && this.terminal === "succeeded") this.terminal = "failed";
+    this.terminal = commitOutcome(outcome, this.terminal, this.signal.aborted, cleanup.failures.length > 0);
     this.endedAt = now();
     assertTransition(this.current, "closed", `Container instance '${this.instanceId}'`);
     this.current = "closed";
+    await this.publishEnd(message);
     return cleanup;
+  }
+
+  private async publishEnd(message?: string): Promise<void> {
+    if (this.ended) return;
+    this.ended = true;
+    await this.events.publish({
+      type: "container-instance-end",
+      payload: {
+        definitionPath: this.definitionPath,
+        containerExecutionId: this.executionId,
+        containerInstanceId: this.instanceId,
+        ...(this.parentInstanceId ? { parentInstanceId: this.parentInstanceId } : {}),
+        ...(this.parentExecutionId ? { parentExecutionId: this.parentExecutionId } : {}),
+        outcome: this.terminal ?? "failed",
+        duration: Date.now() - Date.parse(this.startedAt),
+        ...(joinMessages(message, cleanupMessage(this.lastCleanup))
+          ? { message: joinMessages(message, cleanupMessage(this.lastCleanup)) }
+          : {}),
+      },
+    });
   }
 }
 
@@ -175,7 +214,6 @@ export class ContainerExecution {
   private readonly resources = new ResourceBag();
   private closing: Promise<CleanupResult> | undefined;
   private started = false;
-  private instanceEnded = false;
 
   constructor(
     readonly events: EventPublisher,
@@ -249,9 +287,11 @@ export class ContainerExecution {
       throw new Error(`Container execution '${this.executionId}' already has a running instance`);
     }
     const instance = new ContainerInstance({
+      events: this.events,
       executionId: this.executionId,
       definitionPath: this.definitionPath,
       parentInstanceId: this.parentInstanceId,
+      parentExecutionId: this.parent?.executionId,
       parentSignals: [this.signal, this.parent?.currentInstance?.signal],
     });
     instance.start();
@@ -327,48 +367,36 @@ export class ContainerExecution {
       assertTransition(this.current, "closing", `Container execution '${this.executionId}'`);
       this.current = "closing";
     }
-    const aborted = this.signal.aborted || Boolean(this.currentInstance?.signal.aborted);
-    this.terminal = resolveOutcome(outcome, this.terminal, aborted);
-    if (this.terminal !== "succeeded") this.cancel();
+    if (outcome !== "succeeded") this.cancel();
 
     const childResults: CleanupResult[] = [];
     for (const child of [...this.children].reverse()) {
-      childResults.push(
-        child.state === "closed"
-          ? child.cleanup
-          : await child.close(this.terminal === "succeeded" ? "succeeded" : this.terminal, message),
-      );
+      if (child.state === "closed") {
+        childResults.push(child.cleanup);
+        continue;
+      }
+      const childOutcome = outcome === "succeeded" ? "succeeded" : outcome;
+      childResults.push(await child.close(childOutcome, message));
     }
 
     const instance = this.currentInstance;
-    const instanceWasOpen = Boolean(instance && instance.state !== "closed");
     let instanceCleanup: CleanupResult = { failures: [] };
     if (instance) {
-      instanceCleanup = instance.state === "closed" ? instance.cleanup : await instance.close(this.terminal, message);
-      if (instance.outcome && instance.outcome !== "succeeded" && this.terminal === "succeeded") {
-        this.terminal = instance.outcome;
-      }
+      instanceCleanup = instance.state === "closed" ? instance.cleanup : await instance.close(outcome, message);
     }
 
     const owned = await this.resources.close();
     const cleanup = combineCleanup(...childResults, instanceCleanup, owned);
     this.lastCleanup = cleanup;
+    const aborted = this.signal.aborted || Boolean(instance?.signal.aborted);
+    this.terminal = commitOutcome(
+      outcome,
+      this.terminal,
+      aborted,
+      cleanup.failures.length > 0,
+      instance?.outcome,
+    );
     const cleanupError = cleanupMessage(cleanup);
-    if (cleanup.failures.length > 0 && this.terminal === "succeeded") this.terminal = "failed";
-    if (instance && instanceWasOpen && !this.instanceEnded) {
-      this.instanceEnded = true;
-      await this.events.publish({
-        type: "container-instance-end",
-        payload: {
-          ...this.instancePayload(instance),
-          outcome: instance.outcome ?? this.terminal ?? "failed",
-          duration: Date.now() - Date.parse(instance.startedAt),
-          ...(joinMessages(message, cleanupMessage(instanceCleanup))
-            ? { message: joinMessages(message, cleanupMessage(instanceCleanup)) }
-            : {}),
-        },
-      });
-    }
     if (this.started) {
       await this.events.publish({
         type: "container-execution-end",
@@ -416,23 +444,25 @@ export class ContainerLifecycle {
   ownRoot(resource: Omit<LifecycleResource, "ownership">): void {
     this.assertOpenable();
     if (!this.root || this.root.state === "closed") throw new Error("Root container execution is not open");
-    this.root.own(resource);
     if (resource.name === "worker-manager") {
-      this.workerCloser = async () => {
-        await resource.close();
-      };
+      const close = onceClose(() => resource.close());
+      this.workerCloser = close;
+      this.root.own({ name: resource.name, close });
+      return;
     }
+    this.root.own(resource);
   }
 
   beginWorkerClose(): void {
     if (!this.workerCloser || this.workerClose) return;
-    this.workerClose = this.workerCloser().then(() => undefined, () => undefined);
+    this.workerClose = this.workerCloser();
+    void this.workerClose.catch(() => undefined);
   }
 
   async openRoot(): Promise<ContainerExecution> {
     this.assertOpenable();
-    if (this.root && this.root.state !== "closed") return this.root;
     if (this.opening) return this.opening;
+    if (this.readyRoot()) return this.root!;
     this.opening = this.startRoot();
     try {
       return await this.opening;
@@ -485,7 +515,7 @@ export class ContainerLifecycle {
 
   async sync(scopes: readonly string[]): Promise<void> {
     this.assertOpenable();
-    if (!this.root) await this.openRoot();
+    if (!this.readyRoot()) await this.openRoot();
     const desired = ancestorPaths(scopes);
     while (this.stack.length > desired.length) {
       const current = this.current;
@@ -515,8 +545,12 @@ export class ContainerLifecycle {
   finish(outcome: ExecutionOutcome, message?: string): Promise<CleanupResult> {
     if (this.finishing) return this.finishing;
     this.finished = true;
-    this.finishing = this.closeAll(outcome, message);
+    this.finishing = this.closeAfterOpen(outcome, message);
     return this.finishing;
+  }
+
+  private readyRoot(): boolean {
+    return Boolean(this.root && this.root.state !== "closed" && this.root.currentInstance && this.stack[0] === this.root);
   }
 
   private assertOpenable(): void {
@@ -543,25 +577,33 @@ export class ContainerLifecycle {
     return execution;
   }
 
+  private async closeAfterOpen(outcome: ExecutionOutcome, message?: string): Promise<CleanupResult> {
+    if (this.opening) {
+      try {
+        await this.opening;
+      } catch {
+        /* startRoot already closed a failed initialization. */
+      }
+    }
+    return this.closeAll(outcome, message);
+  }
+
   private async closeAll(outcome: ExecutionOutcome, message?: string): Promise<CleanupResult> {
     const aborted = Boolean(
       this.runSignal?.aborted || this.root?.signal.aborted || this.root?.currentInstance?.signal.aborted,
     );
-    const decided = resolveOutcome(outcome, this.root?.outcome, aborted);
-    const results: CleanupResult[] = [];
+    const decided = outcome === "succeeded" && aborted ? "cancelled" : outcome;
     while (this.stack.length > 1) {
       const current = this.current;
       if (!current) break;
-      results.push(await current.close(decided, message));
+      await current.close(decided, message);
       this.stack.pop();
     }
     if (this.root && this.root.state !== "closed") {
-      results.push(await this.root.close(decided, message));
-    } else if (this.root) {
-      results.push(this.root.cleanup);
+      await this.root.close(decided, message);
     }
     this.stack.length = 0;
-    return combineCleanup(...results);
+    return this.root?.cleanup ?? { failures: [] };
   }
 }
 

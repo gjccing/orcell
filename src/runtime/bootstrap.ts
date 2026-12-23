@@ -126,7 +126,6 @@ export async function executeGeneratedProgram(
     getRunSnapshot: () => projector.snapshot(),
     abort: () => controller.abort(),
   };
-  options.onReady?.(handle);
   let workers: WorkerManager | undefined;
   let runtime: Runtime | undefined;
   let workersOwned = false;
@@ -161,6 +160,7 @@ export async function executeGeneratedProgram(
   };
 
   try {
+    options.onReady?.(handle);
     await assertRunnable(payload);
     if (controller.signal.aborted) throw new CancelledError();
     const session = createDefaultRuntime(wf, payload.environment, events, payload.build, controller.signal, projector);
