@@ -61,14 +61,15 @@ test('root and nested output become container returns', async () => {
 test('multi-level output, parent reads child returns, and history is preserved', async () => {
   const { dir, file } = await writeWorkflow('nested.xml', `<workflow>
     <scope name="outer">
+      <step name="gate" executor="code">export default () => 0</step>
       <scope name="inner">
         <step name="n" executor="code"><![CDATA[export default (wf) => (wf.getReturns("/outer/inner").length) + 1]]></step>
         <output>wf.getReturn("/outer/inner/n")</output>
       </scope>
       <step name="read" executor="code"><![CDATA[export default (wf) => wf.getReturn("/outer/inner")]]></step>
+      <goto target="/outer/gate"><![CDATA[(wf.getReturns("/outer/inner") ?? []).length < 2]]></goto>
       <output>wf.getReturn("/outer/read") + wf.getReturn("/outer/inner")</output>
     </scope>
-    <goto target="/outer/inner/n"><![CDATA[(wf.getReturns("/outer/inner") ?? []).length < 2]]></goto>
     <step name="done" executor="code"><![CDATA[export default (wf) => [wf.getReturn("/outer"), wf.getReturns("/outer/inner").join("-"), wf.getReturn("/outer/inner/n")].join(",")]]></step>
     <output>wf.getReturn("/done")</output>
   </workflow>`);
@@ -266,16 +267,27 @@ test('goto skips unvisited containers, does not rerun skipped inputs, and can re
       <output>wf.getReturn("inside")</output>
     </scope>
   </workflow>`);
-  const jumpRun = invoke(['exec', jump.file], jump.dir);
-  assert.equal(jumpRun.status, 0, jumpRun.stderr);
-  assert.equal(jumpRun.stdout, 'missing\n');
+  await assert.rejects(() => validateWorkflow(jump.file), /not a direct step/);
+
+  const entered = await writeWorkflow('goto-enter.xml', `<workflow>
+    <scope name="box">
+      <input name="label">"kept"</input>
+      <step name="inside" executor="code"><![CDATA[export default (wf) => wf.input("label") ?? "missing"]]></step>
+      <output>wf.getReturn("inside")</output>
+    </scope>
+    <output>wf.getReturn("/box")</output>
+  </workflow>`);
+  const enteredRun = invoke(['exec', entered.file], entered.dir);
+  assert.equal(enteredRun.status, 0, enteredRun.stderr);
+  assert.equal(enteredRun.stdout, 'kept\n');
 
   const again = await writeWorkflow('goto-reenter.xml', `<workflow>
+    <step name="again" executor="code">export default () => 0</step>
     <scope name="box">
       <step name="inside" executor="code"><![CDATA[export default (wf) => (wf.getReturns("/box") ?? []).length + 1]]></step>
       <output>wf.getReturn("inside")</output>
     </scope>
-    <goto target="/box/inside"><![CDATA[(wf.getReturns("/box") ?? []).length < 2]]></goto>
+    <goto target="/again"><![CDATA[(wf.getReturns("/box") ?? []).length < 2]]></goto>
     <step name="done" executor="code"><![CDATA[export default (wf) => wf.getReturns("/box").join(",")]]></step>
   </workflow>`);
   const againRun = invoke(['exec', again.file], again.dir);

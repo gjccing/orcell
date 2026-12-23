@@ -2,6 +2,10 @@ import { cellReturnPath, resolveReturnPath } from "../runtime/path.js";
 import { containerScopes, isRootContainer, walkWorkflowContainers } from "./container.js";
 import type { Container, ContainerNode, NestedContainer, OutputNode, Step, Workflow } from "./types.js";
 
+function isSelfOrAncestor(target: readonly string[], from: readonly string[]): boolean {
+  return target.length <= from.length && target.every((name, index) => name === from[index]);
+}
+
 function segmentName(kind: string, name: string): void {
   if (!name || name.includes("/") || name === "." || name === "..") {
     throw new Error(`<${kind} name="${name}"> is not a valid path segment`);
@@ -79,7 +83,6 @@ function validateContainer(container: Container, state: WalkState): void {
       continue;
     }
     if (node.type === "goto") {
-      if (!root) throw new Error("<goto> stays on the workflow");
       singleLine("goto", "condition", node.condition);
       state.gotos.push({ target: node.target, scopes: node.identity.scopes });
       continue;
@@ -130,7 +133,11 @@ export function validateWorkflowSemantics(workflow: Workflow): void {
   validateContainer(workflow.root, state);
   for (const goto of state.gotos) {
     const address = resolveReturnPath(goto.target, goto.scopes);
-    if (!state.steps.has(address)) throw new Error(`Goto target '${goto.target}' was not found`);
+    const step = state.steps.get(address);
+    if (!step) throw new Error(`Goto target '${goto.target}' was not found`);
+    if (!isSelfOrAncestor(step.identity.scopes, goto.scopes)) {
+      throw new Error(`Goto target '${goto.target}' is not a direct step of this container or an ancestor`);
+    }
   }
   walkWorkflowContainers(workflow, ({ container }) => {
     if (!container.output) return;

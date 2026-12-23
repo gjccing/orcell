@@ -81,10 +81,11 @@ test('root and nested containers complete with paired lifecycle events', async (
 
 test('container execution and instance identities stay distinct across reentry and runs', async () => {
   const { dir, file } = await writeWorkflow('reenter.xml', `<workflow>
+    <step name="again" executor="code">export default () => 0</step>
     <scope name="box">
       <step name="inc" executor="code"><![CDATA[export default (wf) => { const n = (wf.getState("n") ?? 0) + 1; wf.setState("n", n); return n; }]]></step>
     </scope>
-    <goto target="/box/inc"><![CDATA[(wf.getReturn("/box/inc") ?? 0) < 2]]></goto>
+    <goto target="/again"><![CDATA[(wf.getReturn("/box/inc") ?? 0) < 2]]></goto>
   </workflow>`);
   const first = spawnSync(process.execPath, [cli, 'exec', file], { encoding: 'utf8', cwd: dir, timeout: 20000 });
   const second = spawnSync(process.execPath, [cli, 'exec', file], { encoding: 'utf8', cwd: dir, timeout: 20000 });
@@ -265,10 +266,11 @@ test('exit, goto, empty containers, and skipped containers keep existing behavio
     <goto target="/after-empty">false</goto>
     <scope name="empty"></scope>
     <step name="after-empty" executor="code">export default () => 2</step>
-    <goto target="/box/inside">true</goto>
+    <goto target="/boxkeep">true</goto>
     <scope name="skipped">
       <step name="nope" executor="code">export default () => { throw new Error("skipped") }</step>
     </scope>
+    <step name="boxkeep" executor="code">export default () => "kept-step"</step>
     <scope name="box">
       <input name="label">"kept"</input>
       <step name="inside" executor="code"><![CDATA[export default (wf) => wf.input("label") ?? "missing"]]></step>
@@ -280,7 +282,7 @@ test('exit, goto, empty containers, and skipped containers keep existing behavio
   </workflow>`);
   const run = spawnSync(process.execPath, [cli, 'exec', file], { encoding: 'utf8', cwd: dir, timeout: 20000 });
   assert.equal(run.status, 0, run.stderr);
-  assert.equal(run.stdout, '1,2,missing,root\n');
+  assert.equal(run.stdout, '1,2,kept,root\n');
   const events = await logs(dir);
   const started = events.filter((event) => event.type === 'container-execution-start').map((event) => event.payload.definitionPath);
   assert.equal(started.includes('/empty'), true);
@@ -302,7 +304,7 @@ test('exit all closes nested and root containers and generated programs still ru
     <step name="later" executor="code">export default () => { throw new Error("later") }</step>
   </workflow>`);
   const product = await buildWorkflowFile(file);
-  assert.equal(product.runtimeAbi, '7');
+  assert.equal(product.runtimeAbi, '8');
   assert.equal(await executeBuiltProgram(product), 'kept');
   await rm(file);
   const direct = spawnSync(process.execPath, [product.programPath], { encoding: 'utf8', cwd: dir, timeout: 20000 });
@@ -324,8 +326,8 @@ test('program cache rejects an incompatible runtime ABI and old logs still repla
   const second = spawnSync(process.execPath, [cli, 'build', file], { encoding: 'utf8', cwd: dir, timeout: 20000 });
   assert.equal(second.stdout.trim(), program);
   const source = await readFile(program, 'utf8');
-  assert.match(source, /"runtimeAbi":"7"/);
-  await writeFile(program, source.replace(/"runtimeAbi":"7"/, '"runtimeAbi":"6"'));
+  assert.match(source, /"runtimeAbi":"8"/);
+  await writeFile(program, source.replace(/"runtimeAbi":"8"/, '"runtimeAbi":"7"'));
   const incompatible = spawnSync(process.execPath, [program], { encoding: 'utf8', cwd: dir, timeout: 20000 });
   assert.notEqual(incompatible.status, 0);
   assert.match(incompatible.stderr, /incompatible/);

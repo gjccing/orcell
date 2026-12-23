@@ -501,7 +501,17 @@ test('goto jumps when its condition is truthy', async () => {
     <step name="skip" executor="code">export default () => { throw new Error("skipped") }</step>
     <scope name="box"><step name="inside" executor="code">export default () => 7</step></scope>
   </workflow>`);
-  const scopedRun = invoke('exec', scoped, dir);
+  assert.notEqual(invoke('validate', scoped, dir).status, 0);
+
+  const into = join(dir, 'into.xml');
+  await writeFile(into, `<workflow>
+    <step name="before" executor="code">export default () => 1</step>
+    <goto target="/ready">true</goto>
+    <step name="skip" executor="code">export default () => { throw new Error("skipped") }</step>
+    <step name="ready" executor="code">export default () => 7</step>
+    <scope name="box"><step name="inside" executor="code">export default () => 7</step></scope>
+  </workflow>`);
+  const scopedRun = invoke('exec', into, dir);
   assert.equal(scopedRun.status, 0, scopedRun.stderr);
   assert.equal(scopedRun.stdout, '7\n');
 

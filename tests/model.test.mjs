@@ -176,7 +176,7 @@ test('node identity is stable and follows scope paths', async () => {
   assert.equal(first.root.nodes[1].nodes[0].identity.index, 0);
 });
 
-test('semantic validation rejects names, nested goto, and missing targets', async () => {
+test('semantic validation rejects names, illegal goto, and missing targets', async () => {
   const slash = await writeWorkflow('slash.xml', `<workflow><step name="a/b" executor="code">export default () => 1</step></workflow>`);
   await assert.rejects(() => validateWorkflow(slash), /not a valid path segment/);
 
@@ -185,9 +185,15 @@ test('semantic validation rejects names, nested goto, and missing targets', asyn
 
   const nestedGoto = await writeWorkflow('nested-goto.xml', `<workflow>
     <step name="read" executor="code">export default () => 1</step>
-    <scope name="loop"><goto target="read">true</goto></scope>
+    <scope name="loop"><goto target="/read">true</goto></scope>
   </workflow>`);
-  await assert.rejects(() => validateWorkflow(nestedGoto));
+  await validateWorkflow(nestedGoto);
+
+  const intoChild = await writeWorkflow('into-child.xml', `<workflow>
+    <goto target="/box/inside">false</goto>
+    <scope name="box"><step name="inside" executor="code">export default () => 1</step></scope>
+  </workflow>`);
+  await assert.rejects(() => validateWorkflow(intoChild), /not a direct step/);
 
   const workflow = await loadWorkflow(await writeWorkflow('ok.xml', `<workflow><step name="a" executor="code">export default () => 1</step></workflow>`));
   workflow.root.nodes[0].identity.path = '/wrong';

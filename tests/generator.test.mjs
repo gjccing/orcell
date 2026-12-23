@@ -108,7 +108,7 @@ test('generated program preserves nested scopes, inputs, goto, and exit', async 
   const file = join(dir, 'flow.xml');
   await writeFile(file, `<workflow>
     <step name="before" executor="code">export default () => 1</step>
-    <goto target="/box/inside">false</goto>
+    <goto target="/done">false</goto>
     <scope name="box">
       <step name="inside" executor="code"><![CDATA[export default (wf) => wf.input("label")]]></step>
       <input name="label">"kept"</input>

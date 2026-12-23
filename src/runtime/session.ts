@@ -155,6 +155,11 @@ export class Runtime {
     this.reconcileIsolation();
   }
 
+  /** Leave containers that are not ancestors of `scopes`. Skips their output. */
+  async unwindContainers(scopes: readonly string[]): Promise<void> {
+    await this.syncContainers(scopes);
+  }
+
   async finishContainers(outcome: ExecutionOutcome = "succeeded", message?: string): Promise<CleanupResult> {
     const result = await this.lifecycle.finish(outcome, message);
     this.reconcileIsolation();

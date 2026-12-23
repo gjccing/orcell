@@ -183,10 +183,10 @@ export class JavaScriptProgramGenerator implements ProgramGenerator {
     const ops = schedule(input.workflow.root.nodes, []);
     const steps = scheduledNodes(ops);
     const described = describeProgram(input.workflow);
-    const targets = new Map<string, number>();
+    const targets = new Map<string, { pc: number; scopes: readonly string[] }>();
     ops.forEach((entry, index) => {
       if (!isBoundary(entry) && entry.node.type === "step") {
-        targets.set(cellReturnPath(entry.scopes, entry.node.name), index);
+        targets.set(cellReturnPath(entry.scopes, entry.node.name), { pc: index, scopes: entry.scopes });
       }
     });
 
@@ -236,14 +236,19 @@ export class JavaScriptProgramGenerator implements ProgramGenerator {
         const targetPath = resolveReturnPath(node.target, scopes);
         const target = targets.get(targetPath);
         if (target === undefined) throw new Error(`Goto target '${node.target}' was not found`);
+        if (!sameScopes(target.scopes, scopes) && !(target.scopes.length < scopes.length && target.scopes.every((name, scopeIndex) => name === scopes[scopeIndex]))) {
+          throw new Error(`Goto target '${node.target}' is not a direct step of this container or an ancestor`);
+        }
         cases.push(`    case ${index}: { // ${comment(`goto ${node.identity.path}${node.identity.source ? ` line ${node.identity.source.line}` : ""}`)}
+      let jump = false;
       await runtime.runNode(${nodeMeta(node, scopes)}, async () => {
         const value = await runtime.evaluate(${literal(node.condition)}, ${literal(scopes)});
         if (value === undefined) throw new Error(${literal(`Goto condition returned undefined: ${node.condition}`)});
-        const jump = Boolean(value);
+        jump = Boolean(value);
         await runtime.recordGoto(${literal(node.target)}, jump, value, ${literal(scopes)});
-        pc = jump ? ${target} : ${next};
       });
+      if (jump) await runtime.unwindContainers(${literal([...target.scopes])});
+      pc = jump ? ${target.pc} : ${next};
       break;
     }`);
         continue;

@@ -11,5 +11,7 @@ These decisions are not fully recoverable from a single source file.
 - Generator version 7 and runtime ABI 6 reject older generated programs that do not emit the container output contract.
 - Phase 2.4 adds nested `isolated="true|false"`. An isolated container evaluates inputs in the parent context, runs its body in a private Workflow Context, and exports only a successfully committed output.
 - Generator version 8 and runtime ABI 7 reject older generated programs that do not emit isolated container entry, seal, and export.
+- Phase 2.5 allows `<goto>` on workflow and nested scopes. A goto may target only a direct step of the current sequential container or an ancestor. Jumping out unwinds inner containers without evaluating their output.
+- Generator version 9 and runtime ABI 8 reject older generated programs that still jump into a nested container or skip container unwinding.
 - Triggers, concurrency, container timeout, sandboxing, and cross-run persistence are deferred.
 - A CLI `SIGKILL` can still leave a detached process group. That remains technical debt.

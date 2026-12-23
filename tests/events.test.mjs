@@ -71,10 +71,11 @@ test('nested scopes and goto visits keep distinct node and visit identities', as
   const dir = await mkdtemp(join(tmpdir(), 'orcell-events-visit-'));
   const file = join(dir, 'loop.xml');
   await writeFile(file, `<workflow>
+    <step name="again" executor="code">export default () => 0</step>
     <scope name="box">
       <step name="inc" executor="code"><![CDATA[export default (wf) => { const n = (wf.getState("n") ?? 0) + 1; wf.setState("n", n); return n; }]]></step>
     </scope>
-    <goto target="/box/inc"><![CDATA[(wf.getReturn("/box/inc") ?? 0) < 2]]></goto>
+    <goto target="/again"><![CDATA[(wf.getReturn("/box/inc") ?? 0) < 2]]></goto>
   </workflow>`);
   const run = spawnSync(process.execPath, [cli, 'exec', file], { encoding: 'utf8', cwd: dir, timeout: 20000 });
   assert.equal(run.status, 0, run.stderr);

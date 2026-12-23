@@ -140,13 +140,14 @@
 
   <xs:complexType name="scopeBlock">
     <xs:annotation>
-      <xs:documentation>wf 是根 scope。這是它的子 scope，裡面可以再包 scope，也可以放 input 和 exit。進入這一層時，同層 input 先執行，其餘 step 仍照文件順序執行，直到 exit 的條件成立並結束這一層。名稱不能是 . 或 ..，也不能包含 /。wf.setState 寫進目前這層。state 與 return 都用 / 路徑：/ 開頭從 wf 算，./ 是目前這層，../ 往父層。父 scope 沒有路徑可以讀到子 scope 的 state。非隔離時 return 只要路徑解析得到，任一層都能讀，例如 /outer/inner/cell。isolated="true" 時，內部與外部只能透過本容器 Input 與成功提交的 Output 交換 Workflow Context 資料。</xs:documentation>
+      <xs:documentation>wf 是根 scope。這是它的子 scope，裡面可以再包 scope，也可以放 input、goto 和 exit。進入這一層時，同層 input 先執行，其餘 step 仍照文件順序執行，直到 exit 的條件成立並結束這一層。名稱不能是 . 或 ..，也不能包含 /。wf.setState 寫進目前這層。state 與 return 都用 / 路徑：/ 開頭從 wf 算，./ 是目前這層，../ 往父層。父 scope 沒有路徑可以讀到子 scope 的 state。非隔離時 return 只要路徑解析得到，任一層都能讀，例如 /outer/inner/cell。isolated="true" 時，內部與外部只能透過本容器 Input 與成功提交的 Output 交換 Workflow Context 資料。goto 只能跳到目前容器或祖先容器直接擁有的 step。</xs:documentation>
     </xs:annotation>
     <xs:choice minOccurs="0" maxOccurs="unbounded">
       <xs:element name="step" type="stepBlock"/>
       <xs:element name="description" type="descriptionBlock"/>
       <xs:element name="input" type="inputStep"/>
       <xs:element name="output" type="outputStep"/>
+      <xs:element name="goto" type="gotoStep"/>
       <xs:element name="exit" type="exitStep"/>
       <xs:element name="scope" type="scopeBlock"/>
       <xs:group ref="commentMarkers"/>

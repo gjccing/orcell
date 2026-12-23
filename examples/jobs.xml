@@ -68,9 +68,8 @@ export default async function () {
 
 {{ wf.getReturn("./read-jobs-page") }}]]></step>
   </scope>
-  <description static="true">While count-visited-jobs has run fewer times than there are cards, execution continues at read-job-page. Otherwise it continues at report-matching-jobs.</description>
-  <goto target="/job/page/read-job-page"><![CDATA[wf.getReturns("/count-visited-jobs").length < wf.getReturn("/search/list-job-cards").length]]></goto>
-  <goto target="/report/report-matching-jobs">true</goto>
+  <description static="true">While count-visited-jobs has run fewer times than there are cards, execution returns to visit-next-job and re-enters the job scope in document order.</description>
+  <step name="visit-next-job" executor="code">export default () => true</step>
   <scope name="job">
     <description static="true">One visit reads one card. An unreadable card or a dropped posting ends this scope and continues at count-visited-jobs.</description>
     <scope name="page">
@@ -147,8 +146,8 @@ export default function (wf) {
   return wf.getReturns("./count-visited-jobs").length + 1;
 }
   ]]></step>
-  <description static="true">While jobs remain, execution returns to read-job-page.</description>
-  <goto target="/job/page/read-job-page"><![CDATA[wf.getReturns("/count-visited-jobs").length < wf.getReturn("/search/list-job-cards").length]]></goto>
+  <description static="true">While jobs remain, execution returns to visit-next-job and re-enters the job scope.</description>
+  <goto target="/visit-next-job"><![CDATA[wf.getReturns("/count-visited-jobs").length < wf.getReturn("/search/list-job-cards").length]]></goto>
   <scope name="report">
     <description static="true">The return value lists record-match results scored above the minimum. None produces "No job scored above 80." when the minimum is 80.</description>
     <step name="report-matching-jobs" executor="code"><![CDATA[
