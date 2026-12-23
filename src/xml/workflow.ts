@@ -197,6 +197,7 @@ function parseNodes(root: XmlElement, scopes: readonly string[]): { nodes: Conta
         identity: identity(scopes, index, node, name),
         name,
         mode: "sequential",
+        isolated: flag(node, "isolated"),
         nodes: nestedContent.nodes,
         ...(nestedContent.output ? { output: nestedContent.output } : {}),
       };

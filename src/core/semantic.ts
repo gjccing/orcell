@@ -112,6 +112,9 @@ function validateContainer(container: Container, state: WalkState): void {
 
 function validateNestedContainer(container: NestedContainer, enclosing: readonly string[], state: WalkState): void {
   segmentName("scope", container.name);
+  if (container.isolated !== true && container.isolated !== false) {
+    throw new Error(`Scope '${container.name}' has an invalid isolated flag`);
+  }
   if (state.scopes.has(container.name)) throw new Error(`Scope name '${container.name}' is not unique`);
   state.scopes.add(container.name);
   if (container.identity.scopes.length !== enclosing.length

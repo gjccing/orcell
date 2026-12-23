@@ -5,6 +5,12 @@ interface ScopeNode {
   children: Map<string, ScopeNode>;
 }
 
+interface ContextFrame {
+  inputs: Record<string, unknown>;
+  returns: Record<string, unknown[]>;
+  isolation: string[];
+}
+
 function chain(root: ScopeNode, scopes: readonly string[]): ScopeNode[] {
   const nodes = [root];
   let current = root;
@@ -24,6 +30,15 @@ function current(root: ScopeNode, scopes: readonly string[]): ScopeNode {
   return chain(root, scopes).at(-1) ?? root;
 }
 
+function cloneData<T>(value: T): T {
+  if (value === undefined) return value;
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
+function insideBoundary(scopes: readonly string[], isolation: readonly string[]): boolean {
+  return isolation.length <= scopes.length && isolation.every((name, index) => scopes[index] === name);
+}
+
 /** The value recorded for an `<input>`. A missing name is undefined. */
 export function readInput(inputs: Readonly<Record<string, unknown>>, name: string): unknown {
   if (typeof name !== "string" || name === "") throw new Error("Input name is empty");
@@ -41,26 +56,63 @@ export class WorkflowContext {
   constructor(private readonly commandArgs: readonly string[] = []) {}
 
   private readonly root: ScopeNode = { state: {}, children: new Map() };
-  /** Cell returns for the whole run. Any scope can read one when the path matches. */
-  private readonly returns: Record<string, unknown[]> = {};
-  /** Values from `<input>` steps. Names are unique in the workflow. */
-  private readonly inputs: Record<string, unknown> = {};
+  private readonly frames: ContextFrame[] = [{ inputs: {}, returns: {}, isolation: [] }];
+  private importing = false;
+
+  private frame(): ContextFrame {
+    return this.frames.at(-1) ?? this.frames[0]!;
+  }
+
+  private visibleFrame(): ContextFrame {
+    if (this.importing && this.frames.length > 1) return this.frames.at(-2) ?? this.frame();
+    return this.frame();
+  }
+
+  get isolation(): readonly string[] {
+    return this.visibleFrame().isolation;
+  }
+
+  enterIsolation(scopes: readonly string[]): void {
+    if (this.importing) throw new Error("Cannot enter an isolation boundary while importing inputs");
+    this.frames.push({ inputs: {}, returns: {}, isolation: [...scopes] });
+    this.importing = true;
+  }
+
+  sealIsolation(): void {
+    if (!this.importing) throw new Error("Cannot seal an isolation boundary that is not importing");
+    this.importing = false;
+  }
+
+  leaveIsolation(scopes: readonly string[]): void {
+    const frame = this.frame();
+    if (frame.isolation.length !== scopes.length || frame.isolation.some((name, index) => name !== scopes[index])) {
+      throw new Error(`Cannot leave isolation boundary '${scopes.join("/")}'`);
+    }
+    this.frames.pop();
+    this.importing = false;
+  }
 
   getState<T = unknown>(path: string, scopes: readonly string[] = []): T | undefined {
+    if (!insideBoundary(scopes, this.isolation)) return undefined;
     const nodes = chain(this.root, scopes);
-    return readState(nodes.map((node) => node.state), scopes, path) as T | undefined;
+    const isolation = this.isolation;
+    const states = nodes.map((node, index) => (index < isolation.length ? {} : node.state));
+    return readState(states, scopes, path) as T | undefined;
   }
 
   setState(path: string, value: unknown, scopes: readonly string[] = []): void {
+    if (!insideBoundary(scopes, this.frame().isolation)) {
+      throw new Error(`State path is outside this isolation boundary: ${path}`);
+    }
     current(this.root, scopes).state[writableStateKey(path, scopes)] = value;
   }
 
   getReturn<T = unknown>(name: string): T | undefined {
-    return this.returns[name]?.at(-1) as T | undefined;
+    return this.visibleFrame().returns[name]?.at(-1) as T | undefined;
   }
 
   getReturns<T = unknown>(name: string): T[] {
-    return [...(this.returns[name] ?? [])] as T[];
+    return [...(this.visibleFrame().returns[name] ?? [])] as T[];
   }
 
   env(key: string): string | undefined {
@@ -79,11 +131,12 @@ export class WorkflowContext {
 
   /** The value of the named `<input>`. A missing name is undefined. */
   input(name: string): unknown {
-    return readInput(this.inputs, name);
+    return readInput(this.visibleFrame().inputs, name);
   }
 
   recordInput(name: string, value: unknown): void {
-    this.inputs[name] = value;
+    const frame = this.frame();
+    frame.inputs[name] = frame.isolation.length > 0 ? cloneData(value) : value;
   }
 
   /** Own state of each scope from `wf` to the caller. Index 0 is the root. */
@@ -94,15 +147,21 @@ export class WorkflowContext {
     args: string[];
     inputs: Record<string, unknown>;
   } {
+    const frame = this.visibleFrame();
+    const isolation = frame.isolation;
     return {
       scopes: [...scopes],
-      states: chain(this.root, scopes).map((node) => ({ ...node.state })),
+      states: chain(this.root, scopes).map((node, index) => (
+        index < isolation.length ? {} : cloneData({ ...node.state })
+      )),
       args: [...this.commandArgs],
-      inputs: { ...this.inputs },
+      inputs: Object.fromEntries(
+        Object.entries(frame.inputs).map(([name, value]) => [name, cloneData(value)]),
+      ),
       returns: Object.fromEntries(
-        Object.entries(this.returns).map(([name, values]) => [
+        Object.entries(frame.returns).map(([name, values]) => [
           name,
-          [...values],
+          values.map((value) => cloneData(value)),
         ]),
       ),
     };
@@ -110,10 +169,27 @@ export class WorkflowContext {
 
   /** Writes land on the scope that ran the cell, so a parent keeps its own values. */
   commit(changes: Record<string, unknown>, scopes: readonly string[] = []): void {
-    Object.assign(current(this.root, scopes).state, changes);
+    if (!insideBoundary(scopes, this.frame().isolation)) {
+      throw new Error("State commit is outside this isolation boundary");
+    }
+    if (changes == null || typeof changes !== "object" || Array.isArray(changes)) {
+      throw new Error("State commit must be an object");
+    }
+    const next: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(changes)) {
+      if (key === "" || key.includes("/")) throw new Error(`State commit has an invalid key '${key}'`);
+      next[key] = this.frame().isolation.length > 0 ? cloneData(value) : value;
+    }
+    Object.assign(current(this.root, scopes).state, next);
   }
 
   recordReturn(name: string, value: unknown): void {
-    (this.returns[name] ??= []).push(value);
+    const frame = this.frame();
+    (frame.returns[name] ??= []).push(frame.isolation.length > 0 ? cloneData(value) : value);
+  }
+
+  /** Commit an isolated container output onto the current parent frame. */
+  recordExportedReturn(name: string, value: unknown): void {
+    (this.frame().returns[name] ??= []).push(cloneData(value));
   }
 }

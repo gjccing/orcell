@@ -435,6 +435,10 @@ export class ContainerLifecycle {
     return this.stack.at(-1);
   }
 
+  openPaths(): string[] {
+    return this.stack.map((execution) => execution.definitionPath);
+  }
+
   get outcome(): ExecutionOutcome | undefined {
     return this.root?.outcome;
   }

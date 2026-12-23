@@ -14,47 +14,72 @@ export { GENERATOR_VERSION, RUNTIME_ABI_VERSION };
 interface ScheduledNode {
   node: Step | InputNode | GotoNode | ExitNode;
   scopes: readonly string[];
+  evalScopes?: readonly string[];
+  hiddenReturn?: boolean;
 }
 
 interface ContainerBoundary {
-  type: "enter" | "leave";
+  type: "enter" | "leave" | "seal";
   path: string;
   scopes: readonly string[];
+  isolated?: boolean;
   output?: OutputNode;
 }
 
 type ProgramOp = ScheduledNode | ContainerBoundary;
 
 function isBoundary(op: ProgramOp): op is ContainerBoundary {
-  return "type" in op && (op.type === "enter" || op.type === "leave");
+  return "type" in op && (op.type === "enter" || op.type === "leave" || op.type === "seal");
 }
 
 function containerPath(scopes: readonly string[]): string {
   return scopes.length === 0 ? "/" : `/${scopes.join("/")}`;
 }
 
-function schedule(nodes: readonly ContainerNode[], scopes: readonly string[]): ProgramOp[] {
+function sameScopes(left: readonly string[], right: readonly string[]): boolean {
+  return left.length === right.length && left.every((name, index) => name === right[index]);
+}
+
+function schedule(nodes: readonly ContainerNode[], scopes: readonly string[], hiddenReturn = false): ProgramOp[] {
   const inputs: ProgramOp[] = [];
   const rest: ProgramOp[] = [];
   for (const node of nodes) {
     if (node.type === "description") continue;
     if (node.type === "input") {
-      inputs.push({ node, scopes });
+      inputs.push({ node, scopes, hiddenReturn });
       continue;
     }
     if (node.type === "scope") {
       const nested = [...scopes, node.name];
-      rest.push({ type: "enter", path: containerPath(nested), scopes: nested });
-      rest.push(...schedule(node.nodes, nested));
+      const childHidden = hiddenReturn || node.isolated;
+      const child = schedule(node.nodes, nested, childHidden);
+      rest.push({ type: "enter", path: containerPath(nested), scopes: nested, isolated: node.isolated });
+      if (node.isolated) {
+        const ownInputs: ProgramOp[] = [];
+        const childRest: ProgramOp[] = [];
+        for (const op of child) {
+          if (!isBoundary(op) && op.node.type === "input" && sameScopes(op.scopes, nested)) {
+            ownInputs.push({ ...op, evalScopes: scopes });
+          } else {
+            childRest.push(op);
+          }
+        }
+        rest.push(...ownInputs);
+        rest.push({ type: "seal", path: containerPath(nested), scopes: nested, isolated: true });
+        rest.push(...childRest);
+      } else {
+        rest.push(...child);
+      }
       rest.push({
         type: "leave",
         path: containerPath(nested),
         scopes: nested,
+        isolated: node.isolated,
         ...(node.output ? { output: node.output } : {}),
       });
       continue;
     }
-    rest.push({ node, scopes });
+    rest.push({ node, scopes, hiddenReturn });
   }
   return [...inputs, ...rest];
 }
@@ -172,7 +197,15 @@ export class JavaScriptProgramGenerator implements ProgramGenerator {
       if (isBoundary(op)) {
         if (op.type === "enter") {
           cases.push(`    case ${index}: { // ${comment(`${op.type} ${op.path}`)}
-      await runtime.enterContainer(${literal(op.path)});
+      await runtime.enterContainer(${literal(op.path)}, ${literal(Boolean(op.isolated))});
+      pc = ${next};
+      break;
+    }`);
+          continue;
+        }
+        if (op.type === "seal") {
+          cases.push(`    case ${index}: { // ${comment(`${op.type} ${op.path}`)}
+      runtime.sealIsolation(${literal(op.path)});
       pc = ${next};
       break;
     }`);
@@ -180,7 +213,7 @@ export class JavaScriptProgramGenerator implements ProgramGenerator {
         }
         const outputArg = op.output ? literal({ expression: op.output.expression, scopes: op.scopes }) : "undefined";
         cases.push(`    case ${index}: { // ${comment(`${op.type} ${op.path}`)}
-      await runtime.completeContainer(${literal(op.path)}, ${outputArg});
+      await runtime.completeContainer(${literal(op.path)}, ${outputArg}, ${literal(Boolean(op.isolated))});
       pc = ${next};
       break;
     }`);
@@ -190,7 +223,7 @@ export class JavaScriptProgramGenerator implements ProgramGenerator {
       if (node.type === "input") {
         cases.push(`    case ${index}: { // ${comment(`input ${node.identity.path}${node.identity.source ? ` line ${node.identity.source.line}` : ""}`)}
       await runtime.runNode(${nodeMeta(node, scopes)}, async () => {
-        const value = await runtime.evaluate(${literal(node.expression)}, ${literal(scopes)});
+        const value = await runtime.evaluate(${literal(node.expression)}, ${literal(op.evalScopes ?? scopes)});
         runtime.wf.recordInput(${literal(node.name)}, value);
         await runtime.recordInput(${literal(node.name)}, value, ${literal(scopes)});
       });
@@ -237,7 +270,7 @@ export class JavaScriptProgramGenerator implements ProgramGenerator {
         : "";
       cases.push(`    case ${index}: { // ${comment(`${node.executor} ${node.identity.path}${artifactNote}${node.identity.source ? ` line ${node.identity.source.line}` : ""}`)}
       await runtime.runNode(${nodeMeta(node, scopes, { cell: node.name })}, async () => {
-        result = await runtime.invokeStep(${literal(node)});
+        ${op.hiddenReturn ? `await runtime.invokeStep(${literal(node)});` : `result = await runtime.invokeStep(${literal(node)});`}
       });
       pc = ${next};
       break;

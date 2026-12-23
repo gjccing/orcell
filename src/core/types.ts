@@ -125,6 +125,8 @@ export interface ContainerDefinition {
 export interface NestedContainer extends ContainerDefinition {
   type: "scope";
   name: string;
+  /** When true, this container owns an independent Workflow Context boundary. */
+  isolated: boolean;
 }
 
 /** Root container. XML `<workflow>` maps here. It has no scope name. */

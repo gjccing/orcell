@@ -36,6 +36,7 @@ export class Runtime {
   readonly lifecycle: ContainerLifecycle;
   private readonly evaluatedOutputs = new Set<string>();
   private readonly pendingOutputs = new Map<string, PendingOutput>();
+  private readonly isolatedOpen: string[] = [];
 
   constructor(
     readonly wf: WorkflowContext,
@@ -65,21 +66,43 @@ export class Runtime {
     await this.lifecycle.openRoot();
   }
 
-  async enterContainer(path: string): Promise<void> {
+  async enterContainer(path: string, isolated = false): Promise<void> {
     await this.lifecycle.sync(path === "/" ? [] : path.slice(1).split("/"));
+    if (isolated) {
+      this.wf.enterIsolation(path === "/" ? [] : path.slice(1).split("/"));
+      this.isolatedOpen.push(path);
+    }
+  }
+
+  sealIsolation(path: string): void {
+    if (this.isolatedOpen.at(-1) !== path) {
+      throw new Error(`Cannot seal isolation for '${path}'`);
+    }
+    this.wf.sealIsolation();
   }
 
   async leaveContainer(path: string): Promise<void> {
     const scopes = path === "/" ? [] : path.slice(1).split("/");
     const parent = scopes.slice(0, -1);
     await this.lifecycle.sync(parent);
+    this.reconcileIsolation();
+  }
+
+  private reconcileIsolation(): void {
+    const open = new Set(this.lifecycle.openPaths());
+    while (this.isolatedOpen.length > 0) {
+      const path = this.isolatedOpen.at(-1)!;
+      if (open.has(path)) break;
+      this.wf.leaveIsolation(path === "/" ? [] : path.slice(1).split("/"));
+      this.isolatedOpen.pop();
+    }
   }
 
   /**
    * Complete a nested container: evaluate output, hold it, close, then commit the return.
    * Goto sync uses leaveContainer and skips output.
    */
-  async completeContainer(path: string, output?: OutputCall): Promise<void> {
+  async completeContainer(path: string, output?: OutputCall, isolated = false): Promise<void> {
     const execution = this.lifecycle.current;
     if (!execution || execution.definitionPath !== path) {
       throw new Error(`Cannot complete container '${path}' because the current container is '${execution?.definitionPath ?? "none"}'`);
@@ -91,9 +114,15 @@ export class Runtime {
       await this.lifecycle.leave(path);
     } catch (error) {
       this.pendingOutputs.delete(instance.instanceId);
+      this.reconcileIsolation();
       throw error;
     }
-    await this.commitPendingOutput(instance.instanceId, execution.outcome === "succeeded" && instance.outcome === "succeeded");
+    this.reconcileIsolation();
+    await this.commitPendingOutput(
+      instance.instanceId,
+      execution.outcome === "succeeded" && instance.outcome === "succeeded",
+      isolated,
+    );
   }
 
   /** Evaluate a declared root output while the worker is still open. Commit happens after root cleanup. */
@@ -123,14 +152,19 @@ export class Runtime {
 
   async syncContainers(scopes: readonly string[]): Promise<void> {
     await this.lifecycle.sync(scopes);
+    this.reconcileIsolation();
   }
 
   async finishContainers(outcome: ExecutionOutcome = "succeeded", message?: string): Promise<CleanupResult> {
-    return this.lifecycle.finish(outcome, message);
+    const result = await this.lifecycle.finish(outcome, message);
+    this.reconcileIsolation();
+    return result;
   }
 
   async failContainers(error: unknown): Promise<CleanupResult> {
-    return this.lifecycle.finish(outcomeFromError(error, this.runSignal), error instanceof Error ? error.message : String(error));
+    const result = await this.lifecycle.finish(outcomeFromError(error, this.runSignal), error instanceof Error ? error.message : String(error));
+    this.reconcileIsolation();
+    return result;
   }
 
   cancelContainers(): void {
@@ -231,11 +265,14 @@ export class Runtime {
     }
   }
 
-  private async commitPendingOutput(instanceId: string, succeeded: boolean): Promise<void> {
+  private async commitPendingOutput(instanceId: string, succeeded: boolean, exported = false): Promise<void> {
     const pending = this.pendingOutputs.get(instanceId);
     this.pendingOutputs.delete(instanceId);
     if (!pending || !succeeded) return;
-    if (pending.path !== "/") this.wf.recordReturn(pending.path, pending.value);
+    if (pending.path !== "/") {
+      if (exported) this.wf.recordExportedReturn(pending.path, pending.value);
+      else this.wf.recordReturn(pending.path, pending.value);
+    }
     await this.events.publish({
       type: "container-return",
       payload: {

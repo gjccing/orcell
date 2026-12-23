@@ -177,7 +177,16 @@ export async function invokeStep(step: Step, host: InvocationHost): Promise<unkn
       }
       throwIfAborted(host.signal);
       if (deadline.timedOut()) throw new TimeoutError(`Step '${step.name}' timed out after ${deadline.timeoutMs}ms`);
-      host.wf.commit(result.changes ?? {}, step.identity.scopes);
+      const changes = result.changes ?? {};
+      if (changes == null || typeof changes !== "object" || Array.isArray(changes)) {
+        throw new Error(`Step '${step.name}' committed an invalid state change set`);
+      }
+      for (const key of Object.keys(changes)) {
+        if (typeof key !== "string" || key === "" || key.includes("/")) {
+          throw new Error(`Step '${step.name}' committed an invalid state key`);
+        }
+      }
+      host.wf.commit(changes, step.identity.scopes);
       await host.events.publish({
         type: "state-committed",
         nodeId,

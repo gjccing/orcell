@@ -45,6 +45,7 @@ function executionNodes(nodes: readonly ContainerNode[]): unknown[] {
         name: node.name,
         nodes: executionNodes(node.nodes),
         output: node.output?.expression ?? null,
+        isolated: node.isolated,
       });
       continue;
     }
