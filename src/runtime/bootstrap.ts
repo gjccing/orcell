@@ -41,6 +41,7 @@ export interface RunOptions {
   logPath?: string;
   subscribe?: EventListener;
   onReady?: (handle: RunHandle) => void;
+  triggers?: import("../triggers/registry.js").TriggerRegistry;
 }
 
 async function closeWorkers(workers: WorkerManager | undefined): Promise<unknown> {
@@ -206,7 +207,7 @@ export async function executeGeneratedProgram(
     options.onReady?.(handle);
     await assertRunnable(payload);
     if (controller.signal.aborted) throw new CancelledError();
-    const session = createDefaultRuntime(wf, payload.environment, events, payload.build, controller.signal, projector);
+    const session = createDefaultRuntime(wf, payload.environment, events, payload.build, controller.signal, projector, options.triggers);
     workers = session.workers;
     runtime = session.runtime;
     await events.publish({

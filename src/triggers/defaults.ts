@@ -8,11 +8,17 @@ import {
   mockTrigger,
 } from "./providers.js";
 
-/** Runtime registry. Build and validate use a fresh copy so tests do not share mutable state. */
+/** Official registry used by CLI validate, build, and run. */
 export function createDefaultTriggerRegistry(): TriggerRegistry {
   const registry = new TriggerRegistry();
   registry.register(cliTrigger);
   registry.register(immediateTrigger);
+  return registry;
+}
+
+/** Test registry. Official CLI and generated programs do not use this copy. */
+export function createTestTriggerRegistry(): TriggerRegistry {
+  const registry = createDefaultTriggerRegistry();
   registry.register(mockTrigger);
   registry.register(finiteTrigger);
   registry.register(controllableTrigger);

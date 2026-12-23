@@ -14,6 +14,7 @@ import type { PreparedEnvironment } from "../resources/types.js";
 import { WorkerManager } from "../workers/manager.js";
 import type { WorkerOutput } from "../workers/types.js";
 import { createDefaultTriggerRegistry } from "../triggers/defaults.js";
+import type { TriggerRegistry } from "../triggers/registry.js";
 
 export interface RuntimeSession {
   runtime: Runtime;
@@ -47,6 +48,7 @@ export function createDefaultRuntime(
   build: BuildResult,
   signal?: AbortSignal,
   projector?: RunStateProjector,
+  triggers?: TriggerRegistry,
 ): RuntimeSession {
   let workers: WorkerManager;
   workers = new WorkerManager(() => createNodeWorker(environment, (output) => {
@@ -58,7 +60,7 @@ export function createDefaultRuntime(
   registry.register(new LlmExecutor(expressions));
   const lifecycle = new ContainerLifecycle(events, signal);
   return {
-    runtime: new Runtime(wf, events, registry, expressions, signal, projector, lifecycle, createDefaultTriggerRegistry()),
+    runtime: new Runtime(wf, events, registry, expressions, signal, projector, lifecycle, triggers ?? createDefaultTriggerRegistry()),
     workers,
   };
 }

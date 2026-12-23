@@ -33,10 +33,16 @@ export function combineSignals(signals: readonly (AbortSignal | undefined)[]): A
   return AbortSignal.any(active);
 }
 
+function isStopAbort(error: unknown): boolean {
+  return error instanceof CancelledError && error.message === "Trigger stopped";
+}
+
 /** Shared subscription helpers: clone events, honor stop, and abort waits. */
 export abstract class BaseTriggerSubscription implements TriggerSubscription {
   private stopped = false;
   private disposed = false;
+  private stopping: Promise<void> | undefined;
+  private disposing: Promise<void> | undefined;
   private readonly closed = new AbortController();
 
   constructor(protected readonly ownerSignal: AbortSignal) {}
@@ -57,27 +63,24 @@ export abstract class BaseTriggerSubscription implements TriggerSubscription {
     try {
       const event = await this.pull(wait);
       throwIfAborted(cancellation);
-      if (!this.accepting) return event;
       return event;
     } catch (error) {
       if (cancellation?.aborted) throw error;
-      if (!this.accepting) return undefined;
+      if (!this.accepting && isStopAbort(error)) return undefined;
       throw error;
     }
   }
 
   async stop(): Promise<void> {
-    if (this.stopped) return;
-    this.stopped = true;
-    if (!this.closed.signal.aborted) this.closed.abort(new CancelledError("Trigger stopped"));
-    await this.onStop();
+    if (this.stopping) return this.stopping;
+    this.stopping = this.stopOnce();
+    return this.stopping;
   }
 
   async dispose(): Promise<void> {
-    if (this.disposed) return;
-    this.disposed = true;
-    await this.stop();
-    await this.onDispose();
+    if (this.disposing) return this.disposing;
+    this.disposing = this.disposeOnce();
+    return this.disposing;
   }
 
   protected abstract pull(signal: AbortSignal | undefined): Promise<TriggerEvent | undefined>;
@@ -85,6 +88,31 @@ export abstract class BaseTriggerSubscription implements TriggerSubscription {
   protected async onStop(): Promise<void> {}
 
   protected async onDispose(): Promise<void> {}
+
+  private async stopOnce(): Promise<void> {
+    this.stopped = true;
+    if (!this.closed.signal.aborted) this.closed.abort(new CancelledError("Trigger stopped"));
+    await this.onStop();
+  }
+
+  private async disposeOnce(): Promise<void> {
+    this.disposed = true;
+    let stopError: unknown;
+    try {
+      await this.stop();
+    } catch (error) {
+      stopError = error;
+    }
+    try {
+      await this.onDispose();
+    } catch (disposeError) {
+      if (stopError) {
+        throw new AggregateError([stopError, disposeError], "Trigger stop and dispose failed");
+      }
+      throw disposeError;
+    }
+    if (stopError) throw stopError;
+  }
 }
 
 export function newTriggerEvent(type: string, payload: unknown, metadata?: Record<string, unknown>): TriggerEvent {

@@ -14,6 +14,7 @@ import { resolveResources } from "./resources/resolver.js";
 import { CancelledError, isCancelled } from "./runtime/errors.js";
 import type { RunOptions } from "./runtime/bootstrap.js";
 import { loadWorkflow, validateWorkflow as validateSource } from "./xml/workflow.js";
+import type { TriggerRegistry } from "./triggers/registry.js";
 
 export type { RunHandle, RunOptions } from "./runtime/bootstrap.js";
 export type { RunSnapshot } from "./events/projector.js";
@@ -51,20 +52,20 @@ function wrap(kind: ApplicationErrorKind, error: unknown): ApplicationError {
 }
 
 /** Validate XML, XSD, and semantic rules. Does not prepare, build, or execute. */
-export async function validateWorkflow(path: string): Promise<void> {
+export async function validateWorkflow(path: string, registry?: TriggerRegistry): Promise<void> {
   try {
-    await validateSource(resolve(path));
+    await validateSource(resolve(path), registry);
   } catch (error) {
     throw wrap("validation", error);
   }
 }
 
 /** Load, resolve, prepare, build, and generate. Returns a local build product. */
-export async function buildWorkflowFile(path: string): Promise<BuildProduct> {
+export async function buildWorkflowFile(path: string, registry?: TriggerRegistry): Promise<BuildProduct> {
   const workflowPath = resolve(path);
   let workflow;
   try {
-    workflow = await loadWorkflow(workflowPath);
+    workflow = await loadWorkflow(workflowPath, registry);
   } catch (error) {
     throw wrap("validation", error);
   }
@@ -131,7 +132,7 @@ export async function runWorkflow(
   args: readonly string[] = [],
   options: RunOptions = {},
 ): Promise<unknown> {
-  const product = await buildWorkflowFile(path);
+  const product = await buildWorkflowFile(path, options.triggers);
   return executeBuiltProgram(product, args, options);
 }
 

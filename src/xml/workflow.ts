@@ -19,6 +19,7 @@ import type {
 } from "../core/types.js";
 import { openValidatedDocument } from "./schema.js";
 import { createDefaultTriggerRegistry, defaultTriggerType } from "../triggers/defaults.js";
+import type { TriggerRegistry } from "../triggers/registry.js";
 import { validateWorkflowTriggers } from "../triggers/validate.js";
 
 function textWithoutAnnotations(element: XmlElement): string {
@@ -89,10 +90,10 @@ function parseTrigger(element: XmlElement, root: boolean): { trigger: string; tr
   return { trigger, triggerConfig };
 }
 
-function parseRuns(element: XmlElement, trigger: string): number | "unlimited" {
+function parseRuns(element: XmlElement, trigger: string, registry: TriggerRegistry): number | "unlimited" {
   const raw = optional(element, "runs");
   if (raw === undefined) {
-    return createDefaultTriggerRegistry().resolve(trigger).continuous ? "unlimited" : 1;
+    return registry.resolve(trigger).continuous ? "unlimited" : 1;
   }
   const text = raw.trim();
   if (text === "unlimited") return "unlimited";
@@ -119,7 +120,7 @@ function parseLifetime(element: XmlElement): number | undefined {
   return value;
 }
 
-function parseSchedule(element: XmlElement, root: boolean): {
+function parseSchedule(element: XmlElement, root: boolean, registry: TriggerRegistry): {
   trigger: string;
   triggerConfig: Record<string, unknown>;
   runs: number | "unlimited";
@@ -131,7 +132,7 @@ function parseSchedule(element: XmlElement, root: boolean): {
   const lifetime = parseLifetime(element);
   return {
     ...trigger,
-    runs: parseRuns(element, trigger.trigger),
+    runs: parseRuns(element, trigger.trigger, registry),
     ...(lifetime !== undefined ? { lifetime } : {}),
     ...(timeout !== undefined ? { timeout } : {}),
   };
@@ -213,7 +214,7 @@ function parseOutput(element: XmlElement, scopes: readonly string[], index: numb
   };
 }
 
-function parseNodes(root: XmlElement, scopes: readonly string[]): { nodes: ContainerNode[]; output?: OutputNode } {
+function parseNodes(root: XmlElement, scopes: readonly string[], registry: TriggerRegistry): { nodes: ContainerNode[]; output?: OutputNode } {
   const nodes: ContainerNode[] = [];
   let output: OutputNode | undefined;
   let index = 0;
@@ -250,8 +251,8 @@ function parseNodes(root: XmlElement, scopes: readonly string[]): { nodes: Conta
     }
     if (node.name === "scope") {
       const name = required(node, "name");
-      const nestedContent = parseNodes(node, [...scopes, name]);
-      const nestedSchedule = parseSchedule(node, false);
+      const nestedContent = parseNodes(node, [...scopes, name], registry);
+      const nestedSchedule = parseSchedule(node, false, registry);
       const nested: NestedContainer = {
         type: "scope",
         identity: identity(scopes, index, node, name),
@@ -324,9 +325,9 @@ function parseEnvironment(root: XmlElement): EnvironmentConfiguration {
 }
 
 /** Map a validated XML document onto the hierarchical workflow model. Document order is preserved. */
-export function parseWorkflow(root: XmlElement): Workflow {
-  const content = parseNodes(root, []);
-  const schedule = parseSchedule(root, true);
+export function parseWorkflow(root: XmlElement, registry: TriggerRegistry = createDefaultTriggerRegistry()): Workflow {
+  const content = parseNodes(root, [], registry);
+  const schedule = parseSchedule(root, true, registry);
   return {
     environment: parseEnvironment(root),
     root: {
@@ -350,17 +351,17 @@ export function parseWorkflow(root: XmlElement): Workflow {
 }
 
 /** Validate well-formedness and the v0.1.0 XSD contract, then semantic rules. */
-export async function validateWorkflow(path: string): Promise<void> {
-  await loadWorkflow(path);
+export async function validateWorkflow(path: string, registry: TriggerRegistry = createDefaultTriggerRegistry()): Promise<void> {
+  await loadWorkflow(path, registry);
 }
 
 /** Validate, parse, and check semantics. Comment markers stay out of step content. */
-export async function loadWorkflow(path: string): Promise<Workflow> {
+export async function loadWorkflow(path: string, registry: TriggerRegistry = createDefaultTriggerRegistry()): Promise<Workflow> {
   const document = await openValidatedDocument(path);
   try {
-    const workflow = parseWorkflow(document.root);
+    const workflow = parseWorkflow(document.root, registry);
     validateWorkflowSemantics(workflow);
-    validateWorkflowTriggers(workflow);
+    validateWorkflowTriggers(workflow, registry);
     validateWorkflowContracts(workflow);
     return workflow;
   } finally {

@@ -57,7 +57,11 @@ export async function activateTrigger(input: {
       event: cloned,
     };
   } catch (error) {
-    await subscription.stop();
+    try {
+      await subscription.stop();
+    } catch {
+      /* Dispose still runs after a stop failure. */
+    }
     await subscription.dispose();
     throw error;
   }
@@ -65,6 +69,12 @@ export async function activateTrigger(input: {
 
 export async function releaseTrigger(activation: TriggerActivation | undefined): Promise<void> {
   if (!activation) return;
-  await activation.subscription.stop();
+  let stopError: unknown;
+  try {
+    await activation.subscription.stop();
+  } catch (error) {
+    stopError = error;
+  }
   await activation.subscription.dispose();
+  if (stopError) throw stopError;
 }

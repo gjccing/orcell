@@ -24,6 +24,7 @@ export { ContainerExecution, ContainerInstance, ContainerLifecycle, ancestorPath
 export {
   TriggerRegistry,
   createDefaultTriggerRegistry,
+  createTestTriggerRegistry,
   cloneTriggerEvent,
 } from "../triggers/index.js";
 export type { TriggerEvent, TriggerProvider, TriggerSubscription } from "../triggers/index.js";

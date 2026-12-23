@@ -1,3 +1,5 @@
+import { cloneJsonValue } from "./json.js";
+
 /** Serializable trigger event delivered to one container instance. */
 export interface TriggerEvent {
   id: string;
@@ -38,17 +40,6 @@ export function isPlainObject(value: unknown): value is Record<string, unknown> 
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function assertJsonValue(value: unknown, label: string): void {
-  if (value === undefined) return;
-  try {
-    const encoded = JSON.stringify(value);
-    if (encoded === undefined) throw new Error(`${label} is not serializable`);
-    JSON.parse(encoded);
-  } catch {
-    throw new Error(`${label} is not serializable`);
-  }
-}
-
 export function cloneTriggerEvent(event: TriggerEvent): TriggerEvent {
   if (!event || typeof event.id !== "string" || event.id === "") {
     throw new Error("Trigger event id is required");
@@ -59,10 +50,17 @@ export function cloneTriggerEvent(event: TriggerEvent): TriggerEvent {
   if (typeof event.timestamp !== "string" || event.timestamp === "") {
     throw new Error("Trigger event timestamp is required");
   }
-  assertJsonValue(event.payload, "Trigger event payload");
+  const payload = cloneJsonValue(event.payload, "Trigger event payload");
+  let metadata: Record<string, unknown> | undefined;
   if (event.metadata !== undefined) {
     if (!isPlainObject(event.metadata)) throw new Error("Trigger event metadata must be a JSON object");
-    assertJsonValue(event.metadata, "Trigger event metadata");
+    metadata = cloneJsonValue(event.metadata, "Trigger event metadata") as Record<string, unknown>;
   }
-  return JSON.parse(JSON.stringify(event)) as TriggerEvent;
+  return {
+    id: event.id,
+    type: event.type,
+    timestamp: event.timestamp,
+    payload,
+    ...(metadata ? { metadata } : {}),
+  };
 }
