@@ -172,6 +172,21 @@
         <xs:documentation>Trigger Provider 的 JSON Object 設定。省略時為空物件。核心層檢查 JSON 與 Provider 是否存在，Provider 檢查欄位語義。</xs:documentation>
       </xs:annotation>
     </xs:attribute>
+    <xs:attribute name="runs" type="xs:string" use="optional">
+      <xs:annotation>
+        <xs:documentation>這個容器最多啟動的 Instance 數量。正整數或 unlimited。省略時，CLI 與 Immediate 為 1，持續事件來源為 unlimited。</xs:documentation>
+      </xs:annotation>
+    </xs:attribute>
+    <xs:attribute name="lifetime" type="xs:string" use="optional">
+      <xs:annotation>
+        <xs:documentation>整個容器 Activation 的存續時間，單位毫秒。省略時不限制。到期後停止新 Instance，已啟動的 Instance 會跑完。</xs:documentation>
+      </xs:annotation>
+    </xs:attribute>
+    <xs:attribute name="timeout" type="xs:string" use="optional">
+      <xs:annotation>
+        <xs:documentation>單次 Instance 的最大執行時間，單位毫秒。不含等待 Trigger Event 的時間。省略時不限制。</xs:documentation>
+      </xs:annotation>
+    </xs:attribute>
   </xs:complexType>
 
   <xs:element name="workflow">
@@ -204,6 +219,21 @@
       <xs:attribute name="trigger-config" type="xs:string" use="optional">
         <xs:annotation>
           <xs:documentation>Trigger Provider 的 JSON Object 設定。省略時為空物件。</xs:documentation>
+        </xs:annotation>
+      </xs:attribute>
+      <xs:attribute name="runs" type="xs:string" use="optional">
+        <xs:annotation>
+          <xs:documentation>根容器最多啟動的 Instance 數量。正整數或 unlimited。省略時，CLI 與 Immediate 為 1，持續事件來源為 unlimited。</xs:documentation>
+        </xs:annotation>
+      </xs:attribute>
+      <xs:attribute name="lifetime" type="xs:string" use="optional">
+        <xs:annotation>
+          <xs:documentation>根容器 Activation 的存續時間，單位毫秒。省略時不限制。</xs:documentation>
+        </xs:annotation>
+      </xs:attribute>
+      <xs:attribute name="timeout" type="xs:string" use="optional">
+        <xs:annotation>
+          <xs:documentation>根容器單次 Instance 的最大執行時間，單位毫秒。不含等待 Trigger Event 的時間。省略時不限制。</xs:documentation>
         </xs:annotation>
       </xs:attribute>
     </xs:complexType>

@@ -1,5 +1,4 @@
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { walkWorkflowContainers } from "../core/container.js";
 import type { ContainerNode, ExitNode, GotoNode, InputNode, OutputNode, Step, Workflow } from "../core/types.js";
 import { nodeKey } from "../builder/collect.js";
 import type { BuildResult } from "../builder/types.js";
@@ -20,18 +19,25 @@ interface ScheduledNode {
 }
 
 interface ContainerBoundary {
-  type: "enter" | "leave" | "seal";
+  type: "enter" | "leave" | "seal" | "wait" | "repeat" | "activate";
   path: string;
   scopes: readonly string[];
   isolated?: boolean;
   output?: OutputNode;
   trigger?: { type: string; config: Record<string, unknown> };
+  schedule?: {
+    trigger: { type: string; config: Record<string, unknown> };
+    runs: number | "unlimited";
+    lifetime?: number;
+    timeout?: number;
+    isolated?: boolean;
+  };
 }
 
 type ProgramOp = ScheduledNode | ContainerBoundary;
 
 function isBoundary(op: ProgramOp): op is ContainerBoundary {
-  return "type" in op && (op.type === "enter" || op.type === "leave" || op.type === "seal");
+  return "type" in op && (op.type === "enter" || op.type === "leave" || op.type === "seal" || op.type === "wait" || op.type === "repeat" || op.type === "activate");
 }
 
 function containerPath(scopes: readonly string[]): string {
@@ -42,48 +48,59 @@ function sameScopes(left: readonly string[], right: readonly string[]): boolean 
   return left.length === right.length && left.every((name, index) => name === right[index]);
 }
 
-function schedule(nodes: readonly ContainerNode[], scopes: readonly string[], hiddenReturn = false): ProgramOp[] {
+function schedule(
+  nodes: readonly ContainerNode[],
+  scopes: readonly string[],
+  hiddenReturn = false,
+  isolated = false,
+  output?: OutputNode,
+): ProgramOp[] {
   const inputs: ProgramOp[] = [];
   const rest: ProgramOp[] = [];
+  const parentScopes = scopes.slice(0, -1);
   for (const node of nodes) {
     if (node.type === "description") continue;
     if (node.type === "input") {
-      inputs.push({ node, scopes, hiddenReturn });
+      inputs.push({ node, scopes, hiddenReturn, ...(isolated ? { evalScopes: parentScopes } : {}) });
       continue;
     }
     if (node.type === "scope") {
       const nested = [...scopes, node.name];
       const childHidden = hiddenReturn || node.isolated;
-      const child = schedule(node.nodes, nested, childHidden);
-      rest.push({ type: "enter", path: containerPath(nested), scopes: nested, isolated: node.isolated });
-      if (node.isolated) {
-        const ownInputs: ProgramOp[] = [];
-        const childRest: ProgramOp[] = [];
-        for (const op of child) {
-          if (!isBoundary(op) && op.node.type === "input" && sameScopes(op.scopes, nested)) {
-            ownInputs.push({ ...op, evalScopes: scopes });
-          } else {
-            childRest.push(op);
-          }
-        }
-        rest.push(...ownInputs);
-        rest.push({ type: "seal", path: containerPath(nested), scopes: nested, isolated: true });
-        rest.push(...childRest);
-      } else {
-        rest.push(...child);
-      }
+      const path = containerPath(nested);
+      rest.push({ type: "enter", path, scopes: nested, isolated: node.isolated });
       rest.push({
-        type: "leave",
-        path: containerPath(nested),
+        type: "activate",
+        path,
         scopes: nested,
         isolated: node.isolated,
-        ...(node.output ? { output: node.output } : {}),
+        schedule: {
+          trigger: { type: node.trigger, config: node.triggerConfig },
+          runs: node.runs,
+          isolated: node.isolated,
+          ...(node.lifetime !== undefined ? { lifetime: node.lifetime } : {}),
+          ...(node.timeout !== undefined ? { timeout: node.timeout } : {}),
+        },
+      });
+      rest.push(...schedule(node.nodes, nested, childHidden, node.isolated, node.output));
+      rest.push({
+        type: "leave",
+        path,
+        scopes: nested,
+        isolated: node.isolated,
       });
       continue;
     }
     rest.push({ node, scopes, hiddenReturn });
   }
-  return [...inputs, ...rest];
+  const path = containerPath(scopes);
+  return [
+    { type: "wait", path, scopes, isolated },
+    ...inputs,
+    ...(isolated ? [{ type: "seal" as const, path, scopes, isolated: true }] : []),
+    ...rest,
+    { type: "repeat", path, scopes, isolated, ...(output ? { output } : {}) },
+  ];
 }
 
 function scheduledNodes(ops: readonly ProgramOp[]): ScheduledNode[] {
@@ -157,7 +174,7 @@ export function describeProgram(workflow: Workflow): {
   sourceMap: GeneratedProgram["sourceMap"];
   nodes: NodeCatalogEntry[];
 } {
-  const ops = schedule(workflow.root.nodes, []);
+  const ops = schedule(workflow.root.nodes, [], false, false, workflow.root.output);
   const steps = scheduledNodes(ops);
   return {
     sourceMap: ops.flatMap((entry, pc) => isBoundary(entry) ? [] : [{
@@ -182,15 +199,14 @@ export class JavaScriptProgramGenerator implements ProgramGenerator {
     version: string | null;
     identity?: string;
   }): GeneratedProgram {
-    const ops = schedule(input.workflow.root.nodes, []);
-    const triggers = new Map<string, { type: string; config: Record<string, unknown> }>();
-    walkWorkflowContainers(input.workflow, ({ container }) => {
-      triggers.set(container.identity.path, { type: container.trigger, config: container.triggerConfig });
-    });
-    for (const op of ops) {
-      if (isBoundary(op) && op.type === "enter") op.trigger = triggers.get(op.path);
-    }
+    const ops = schedule(input.workflow.root.nodes, [], false, false, input.workflow.root.output);
     const steps = scheduledNodes(ops);
+    const waitPc = new Map<string, number>();
+    const afterRepeat = new Map<string, number>();
+    ops.forEach((entry, index) => {
+      if (isBoundary(entry) && entry.type === "wait") waitPc.set(entry.path, index);
+      if (isBoundary(entry) && entry.type === "repeat") afterRepeat.set(entry.path, index + 1);
+    });
     const described = describeProgram(input.workflow);
     const targets = new Map<string, { pc: number; scopes: readonly string[] }>();
     ops.forEach((entry, index) => {
@@ -206,9 +222,23 @@ export class JavaScriptProgramGenerator implements ProgramGenerator {
       if (isBoundary(op)) {
         if (op.type === "enter") {
           cases.push(`    case ${index}: { // ${comment(`${op.type} ${op.path}`)}
-      await runtime.enterContainer(${literal(op.path)}, ${literal(Boolean(op.isolated))});
-      await runtime.startContainerTrigger(${literal(op.path)}, ${literal(op.trigger ?? { type: "immediate", config: {} })});
+      await runtime.enterContainer(${literal(op.path)}, false);
       pc = ${next};
+      break;
+    }`);
+          continue;
+        }
+        if (op.type === "activate") {
+          cases.push(`    case ${index}: { // ${comment(`${op.type} ${op.path}`)}
+      await runtime.beginActivation(${literal(op.path)}, ${literal({ path: op.path, ...op.schedule })});
+      pc = ${next};
+      break;
+    }`);
+          continue;
+        }
+        if (op.type === "wait") {
+          cases.push(`    case ${index}: { // ${comment(`${op.type} ${op.path}`)}
+      pc = await runtime.takeInstance(${literal(op.path)}, ${literal(Boolean(op.isolated))}) ? ${next} : ${afterRepeat.get(op.path) ?? next};
       break;
     }`);
           continue;
@@ -221,9 +251,16 @@ export class JavaScriptProgramGenerator implements ProgramGenerator {
     }`);
           continue;
         }
-        const outputArg = op.output ? literal({ expression: op.output.expression, scopes: op.scopes }) : "undefined";
+        if (op.type === "repeat") {
+          const outputArg = op.output ? literal({ expression: op.output.expression, scopes: op.scopes }) : "undefined";
+          cases.push(`    case ${index}: { // ${comment(`${op.type} ${op.path}`)}
+      pc = await runtime.finishInstance(${literal(op.path)}, ${outputArg}, ${literal(Boolean(op.isolated))}) ? ${waitPc.get(op.path) ?? next} : ${next};
+      break;
+    }`);
+          continue;
+        }
         cases.push(`    case ${index}: { // ${comment(`${op.type} ${op.path}`)}
-      await runtime.completeContainer(${literal(op.path)}, ${outputArg}, ${literal(Boolean(op.isolated))});
+      await runtime.leaveContainer(${literal(op.path)});
       pc = ${next};
       break;
     }`);
@@ -265,15 +302,23 @@ export class JavaScriptProgramGenerator implements ProgramGenerator {
       }
       if (node.type === "exit") {
         const boundary = node.stop === "all" ? [] : scopes;
-        const leaveTo = indexAfterScope(ops, index, boundary);
+        const path = containerPath(boundary);
+        const repeatTo = ops.findIndex((entry, entryIndex) => entryIndex > index && isBoundary(entry) && entry.type === "repeat" && entry.path === path);
+        const leaveTo = repeatTo === -1 ? indexAfterScope(ops, index, boundary) : repeatTo;
         cases.push(`    case ${index}: { // ${comment(`exit ${node.identity.path}${node.identity.source ? ` line ${node.identity.source.line}` : ""}`)}
       await runtime.runNode(${nodeMeta(node, scopes)}, async () => {
         const value = await runtime.evaluate(${literal(node.condition)}, ${literal(scopes)});
         if (value === undefined) throw new Error(${literal(`Exit condition returned undefined: ${node.condition}`)});
         const leave = Boolean(value);
         await runtime.recordExit(${literal(node.stop)}, leave, value, ${literal(scopes)});
-        pc = leave ? ${leaveTo} : ${next};
-        if (leave && ${literal(node.stop)} === "all") completed = false;
+        if (leave) runtime.requestStopInstances(${literal(path)});
+        if (leave && ${literal(node.stop)} === "all") {
+          await runtime.unwindContainers([]);
+          completed = false;
+          pc = ${ops.length};
+        } else {
+          pc = leave ? ${leaveTo} : ${next};
+        }
       });
       break;
     }`);
@@ -313,9 +358,13 @@ const payload = ${literal(payload)};
 async function run(runtime) {
   let result;
   let completed = true;
-  await runtime.startContainerTrigger("/", ${literal({
-    type: input.workflow.root.trigger,
-    config: input.workflow.root.triggerConfig,
+  await runtime.beginActivation("/", ${literal({
+    path: "/",
+    trigger: { type: input.workflow.root.trigger, config: input.workflow.root.triggerConfig },
+    runs: input.workflow.root.runs,
+    isolated: false,
+    ...(input.workflow.root.lifetime !== undefined ? { lifetime: input.workflow.root.lifetime } : {}),
+    ...(input.workflow.root.timeout !== undefined ? { timeout: input.workflow.root.timeout } : {}),
   })});
   let pc = 0;
   while (pc >= 0 && pc < ${ops.length}) {
@@ -326,7 +375,8 @@ ${cases.join("\n")}
     }
   }
   if (completed) {
-    result = await runtime.finishRootBody(result, ${input.workflow.root.output ? literal({ expression: input.workflow.root.output.expression, scopes: [] }) : "undefined"});
+    const scheduled = runtime.lastOutput("/");
+    result = scheduled !== undefined ? scheduled : await runtime.finishRootBody(result, undefined);
   }
   return result;
 }

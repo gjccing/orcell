@@ -4,7 +4,10 @@ import type { EventListener } from "../events/types.js";
 import type { EventPublisher } from "../events/publisher.js";
 import type { RunStateProjector, RunSnapshot } from "../events/projector.js";
 import type { WorkflowContext } from "./context.js";
-import { asError, isCancelled, throwIfAborted } from "./errors.js";
+import { CancelledError, asError, isCancelled, isTimeout, throwIfAborted, TimeoutError } from "./errors.js";
+import { ContainerScheduler, type ContainerSchedule } from "./scheduler.js";
+import type { Clock } from "./clock.js";
+import { systemClock } from "./clock.js";
 import type { ExpressionEvaluator } from "./executor.js";
 import { invokeStep } from "./invoke.js";
 import { runNode, type ActiveVisit, type NodeCall } from "./lifecycle.js";
@@ -43,6 +46,8 @@ export class Runtime {
   private readonly isolatedOpen: string[] = [];
   private readonly triggers: TriggerRegistry;
   private readonly activations = new Map<string, TriggerActivation>();
+  readonly scheduler: ContainerScheduler;
+  private lastRootOutput: { present: boolean; value?: unknown } = { present: false };
 
   constructor(
     readonly wf: WorkflowContext,
@@ -53,12 +58,17 @@ export class Runtime {
     private readonly projector?: RunStateProjector,
     lifecycle?: ContainerLifecycle,
     triggers?: TriggerRegistry,
+    clock: Clock = systemClock,
   ) {
     this.lifecycle = lifecycle ?? new ContainerLifecycle(events, runSignal);
     this.triggers = triggers ?? createDefaultTriggerRegistry();
+    this.scheduler = new ContainerScheduler(this.triggers, events, clock);
   }
 
   get signal(): AbortSignal | undefined {
+    const path = this.lifecycle.current?.definitionPath;
+    const timeout = path ? this.scheduler.instanceSignal(path) : undefined;
+    if (timeout?.aborted) return timeout;
     return this.lifecycle.currentSignal() ?? this.runSignal;
   }
 
@@ -176,13 +186,14 @@ export class Runtime {
 
   /** Evaluate a declared root output while the worker is still open. Commit happens after root cleanup. */
   async finishRootBody(fallback: unknown, output?: OutputCall): Promise<unknown> {
+    if (this.lastRootOutput.present) return this.lastRootOutput.value;
     if (!output) return fallback;
     const execution = this.lifecycle.current;
     if (!execution || execution.definitionPath !== "/") {
       throw new Error("Root output requires the root container");
     }
     const instance = execution.currentInstance;
-    if (!instance) throw new Error("Root container has no running instance");
+    if (!instance || instance.state === "closed") return fallback;
     const value = await this.evaluateContainerOutput(execution, instance, output);
     return value;
   }
@@ -209,7 +220,108 @@ export class Runtime {
     await this.syncContainers(scopes);
   }
 
+  async beginActivation(path: string, schedule: ContainerSchedule): Promise<void> {
+    const execution = this.lifecycle.current;
+    if (!execution || execution.definitionPath !== path) {
+      throw new Error(`Cannot activate '${path}' because the current container is '${execution?.definitionPath ?? "none"}'`);
+    }
+    const signal = execution.signal;
+    await this.scheduler.begin({ ...schedule, path }, { args: this.wf.args(), signal });
+    execution.own({
+      name: `scheduler:${path}`,
+      close: async () => {
+        const current = this.scheduler.get(path)?.currentEvent;
+        await this.scheduler.close(path);
+        if (current && this.wf.trigger()?.id === current.id) this.wf.unbindTrigger();
+      },
+    });
+  }
+
+  async takeInstance(path: string, isolated = false): Promise<boolean> {
+    const execution = this.lifecycle.current;
+    if (!execution || execution.definitionPath !== path) {
+      throw new Error(`Cannot take an instance of '${path}'`);
+    }
+    const signal = execution.signal;
+    const event = await this.scheduler.takeInstance(path, signal);
+    if (!event) return false;
+    if (!execution.currentInstance || execution.currentInstance.state === "closed") {
+      await execution.startInstance();
+    }
+    this.wf.bindTrigger(event);
+    if (isolated) {
+      this.wf.enterIsolation(path === "/" ? [] : path.slice(1).split("/"));
+      this.isolatedOpen.push(path);
+    }
+    const timeout = this.scheduler.instanceSignal(path);
+    const instance = execution.currentInstance;
+    if (timeout && instance) {
+      const onTimeout = () => instance.cancel(timeout.reason);
+      if (timeout.aborted) onTimeout();
+      else timeout.addEventListener("abort", onTimeout);
+      instance.own({
+        name: `instance-timeout:${path}`,
+        close: () => timeout.removeEventListener("abort", onTimeout),
+      });
+    }
+    return true;
+  }
+
+  async finishInstance(path: string, output?: OutputCall, isolated = false): Promise<boolean> {
+    const execution = this.lifecycle.current;
+    if (!execution || execution.definitionPath !== path) {
+      throw new Error(`Cannot finish instance of '${path}'`);
+    }
+    const instance = execution.currentInstance;
+    if (!instance) throw new Error(`Container '${path}' has no running instance`);
+    const timeoutSignal = this.scheduler.instanceSignal(path);
+    try {
+      if (timeoutSignal?.aborted && isTimeout(timeoutSignal.reason)) {
+        throw timeoutSignal.reason instanceof Error ? timeoutSignal.reason : new TimeoutError();
+      }
+      if (output) await this.evaluateContainerOutput(execution, instance, output);
+      const pending = this.pendingOutputs.get(instance.instanceId);
+      await execution.completeInstance("succeeded");
+      const committed = instance.outcome === "succeeded" && !instance.signal.aborted && !this.runSignal?.aborted;
+      if (isolated) {
+        this.wf.leaveIsolation(path === "/" ? [] : path.slice(1).split("/"));
+        this.isolatedOpen.pop();
+      }
+      await this.commitPendingOutput(instance.instanceId, committed, isolated);
+      if (!committed) throw new CancelledError();
+      if (committed && path === "/") {
+        this.lastRootOutput = pending ? { present: true, value: pending.value } : this.lastRootOutput;
+      } else if (committed && pending) {
+        this.scheduler.recordSuccess(path, pending.value, true);
+      }
+      this.wf.unbindTrigger();
+      return await this.scheduler.finishInstance(path, "succeeded");
+    } catch (error) {
+      this.pendingOutputs.delete(instance.instanceId);
+      const outcome = isTimeout(error) || isTimeout(timeoutSignal?.reason) ? "timed-out" : outcomeFromError(error, instance.signal);
+      await execution.completeInstance(outcome, error instanceof Error ? error.message : String(error));
+      if (isolated && this.isolatedOpen.at(-1) === path) {
+        this.wf.leaveIsolation(path === "/" ? [] : path.slice(1).split("/"));
+        this.isolatedOpen.pop();
+      }
+      if (this.wf.trigger()) this.wf.unbindTrigger();
+      await this.scheduler.finishInstance(path, outcome);
+      throw error;
+    }
+  }
+
+  requestStopInstances(path: string): void {
+    this.scheduler.requestStop(path);
+  }
+
+  lastOutput(path: string): unknown {
+    if (path === "/") return this.lastRootOutput.present ? this.lastRootOutput.value : undefined;
+    const activation = this.scheduler.get(path);
+    return activation?.lastSuccessfulOutput.present ? activation.lastSuccessfulOutput.value : undefined;
+  }
+
   async finishContainers(outcome: ExecutionOutcome = "succeeded", message?: string): Promise<CleanupResult> {
+    await this.scheduler.closeAll();
     const result = await this.lifecycle.finish(outcome, message);
     this.reconcileIsolation();
     return result;
@@ -235,12 +347,12 @@ export class Runtime {
   }
 
   invokeStep(step: Step): Promise<unknown> {
-    throwIfAborted(this.signal);
+    this.throwIfInstanceStopped();
     return invokeStep(step, this);
   }
 
   evaluate(expression: string, scopes: readonly string[] = []): Promise<unknown> {
-    throwIfAborted(this.signal);
+    this.throwIfInstanceStopped();
     return this.expressions.evaluate(expression, this.wf, scopes, {
       nodeId: this.current?.nodeId,
       visitId: this.current?.visitId,
@@ -264,6 +376,15 @@ export class Runtime {
       visitId: this.current?.visitId,
       payload: { scope: loggedScope(scopes), target, jump, value },
     });
+  }
+
+  private throwIfInstanceStopped(): void {
+    const path = this.lifecycle.current?.definitionPath;
+    const timeout = path ? this.scheduler.instanceSignal(path) : undefined;
+    if (timeout?.aborted) {
+      throw timeout.reason instanceof Error ? timeout.reason : new TimeoutError();
+    }
+    throwIfAborted(this.signal);
   }
 
   private async evaluateContainerOutput(

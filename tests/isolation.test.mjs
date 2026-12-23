@@ -371,7 +371,7 @@ test('isolated programs change identity, run directly, and reuse the environment
   });
   assert.notEqual(isolatedProgram.identity, openProgram.identity);
   assert.match(isolatedProgram.source, /runtime\.sealIsolation/);
-  assert.match(isolatedProgram.source, /enterContainer\("\/box", true\)/);
+  assert.match(isolatedProgram.source, /takeInstance\("\/box", true\)/);
 
   const built = invoke(['build', first.file], first.dir);
   assert.equal(built.status, 0, built.stderr);
@@ -391,5 +391,5 @@ test('isolated programs change identity, run directly, and reuse the environment
   assert.equal(run2.status, 0, run2.stderr);
   assert.deepEqual(await readdir(join(again.dir, '.workflow', 'environments')), envs);
   const product = await buildWorkflowFile(again.file);
-  assert.equal(product.runtimeAbi, '9');
+  assert.equal(product.runtimeAbi, '10');
 });

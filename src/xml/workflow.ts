@@ -18,7 +18,7 @@ import type {
   Workflow,
 } from "../core/types.js";
 import { openValidatedDocument } from "./schema.js";
-import { defaultTriggerType } from "../triggers/defaults.js";
+import { createDefaultTriggerRegistry, defaultTriggerType } from "../triggers/defaults.js";
 import { validateWorkflowTriggers } from "../triggers/validate.js";
 
 function textWithoutAnnotations(element: XmlElement): string {
@@ -87,6 +87,54 @@ function parseTrigger(element: XmlElement, root: boolean): { trigger: string; tr
     ? {}
     : parseJsonObject(raw, `<${element.name}> @trigger-config`);
   return { trigger, triggerConfig };
+}
+
+function parseRuns(element: XmlElement, trigger: string): number | "unlimited" {
+  const raw = optional(element, "runs");
+  if (raw === undefined) {
+    return createDefaultTriggerRegistry().resolve(trigger).continuous ? "unlimited" : 1;
+  }
+  const text = raw.trim();
+  if (text === "unlimited") return "unlimited";
+  if (!/^[0-9]+$/.test(text)) {
+    throw new Error(`<${element.name}> @runs must be a positive integer or unlimited`);
+  }
+  const value = Number(text);
+  if (!Number.isSafeInteger(value) || value < 1) {
+    throw new Error(`<${element.name}> @runs must be a positive integer or unlimited`);
+  }
+  return value;
+}
+
+function parseLifetime(element: XmlElement): number | undefined {
+  const raw = optional(element, "lifetime")?.trim();
+  if (raw === undefined) return undefined;
+  if (!/^[0-9]+$/.test(raw)) {
+    throw new Error(`<${element.name}> @lifetime must be an integer from 1 through ${MAX_TIMEOUT_MS}`);
+  }
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < 1 || value > MAX_TIMEOUT_MS) {
+    throw new Error(`<${element.name}> @lifetime must be an integer from 1 through ${MAX_TIMEOUT_MS}`);
+  }
+  return value;
+}
+
+function parseSchedule(element: XmlElement, root: boolean): {
+  trigger: string;
+  triggerConfig: Record<string, unknown>;
+  runs: number | "unlimited";
+  lifetime?: number;
+  timeout?: number;
+} {
+  const trigger = parseTrigger(element, root);
+  const timeout = timeoutMilliseconds(element);
+  const lifetime = parseLifetime(element);
+  return {
+    ...trigger,
+    runs: parseRuns(element, trigger.trigger),
+    ...(lifetime !== undefined ? { lifetime } : {}),
+    ...(timeout !== undefined ? { timeout } : {}),
+  };
 }
 
 function parseJsonObject(raw: string, label: string): Record<string, unknown> {
@@ -203,15 +251,18 @@ function parseNodes(root: XmlElement, scopes: readonly string[]): { nodes: Conta
     if (node.name === "scope") {
       const name = required(node, "name");
       const nestedContent = parseNodes(node, [...scopes, name]);
-      const nestedTrigger = parseTrigger(node, false);
+      const nestedSchedule = parseSchedule(node, false);
       const nested: NestedContainer = {
         type: "scope",
         identity: identity(scopes, index, node, name),
         name,
         mode: "sequential",
         isolated: flag(node, "isolated"),
-        trigger: nestedTrigger.trigger,
-        triggerConfig: nestedTrigger.triggerConfig,
+        trigger: nestedSchedule.trigger,
+        triggerConfig: nestedSchedule.triggerConfig,
+        runs: nestedSchedule.runs,
+        ...(nestedSchedule.lifetime !== undefined ? { lifetime: nestedSchedule.lifetime } : {}),
+        ...(nestedSchedule.timeout !== undefined ? { timeout: nestedSchedule.timeout } : {}),
         nodes: nestedContent.nodes,
         ...(nestedContent.output ? { output: nestedContent.output } : {}),
       };
@@ -275,7 +326,7 @@ function parseEnvironment(root: XmlElement): EnvironmentConfiguration {
 /** Map a validated XML document onto the hierarchical workflow model. Document order is preserved. */
 export function parseWorkflow(root: XmlElement): Workflow {
   const content = parseNodes(root, []);
-  const trigger = parseTrigger(root, true);
+  const schedule = parseSchedule(root, true);
   return {
     environment: parseEnvironment(root),
     root: {
@@ -287,8 +338,11 @@ export function parseWorkflow(root: XmlElement): Workflow {
         ...(sourceOf(root) ? { source: sourceOf(root) } : {}),
       },
       mode: "sequential",
-      trigger: trigger.trigger,
-      triggerConfig: trigger.triggerConfig,
+      trigger: schedule.trigger,
+      triggerConfig: schedule.triggerConfig,
+      runs: schedule.runs,
+      ...(schedule.lifetime !== undefined ? { lifetime: schedule.lifetime } : {}),
+      ...(schedule.timeout !== undefined ? { timeout: schedule.timeout } : {}),
       nodes: content.nodes,
       ...(content.output ? { output: content.output } : {}),
     },

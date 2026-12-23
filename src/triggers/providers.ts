@@ -42,6 +42,21 @@ class OnceSubscription extends BaseTriggerSubscription {
   }
 }
 
+class RepeatSubscription extends BaseTriggerSubscription {
+  constructor(
+    ownerSignal: AbortSignal,
+    private readonly type: string,
+    private readonly payload: unknown,
+  ) {
+    super(ownerSignal);
+  }
+
+  protected async pull(): Promise<ReturnType<typeof newTriggerEvent> | undefined> {
+    if (!this.accepting) return undefined;
+    return this.clone(newTriggerEvent(this.type, this.payload));
+  }
+}
+
 class WaitingSubscription extends BaseTriggerSubscription {
   private readonly queue: unknown[] = [];
   private waiter: ((value: unknown | undefined) => void) | undefined;
@@ -111,7 +126,7 @@ export const cliTrigger: TriggerProvider = {
   },
   async open(input: TriggerOpenInput): Promise<TriggerSubscription> {
     throwIfAborted(input.signal);
-    return new OnceSubscription(input.signal, "cli", { args: [...input.args] });
+    return new RepeatSubscription(input.signal, "cli", { args: [...input.args] });
   },
 };
 
@@ -123,7 +138,7 @@ export const immediateTrigger: TriggerProvider = {
   },
   async open(input: TriggerOpenInput): Promise<TriggerSubscription> {
     throwIfAborted(input.signal);
-    return new OnceSubscription(input.signal, "immediate", { path: input.definitionPath });
+    return new RepeatSubscription(input.signal, "immediate", { path: input.definitionPath });
   },
 };
 

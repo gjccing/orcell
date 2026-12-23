@@ -142,7 +142,23 @@ export type ExecutionEvent =
   | Envelope<"trigger-initialized", { definitionPath: string; trigger: string }>
   | Envelope<"trigger-waiting", { definitionPath: string; trigger: string }>
   | Envelope<"trigger-event", { definitionPath: string; trigger: string; eventId: string; timestamp: string }>
-  | Envelope<"trigger-end", { definitionPath: string; trigger: string }>;
+  | Envelope<"trigger-end", { definitionPath: string; trigger: string }>
+  | Envelope<"container-activation-start", {
+    definitionPath: string;
+    trigger: string;
+    runs: number | "unlimited";
+    lifetime?: number;
+    timeout?: number;
+  }>
+  | Envelope<"container-activation-end", {
+    definitionPath: string;
+    runsUsed: number;
+    state: string;
+    reason?: string;
+  }>
+  | Envelope<"container-runs-exhausted", { definitionPath: string; runsUsed: number }>
+  | Envelope<"container-lifetime-expired", { definitionPath: string }>
+  | Envelope<"container-draining", { definitionPath: string; reason: string }>;
 
 export type EventType = ExecutionEvent["type"];
 export type EventPayload<T extends EventType> = Extract<ExecutionEvent, { type: T }>["payload"];

@@ -122,6 +122,8 @@ test('cli and immediate providers emit one serializable event', async () => {
   const cliEvent = await cliSub.next();
   assert.equal(cliEvent.type, 'cli');
   assert.deepEqual(cliEvent.payload, { args: ['x'] });
+  assert.equal((await cliSub.next()).type, 'cli');
+  await cliSub.stop();
   assert.equal(await cliSub.next(), undefined);
   await cliSub.dispose();
 

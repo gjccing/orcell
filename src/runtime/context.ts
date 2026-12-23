@@ -77,8 +77,15 @@ export class WorkflowContext {
 
   enterIsolation(scopes: readonly string[]): void {
     if (this.importing) throw new Error("Cannot enter an isolation boundary while importing inputs");
+    this.clearScopeState(scopes);
     this.frames.push({ inputs: {}, returns: {}, isolation: [...scopes] });
     this.importing = true;
+  }
+
+  private clearScopeState(scopes: readonly string[]): void {
+    const node = current(this.root, scopes);
+    node.state = {};
+    node.children.clear();
   }
 
   sealIsolation(): void {

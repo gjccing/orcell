@@ -62,7 +62,11 @@ function startAttemptDeadline(step: Step, runSignal?: AbortSignal): AttemptDeadl
 function attemptFailure(error: unknown, host: InvocationHost, deadline: AttemptDeadline): Error {
   const failure = asError(error);
   if (failure instanceof ExecutorError && !failure.retryable) return failure;
-  if (host.signal?.aborted) return new CancelledError();
+  if (host.signal?.aborted) {
+    return isTimeout(host.signal.reason)
+      ? (host.signal.reason instanceof Error ? host.signal.reason : new TimeoutError())
+      : new CancelledError();
+  }
   if (deadline.timedOut() || isTimeout(error)) {
     return error instanceof TimeoutError
       ? error
@@ -168,7 +172,11 @@ export async function invokeStep(step: Step, host: InvocationHost): Promise<unkn
       } catch (error) {
         lastError = asError(error);
         await endAttempt(host, context, step.name, "failed", lastError.message);
-        if (host.signal?.aborted) throw new CancelledError();
+        if (host.signal?.aborted) {
+          throw isTimeout(host.signal.reason)
+            ? (host.signal.reason instanceof Error ? host.signal.reason : new TimeoutError())
+            : new CancelledError();
+        }
         if (deadline.timedOut()) throw new TimeoutError(`Step '${step.name}' timed out after ${deadline.timeoutMs}ms`);
         if (attempt === attempts) break;
         await reportRetry(executor, step, host.events, attempt, lastError, context);

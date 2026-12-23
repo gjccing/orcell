@@ -123,6 +123,12 @@ export interface ContainerDefinition {
   trigger: string;
   /** Provider-specific JSON object. Empty when omitted. */
   triggerConfig: Record<string, unknown>;
+  /** Maximum instances this container may start. `unlimited` has no numeric cap. */
+  runs: number | "unlimited";
+  /** Whole-activation lifetime in milliseconds. Omitted means unlimited. */
+  lifetime?: number;
+  /** Per-instance timeout in milliseconds. Omitted means unlimited. */
+  timeout?: number;
 }
 
 /** Nested container. XML `<scope name>` maps here. The name is one path segment. */

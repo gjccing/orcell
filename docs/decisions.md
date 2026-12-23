@@ -15,5 +15,7 @@ These decisions are not fully recoverable from a single source file.
 - Generator version 9 and runtime ABI 8 reject older generated programs that still jump into a nested container or skip container unwinding.
 - Phase 2.6 adds container `trigger` and `trigger-config`. Workflow defaults to `cli`. Nested containers default to `immediate`. Trigger providers emit serializable events. Build does not open a provider. Runtime opens a provider after the container instance starts and binds the first event to that instance.
 - Generator version 10 and runtime ABI 9 reject older generated programs that do not start container triggers.
-- Concurrency, container timeout, sandboxing, and cross-run persistence are deferred.
+- Phase 2.7 adds container `runs`, `lifetime`, and `timeout`. A scheduler starts at most one instance at a time, consumes one run when an instance starts, and treats lifetime expiry as a normal drain. Instance timeout is a timeout failure and is distinct from lifetime.
+- Generator version 11 and runtime ABI 10 reject older generated programs that do not schedule container instances.
+- Concurrency, sandboxing, and cross-run persistence are deferred.
 - A CLI `SIGKILL` can still leave a detached process group. That remains technical debt.

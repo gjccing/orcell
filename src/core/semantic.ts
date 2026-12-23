@@ -76,6 +76,15 @@ function validateContainer(container: Container, state: WalkState): void {
   if (container.triggerConfig === null || typeof container.triggerConfig !== "object" || Array.isArray(container.triggerConfig)) {
     throw new Error(`Container '${container.identity.path}' trigger-config must be a JSON object`);
   }
+  if (container.runs !== "unlimited" && (!Number.isSafeInteger(container.runs) || container.runs < 1)) {
+    throw new Error(`Container '${container.identity.path}' runs must be a positive integer or unlimited`);
+  }
+  if (container.lifetime !== undefined && (!Number.isSafeInteger(container.lifetime) || container.lifetime < 1)) {
+    throw new Error(`Container '${container.identity.path}' lifetime must be a positive integer`);
+  }
+  if (container.timeout !== undefined && (!Number.isSafeInteger(container.timeout) || container.timeout < 1)) {
+    throw new Error(`Container '${container.identity.path}' timeout must be a positive integer`);
+  }
   if (container.output) assertOutput(container, container.output);
   for (const node of container.nodes) {
     if (node.type === "description") continue;

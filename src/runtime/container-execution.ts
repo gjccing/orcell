@@ -306,6 +306,12 @@ export class ContainerExecution {
     return instance;
   }
 
+  async completeInstance(outcome: ExecutionOutcome, message?: string): Promise<void> {
+    const instance = this.currentInstance;
+    if (!instance || instance.state === "closed") return;
+    await instance.close(outcome, message);
+  }
+
   cancel(): void {
     if (!this.controller.signal.aborted) this.controller.abort(new CancelledError());
     this.currentInstance?.cancel();
