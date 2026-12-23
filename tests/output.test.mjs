@@ -369,7 +369,9 @@ test('cancellation after output evaluation and cleanup failure do not commit the
     evaluate: async () => 7,
   });
   await runtime.openRoot();
+  await runtime.startInstance();
   await runtime.enterContainer('/box');
+  await runtime.startInstance();
   runtime.lifecycle.current.own({
     name: 'box-temp',
     close: async () => { throw new Error('box cleanup failed'); },
@@ -391,7 +393,9 @@ test('the same instance evaluates output once and a later parent step can read t
     },
   });
   await runtime.openRoot();
+  await runtime.startInstance();
   await runtime.enterContainer('/box');
+  await runtime.startInstance();
   await runtime.completeContainer('/box', { expression: '4', scopes: ['box'] });
   assert.equal(evaluations, 1);
   assert.equal(wf.getReturn('/box'), 4);

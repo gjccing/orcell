@@ -597,6 +597,85 @@ test('strict JSON validation rejects silent coercion and preserves valid data', 
   assert.throws(() => cloneTriggerEvent({ ...base, payload: new Map() }), /non-plain/);
 });
 
+test('JSON clone preserves reserved keys and rejects non-JSON structures', async () => {
+  const { cloneJsonValue } = await import('../dist/triggers/json.js');
+  const proto = JSON.parse('{"__proto__":123,"a":1}');
+  const clonedProto = cloneJsonValue(proto, 'payload');
+  assert.equal(Object.hasOwn(clonedProto, '__proto__'), true);
+  assert.equal(clonedProto.__proto__, 123);
+  assert.equal(Object.getPrototypeOf(clonedProto), Object.prototype);
+  const nested = cloneJsonValue(JSON.parse('{"outer":{"__proto__":{"k":1},"constructor":2,"prototype":3}}'), 'payload');
+  assert.equal(Object.hasOwn(nested.outer, '__proto__'), true);
+  assert.deepEqual(nested.outer.__proto__, { k: 1 });
+  assert.equal(nested.outer.constructor, 2);
+  assert.equal(nested.outer.prototype, 3);
+  const reserved = cloneJsonValue({ constructor: 1, prototype: 2 }, 'payload');
+  assert.equal(reserved.constructor, 1);
+  assert.equal(reserved.prototype, 2);
+  const metadata = cloneTriggerEvent({
+    id: 'e1',
+    type: 'mock',
+    timestamp: '2026-01-01T00:00:00.000Z',
+    payload: JSON.parse('{"__proto__":9}'),
+    metadata: JSON.parse('{"__proto__":8,"constructor":7}'),
+  });
+  assert.equal(Object.hasOwn(metadata.payload, '__proto__'), true);
+  assert.equal(metadata.metadata.__proto__, 8);
+  assert.equal(metadata.metadata.constructor, 7);
+  let getterCalled = false;
+  const accessor = {};
+  Object.defineProperty(accessor, 'secret', { enumerable: true, get() { getterCalled = true; return 1; } });
+  assert.throws(() => cloneJsonValue(accessor, 'payload'), /accessor/);
+  assert.equal(getterCalled, false);
+  const symbolKeyed = { a: 1 };
+  symbolKeyed[Symbol('hidden')] = 2;
+  assert.throws(() => cloneJsonValue(symbolKeyed, 'payload'), /symbol/);
+  const extra = [1];
+  extra.extra = 2;
+  assert.throws(() => cloneJsonValue(extra, 'payload'), /extra array/);
+  const roundTrip = cloneJsonValue(JSON.parse('{"a":1,"nested":{"b":[true,null]}}'), 'payload');
+  assert.deepEqual(roundTrip, { a: 1, nested: { b: [true, null] } });
+  const worker = JSON.parse(JSON.stringify({ trigger: metadata }));
+  assert.equal(Object.hasOwn(worker.trigger.payload, '__proto__'), true);
+  assert.equal(worker.trigger.payload.__proto__, 9);
+});
+
+test('nested container entry requires a running parent instance', async () => {
+  const { session, events } = runtime();
+  await session.openRoot();
+  assert.equal(session.lifecycle.current.currentInstance, undefined);
+  await assert.rejects(() => session.enterContainer('/box'), /no running instance|running parent instance/);
+  assert.equal(session.lifecycle.current.definitionPath, '/');
+  assert.equal(session.lifecycle.retainedInstanceCount(), 0);
+  await session.startInstance();
+  await session.enterContainer('/box');
+  await assert.rejects(() => session.completeContainer('/box'), /no running instance/);
+  await session.startInstance();
+  await session.completeContainer('/box');
+  await session.finishContainers('succeeded');
+  await events.close();
+});
+
+test('zero-event containers finish without creating an instance or output', async () => {
+  const registry = createTestTriggerRegistry();
+  const { session, events } = runtime({ triggers: registry });
+  const seen = [];
+  events.subscribe((event) => { seen.push(event); });
+  await session.openRoot();
+  await session.beginActivation('/', {
+    path: '/',
+    trigger: { type: 'finite', config: { events: [] } },
+    runs: 3,
+  });
+  assert.equal(await session.takeInstance('/', false), false);
+  assert.equal(session.lifecycle.current.currentInstance, undefined);
+  assert.equal(session.scheduler.get('/')?.runsUsed, 0);
+  await session.finishContainers('succeeded');
+  assert.equal(seen.filter((event) => event.type === 'container-instance-start').length, 0);
+  assert.equal(seen.filter((event) => event.type === 'container-return').length, 0);
+  await events.close();
+});
+
 test('official CLI rejects test-only providers', async () => {
   const { file } = await writeWorkflow('mock.xml', `<workflow trigger="mock"><step name="n" executor="code">export default () => 1</step></workflow>`);
   await assert.rejects(() => validateWorkflow(file), /Unknown trigger provider/);

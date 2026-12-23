@@ -112,10 +112,18 @@ export class Runtime {
     await this.lifecycle.openRoot();
   }
 
+  /** Explicit instance creation for non-scheduled callers. Scheduled containers admit instances through the scheduler. */
+  async startInstance(): Promise<void> {
+    const execution = this.lifecycle.current;
+    if (!execution) throw new Error("Cannot start an instance before a container execution is open");
+    if (execution.currentInstance && execution.currentInstance.state !== "closed") return;
+    await execution.startInstance();
+  }
+
   async enterContainer(path: string, isolated = false): Promise<void> {
     const parent = this.lifecycle.current;
-    if (parent && (!parent.currentInstance || parent.currentInstance.state === "closed")) {
-      await parent.startInstance();
+    if (path !== "/" && parent && (!parent.currentInstance || parent.currentInstance.state !== "running")) {
+      throw new Error(`Cannot enter '${path}' because parent '${parent.definitionPath}' has no running instance`);
     }
     await this.lifecycle.sync(path === "/" ? [] : path.slice(1).split("/"));
     if (isolated) {
@@ -177,11 +185,10 @@ export class Runtime {
       await this.leaveContainer(path);
       return;
     }
-    if (!execution.currentInstance || execution.currentInstance.state === "closed") {
-      await execution.startInstance();
-    }
     const instance = execution.currentInstance;
-    if (!instance) throw new Error(`Container '${path}' has no running instance`);
+    if (!instance || instance.state === "closed") {
+      throw new Error(`Container '${path}' has no running instance`);
+    }
     if (output) await this.evaluateContainerOutput(execution, instance, output);
     try {
       await this.lifecycle.leave(path);

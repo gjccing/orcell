@@ -176,6 +176,7 @@ test('cleanup failure blocks a goto unwind', async () => {
   const events = new EventPublisher('goto-cleanup');
   const runtime = new Runtime(new WorkflowContext([]), events, new ExecutorRegistry(), { evaluate: async () => true });
   await runtime.openRoot();
+  await runtime.startInstance();
   await runtime.enterContainer('/box');
   runtime.lifecycle.current.own({ name: 'box-temp', close: async () => { throw new Error('box cleanup failed'); } });
   await assert.rejects(() => runtime.unwindContainers([]), /cleanup failed|box cleanup failed/);
@@ -243,6 +244,7 @@ test('cancellation during unwinding keeps a cancelled outcome', async () => {
   const controller = new AbortController();
   const runtime = new Runtime(new WorkflowContext([]), events, new ExecutorRegistry(), { evaluate: async () => true }, controller.signal);
   await runtime.openRoot();
+  await runtime.startInstance();
   await runtime.enterContainer('/box');
   runtime.lifecycle.current.own({
     name: 'slow',

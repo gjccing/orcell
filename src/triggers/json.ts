@@ -8,6 +8,24 @@ function isPlainJsonObject(value: object): boolean {
   return PLAIN_PROTOTYPES.has(Object.getPrototypeOf(value));
 }
 
+function defineOwn(target: object, key: string, value: unknown): void {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
+function assertJsonProperty(value: object, key: string | symbol, label: string): PropertyDescriptor {
+  if (typeof key === "symbol") reject(label, "contains a symbol-keyed property");
+  const descriptor = Object.getOwnPropertyDescriptor(value, key);
+  if (!descriptor) reject(label, `is missing property '${key}'`);
+  if (descriptor.get || descriptor.set) reject(label, "contains an accessor property");
+  if (!descriptor.enumerable) reject(label, "contains a non-enumerable property");
+  return descriptor;
+}
+
 /** Clone a JSON value without coercion. Rejects functions, cycles, and non-JSON types. */
 export function cloneJsonValue(value: unknown, label: string, seen: WeakSet<object> = new WeakSet()): unknown {
   if (value === null) return null;
@@ -35,11 +53,22 @@ export function cloneJsonValue(value: unknown, label: string, seen: WeakSet<obje
   if (seen.has(value)) reject(label, "contains a circular reference");
   seen.add(value);
 
+  if (Object.getOwnPropertySymbols(value).length > 0) reject(label, "contains a symbol-keyed property");
+
   if (Array.isArray(value)) {
     const cloned: unknown[] = [];
+    const names = Object.getOwnPropertyNames(value);
+    for (const name of names) {
+      if (name === "length") continue;
+      const index = Number(name);
+      if (!Number.isInteger(index) || index < 0 || index >= value.length || String(index) !== name) {
+        reject(label, "contains an extra array property");
+      }
+    }
     for (let index = 0; index < value.length; index += 1) {
       if (!Object.hasOwn(value, index)) reject(label, "contains a sparse array");
-      cloned.push(cloneJsonValue(value[index], label, seen));
+      const descriptor = assertJsonProperty(value, String(index), label);
+      cloned.push(cloneJsonValue(descriptor.value, label, seen));
     }
     seen.delete(value);
     return cloned;
@@ -47,10 +76,10 @@ export function cloneJsonValue(value: unknown, label: string, seen: WeakSet<obje
 
   if (!isPlainJsonObject(value)) reject(label, "contains a non-plain object");
   const cloned: Record<string, unknown> = {};
-  for (const key of Object.keys(value)) {
-    const item = (value as Record<string, unknown>)[key];
-    if (item === undefined) reject(label, "contains undefined");
-    cloned[key] = cloneJsonValue(item, label, seen);
+  for (const key of Object.getOwnPropertyNames(value)) {
+    const descriptor = assertJsonProperty(value, key, label);
+    if (descriptor.value === undefined) reject(label, "contains undefined");
+    defineOwn(cloned, key, cloneJsonValue(descriptor.value, label, seen));
   }
   seen.delete(value);
   return cloned;
