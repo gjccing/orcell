@@ -51,6 +51,8 @@ function executionNodes(nodes: readonly ContainerNode[]): unknown[] {
         runs: node.runs,
         lifetime: node.lifetime ?? null,
         timeout: node.timeout ?? null,
+        mode: node.mode,
+        join: node.join ?? null,
       });
       continue;
     }
@@ -98,6 +100,8 @@ export function programIdentity(input: {
       runs: input.workflow.root.runs,
       lifetime: input.workflow.root.lifetime ?? null,
       timeout: input.workflow.root.timeout ?? null,
+      mode: input.workflow.root.mode,
+      join: input.workflow.root.join ?? null,
     },
     artifacts: input.build.artifacts.map((artifact) => ({
       id: artifact.id,

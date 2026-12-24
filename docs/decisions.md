@@ -18,5 +18,7 @@ These decisions are not fully recoverable from a single source file.
 - Phase 2.7 adds container `runs`, `lifetime`, and `timeout`. A scheduler starts at most one instance at a time, consumes one run when an instance starts, and treats lifetime expiry as a normal drain. Instance timeout is a timeout failure and is distinct from lifetime.
 - Generator version 11 and runtime ABI 10 reject older generated programs that do not schedule container instances.
 - Phase 2.8 adds a bounded Worker Manager. Sequential workflows still reuse workers. Default capacity is one worker. Each worker runs one active attempt. Invocation responses are correlated by request id. The manager does not retry a delivered step.
+- Phase 2.9 adds container `mode="sequential|parallel"` and parallel `join="all|race"`. Direct children of a parallel container run as branches with independent generated functions, context snapshots, and cancellation. Join-all merges distinct state keys in XML order and rejects conflicts. Join-race commits only the first successful branch. Goto and direct exit cannot cross a parallel boundary. Worker capacity stays independent of branch count.
+- Generator version 13 and runtime ABI 12 reject older generated programs that do not emit parallel branch functions.
 - Concurrency, sandboxing, and cross-run persistence are deferred.
 - A CLI `SIGKILL` can still leave a detached process group. That remains technical debt.

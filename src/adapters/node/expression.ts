@@ -37,6 +37,7 @@ export class NodeExpressionEvaluator implements ExpressionEvaluator {
         visitId: call?.visitId,
         attemptId: call?.attemptId,
         occurrence: call?.occurrence,
+        ...(call?.branchId ? { branchId: call.branchId } : {}),
       },
       timeoutMs: requireTimeoutMs(call?.timeoutMs ?? this.timeoutMs, "Expression timeout"),
     }, call?.signal ?? this.signal);

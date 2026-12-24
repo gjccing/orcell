@@ -25,6 +25,30 @@ export class TimeoutError extends ExecutorError {
   }
 }
 
+/** Concurrent writers touched the same state key. No partial commit is applied. */
+export class StateConflictError extends Error {
+  readonly key: string;
+  readonly branches: readonly string[];
+
+  constructor(key: string, branches: readonly string[]) {
+    super(`State conflict on '${key}' between branches ${branches.join(", ")}`);
+    this.name = "StateConflictError";
+    this.key = key;
+    this.branches = [...branches];
+  }
+}
+
+/** Aggregate failure when every race branch fails. Errors follow declaration order. */
+export class AggregateBranchError extends Error {
+  readonly failures: readonly { branchId: string; message: string }[];
+
+  constructor(failures: readonly { branchId: string; message: string }[]) {
+    super(`All parallel branches failed: ${failures.map((item) => `${item.branchId}: ${item.message}`).join("; ")}`);
+    this.name = "AggregateBranchError";
+    this.failures = failures.map((item) => ({ ...item }));
+  }
+}
+
 /** An illegal runtime API call. It does not change activation outcome or admission state. */
 export class LifecycleError extends Error {
   constructor(message: string) {
@@ -47,6 +71,10 @@ export function isTimeout(error: unknown): boolean {
 
 export function isLifecycleError(error: unknown): boolean {
   return error instanceof LifecycleError || (error instanceof Error && error.name === "LifecycleError");
+}
+
+export function isStateConflict(error: unknown): boolean {
+  return error instanceof StateConflictError || (error instanceof Error && error.name === "StateConflictError");
 }
 
 export function isTimeoutReason(reason: unknown): boolean {

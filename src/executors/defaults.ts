@@ -13,6 +13,7 @@ import type { WorkflowContext } from "../runtime/context.js";
 import type { PreparedEnvironment } from "../resources/types.js";
 import { WorkerManager } from "../workers/manager.js";
 import type { WorkerManagerOptions, WorkerOutput } from "../workers/types.js";
+import { systemClock } from "../runtime/clock.js";
 import { createDefaultTriggerRegistry } from "../triggers/defaults.js";
 import type { TriggerRegistry } from "../triggers/registry.js";
 
@@ -49,11 +50,12 @@ export function createDefaultRuntime(
   signal?: AbortSignal,
   projector?: RunStateProjector,
   triggers?: TriggerRegistry,
-  workersOptions?: WorkerManagerOptions,
+  workersOptions?: WorkerManagerOptions & { maxBranches?: number },
 ): RuntimeSession {
   let workers: WorkerManager;
   const envMaxWorkers = process.env.ORCELL_MAX_WORKERS?.trim();
   const envMaxQueue = process.env.ORCELL_MAX_QUEUE?.trim();
+  const envMaxBranches = process.env.ORCELL_MAX_BRANCHES?.trim();
   workers = new WorkerManager(() => createNodeWorker(environment, (output) => {
     publishOutput(events, workers, output);
   }), events, {
@@ -68,7 +70,18 @@ export function createDefaultRuntime(
   registry.register(new LlmExecutor(expressions));
   const lifecycle = new ContainerLifecycle(events, signal);
   return {
-    runtime: new Runtime(wf, events, registry, expressions, signal, projector, lifecycle, triggers ?? createDefaultTriggerRegistry()),
+    runtime: new Runtime(
+      wf,
+      events,
+      registry,
+      expressions,
+      signal,
+      projector,
+      lifecycle,
+      triggers ?? createDefaultTriggerRegistry(),
+      systemClock,
+      workersOptions?.maxBranches ?? (envMaxBranches ? Number(envMaxBranches) : undefined),
+    ),
     workers,
   };
 }

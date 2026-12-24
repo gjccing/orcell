@@ -1,4 +1,5 @@
-import type { Step } from "../core/types.js";
+import { AsyncLocalStorage } from "node:async_hooks";
+import type { JoinMode, Step } from "../core/types.js";
 import { loggedScope } from "../events/identity.js";
 import type { EventListener } from "../events/types.js";
 import type { EventPublisher } from "../events/publisher.js";
@@ -15,6 +16,7 @@ import type { ExecutorRegistry } from "./registry.js";
 import {
   ContainerLifecycle,
   outcomeFromError,
+  runWithBranchLifecycle,
   type ContainerExecution,
   type ContainerInstance,
   type ExecutionOutcome,
@@ -23,6 +25,19 @@ import { cleanupMessage, combineCleanup, type CleanupResult } from "./resources.
 import { createDefaultTriggerRegistry } from "../triggers/defaults.js";
 import type { TriggerDeclaration } from "../triggers/types.js";
 import type { TriggerRegistry } from "../triggers/registry.js";
+import {
+  BranchBudget,
+  DEFAULT_MAX_BRANCHES,
+  allRaceFailed,
+  createBranchIdentity,
+  detectWriteConflicts,
+  firstControlError,
+  mergeWrites,
+  publishBranchEnd,
+  publishBranchStart,
+  type BranchOutcome,
+  type ParallelBranchSpec,
+} from "./parallel.js";
 
 interface PendingOutput {
   path: string;
@@ -42,21 +57,35 @@ interface InstanceBinding {
   token: symbol;
 }
 
+interface BranchFrame {
+  branchId: string;
+  branchKey: string;
+  wf: WorkflowContext;
+  current?: ActiveVisit;
+  isolatedOpen: string[];
+  controller: AbortController;
+  budgetHeld: boolean;
+}
+
+const branchStore = new AsyncLocalStorage<BranchFrame>();
+
 /** Runtime session for one run. It executes steps and expressions; it does not walk a workflow tree. */
 export class Runtime {
-  current: ActiveVisit | undefined;
   readonly lifecycle: ContainerLifecycle;
   private readonly evaluatedOutputs = new Set<string>();
   private readonly pendingOutputs = new Map<string, PendingOutput>();
-  private readonly isolatedOpen: string[] = [];
+  private readonly rootIsolatedOpen: string[] = [];
   private readonly triggers: TriggerRegistry;
   private readonly bindings = new Map<string, InstanceBinding>();
   readonly scheduler: ContainerScheduler;
   private lastRootOutput: { present: boolean; value?: unknown } = { present: false };
   private schedulerCleanup: CleanupResult = { failures: [] };
+  private readonly branchBudget: BranchBudget;
+  private rootCurrent: ActiveVisit | undefined;
+  private readonly rootWf: WorkflowContext;
 
   constructor(
-    readonly wf: WorkflowContext,
+    wf: WorkflowContext,
     readonly events: EventPublisher,
     readonly registry: ExecutorRegistry,
     readonly expressions: ExpressionEvaluator,
@@ -65,17 +94,50 @@ export class Runtime {
     lifecycle?: ContainerLifecycle,
     triggers?: TriggerRegistry,
     clock: Clock = systemClock,
+    maxBranches = DEFAULT_MAX_BRANCHES,
   ) {
+    this.rootWf = wf;
     this.lifecycle = lifecycle ?? new ContainerLifecycle(events, runSignal);
     this.triggers = triggers ?? createDefaultTriggerRegistry();
     this.scheduler = new ContainerScheduler(this.triggers, events, clock);
+    this.branchBudget = new BranchBudget(maxBranches);
+  }
+
+  get wf(): WorkflowContext {
+    return branchStore.getStore()?.wf ?? this.rootWf;
+  }
+
+  get current(): ActiveVisit | undefined {
+    return branchStore.getStore()?.current ?? this.rootCurrent;
+  }
+
+  set current(visit: ActiveVisit | undefined) {
+    const frame = branchStore.getStore();
+    if (frame) frame.current = visit;
+    else this.rootCurrent = visit;
+  }
+
+  get branchId(): string | undefined {
+    return branchStore.getStore()?.branchId;
+  }
+
+  get isolatedOpen(): string[] {
+    return branchStore.getStore()?.isolatedOpen ?? this.rootIsolatedOpen;
   }
 
   get signal(): AbortSignal | undefined {
     const path = this.lifecycle.current?.definitionPath;
     const timeout = path ? this.scheduler.instanceSignal(path) : undefined;
     if (timeout?.aborted) return timeout;
-    return this.lifecycle.currentSignal() ?? this.runSignal;
+    const branch = branchStore.getStore()?.controller.signal;
+    const base = this.lifecycle.currentSignal() ?? this.runSignal;
+    if (branch?.aborted) return branch;
+    if (branch && base) return AbortSignal.any([branch, base]);
+    return branch ?? base;
+  }
+
+  inspectBranches() {
+    return this.branchBudget.inspect();
   }
 
   subscribe(listener: EventListener): () => void {
@@ -370,6 +432,7 @@ export class Runtime {
     const combinedScheduler = combineCleanup(this.schedulerCleanup, schedulerCleanup);
     const finishOutcome = outcome === "succeeded" && combinedScheduler.failures.length > 0 ? "failed" : outcome;
     const result = await this.lifecycle.finish(finishOutcome, message);
+    this.branchBudget.close();
     this.reconcileIsolation();
     this.discardPendingOutputs();
     return combineCleanup(combinedScheduler, result);
@@ -383,9 +446,228 @@ export class Runtime {
     }
     const schedulerCleanup = await this.scheduler.closeAll({ outcome, reason });
     const result = await this.lifecycle.finish(outcome, error instanceof Error ? error.message : String(error));
+    this.branchBudget.close();
     this.reconcileIsolation();
     this.discardPendingOutputs();
     return combineCleanup(this.schedulerCleanup, schedulerCleanup, result);
+  }
+
+  /**
+   * Run the generated branch functions of one parallel container.
+   * Inputs have already been evaluated. Output runs after a successful join.
+   */
+  async runParallel(
+    path: string,
+    join: JoinMode,
+    branches: readonly ParallelBranchSpec[],
+  ): Promise<{ exitAll: boolean }> {
+    this.throwIfInstanceStopped();
+    const parentFrame = branchStore.getStore();
+    if (parentFrame?.budgetHeld) {
+      this.branchBudget.release();
+      parentFrame.budgetHeld = false;
+    }
+    const parentWf = this.wf;
+    const parentSignal = this.signal;
+    const execution = this.lifecycle.current;
+    const instance = execution?.currentInstance;
+    const outcomes: BranchOutcome[] = branches.map((branch) => ({
+      id: branch.id,
+      branchId: "",
+      ok: false,
+      cancelled: false,
+      exitAll: false,
+    }));
+    const controllers = new Map<number, AbortController>();
+    const running = new Map<number, Promise<void>>();
+    let next = 0;
+    let failFast: unknown;
+    let winner: BranchOutcome | undefined;
+    let exitAll = false;
+
+    const cancelLosers = (keep?: BranchOutcome) => {
+      for (const [index, controller] of controllers) {
+        if (keep && outcomes[index] === keep) continue;
+        if (!controller.signal.aborted) controller.abort(new CancelledError());
+      }
+    };
+
+    const launch = (index: number) => {
+      const spec = branches[index]!;
+      const task = this.executeBranch(path, spec, parentWf, parentSignal, execution, instance, outcomes[index]!, controllers, index)
+        .then(() => {
+          const outcome = outcomes[index]!;
+          if (outcome.exitAll) {
+            exitAll = true;
+            cancelLosers();
+            return;
+          }
+          if (join === "all" && !outcome.ok && failFast === undefined && !isCancelled(outcome.error)) {
+            failFast = outcome.error ?? new Error(`Branch '${outcome.id}' failed`);
+            cancelLosers();
+            return;
+          }
+          if (join === "all" && !outcome.ok && failFast === undefined && parentSignal?.aborted) {
+            failFast = outcome.error;
+            cancelLosers();
+            return;
+          }
+          if (join === "race" && outcome.ok && !winner) {
+            winner = outcome;
+            cancelLosers(outcome);
+          }
+        })
+        .finally(() => {
+          running.delete(index);
+        });
+      running.set(index, task);
+    };
+
+    try {
+      while (next < branches.length || running.size > 0) {
+        const stopStarting = Boolean(exitAll || failFast !== undefined || winner || parentSignal?.aborted);
+        while (!stopStarting && next < branches.length && running.size < this.branchBudget.maxBranches) {
+          launch(next);
+          next += 1;
+        }
+        if (running.size === 0) break;
+        await Promise.race(running.values());
+      }
+      await Promise.all(running.values());
+    } finally {
+      if (parentFrame && !parentFrame.budgetHeld) {
+        try {
+          await this.branchBudget.acquire(parentFrame.controller.signal);
+          parentFrame.budgetHeld = true;
+        } catch {
+          /* Parent cancellation is reported by the join below. */
+        }
+      }
+    }
+
+    if (parentSignal?.aborted) {
+      if (isTimeout(parentSignal.reason)) {
+        throw parentSignal.reason instanceof Error ? parentSignal.reason : new TimeoutError();
+      }
+      throw new CancelledError();
+    }
+    if (exitAll) {
+      this.requestStopInstances("/");
+      return { exitAll: true };
+    }
+    const control = firstControlError(outcomes);
+    if (join === "all") {
+      if (failFast !== undefined) throw failFast;
+      if (control && !winner) throw control;
+      const failed = outcomes.find((item) => !item.ok);
+      if (failed) throw failed.error ?? new Error(`Branch '${failed.id}' failed`);
+      const committed = outcomes.map((item) => ({ id: item.id, writes: item.context!.recordedWrites(), context: item.context! }));
+      detectWriteConflicts(committed);
+      mergeWrites(parentWf, committed);
+      return { exitAll: false };
+    }
+    if (winner?.context) {
+      parentWf.applyWrites(winner.context.recordedWrites());
+      parentWf.absorbReturns(winner.context);
+      return { exitAll: false };
+    }
+    if (control) throw control;
+    throw allRaceFailed(outcomes);
+  }
+
+  private async executeBranch(
+    path: string,
+    spec: ParallelBranchSpec,
+    parentWf: WorkflowContext,
+    parentSignal: AbortSignal | undefined,
+    execution: ContainerExecution | undefined,
+    instance: ContainerInstance | undefined,
+    outcome: BranchOutcome,
+    controllers: Map<number, AbortController>,
+    index: number,
+  ): Promise<void> {
+    const branchId = createBranchIdentity();
+    const controller = new AbortController();
+    controllers.set(index, controller);
+    const unlink = parentSignal
+      ? () => parentSignal.removeEventListener("abort", onParentAbort)
+      : undefined;
+    const onParentAbort = () => {
+      if (!controller.signal.aborted) controller.abort(parentSignal?.reason ?? new CancelledError());
+    };
+    if (parentSignal?.aborted) onParentAbort();
+    else parentSignal?.addEventListener("abort", onParentAbort, { once: true });
+    const frame: BranchFrame = {
+      branchId,
+      branchKey: spec.id,
+      wf: parentWf.fork(),
+      isolatedOpen: [...this.isolatedOpen],
+      controller,
+      budgetHeld: false,
+    };
+    outcome.branchId = branchId;
+    const stack = this.lifecycle.createBranchStack();
+    const depth = stack.length;
+    await publishBranchStart(this.events, {
+      definitionPath: path,
+      branchId,
+      branchKey: spec.id,
+      ...(execution ? { containerExecutionId: execution.executionId } : {}),
+      ...(instance ? { containerInstanceId: instance.instanceId } : {}),
+    });
+    try {
+      await this.branchBudget.acquire(controller.signal);
+      frame.budgetHeld = true;
+      await branchStore.run(frame, () => runWithBranchLifecycle({ branchId, stack }, async () => {
+        const result = await spec.run(this);
+        if (result?.exitAll) outcome.exitAll = true;
+        else {
+          outcome.ok = true;
+          outcome.context = frame.wf;
+        }
+      }));
+    } catch (error) {
+      outcome.error = error;
+      outcome.cancelled = isCancelled(error);
+      outcome.context = frame.wf;
+    } finally {
+      try {
+        await branchStore.run(frame, () => runWithBranchLifecycle({ branchId, stack }, async () => {
+          while (this.lifecycle.openPaths().length > depth) {
+            const current = this.lifecycle.current;
+            if (!current) break;
+            await this.lifecycle.leave(current.definitionPath, outcome.ok || outcome.exitAll ? "succeeded" : "failed");
+          }
+        }));
+      } catch (cleanupError) {
+        if (outcome.ok) {
+          outcome.ok = false;
+          outcome.error = cleanupError;
+        }
+      }
+      this.lifecycle.releaseBranchStack(stack);
+      if (frame.budgetHeld) {
+        this.branchBudget.release();
+        frame.budgetHeld = false;
+      }
+      unlink?.();
+      const endOutcome = outcome.exitAll || outcome.ok
+        ? "succeeded"
+        : isTimeout(outcome.error)
+          ? "timed-out"
+          : outcome.cancelled || isCancelled(outcome.error)
+            ? "cancelled"
+            : "failed";
+      await publishBranchEnd(this.events, {
+        definitionPath: path,
+        branchId,
+        branchKey: spec.id,
+        outcome: endOutcome,
+        ...(outcome.error ? { message: asError(outcome.error).message } : {}),
+        ...(execution ? { containerExecutionId: execution.executionId } : {}),
+        ...(instance ? { containerInstanceId: instance.instanceId } : {}),
+      });
+    }
   }
 
   cancelContainers(): void {
@@ -412,6 +694,7 @@ export class Runtime {
       nodeId: this.current?.nodeId,
       visitId: this.current?.visitId,
       signal: this.signal,
+      ...(this.branchId ? { branchId: this.branchId } : {}),
     });
   }
 

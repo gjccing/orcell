@@ -18,8 +18,11 @@ export interface NodeIdentity {
   source?: SourceLocation;
 }
 
-/** Current containers execute in document order. Other modes can be added later. */
-export type ExecutionMode = "sequential";
+/** Sequential containers run in document order. Parallel containers run direct children as branches. */
+export type ExecutionMode = "sequential" | "parallel";
+
+/** Join policy for a parallel container. Omitted sequential containers have no join. */
+export type JoinMode = "all" | "race";
 
 /** Open executor name. Current XML maps `code` and `llm`; other executors can add their own kind. */
 export type ExecutorKind = string;
@@ -116,6 +119,8 @@ export interface DescriptionNode {
 export interface ContainerDefinition {
   identity: NodeIdentity;
   mode: ExecutionMode;
+  /** Present when `mode` is `parallel`. Default is `all`. */
+  join?: JoinMode;
   nodes: ContainerNode[];
   /** At most one container return expression. It is not scheduled as a sequential node. */
   output?: OutputNode;

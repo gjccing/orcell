@@ -209,6 +209,22 @@ export type ExecutionEvent =
     reason: string;
     containerExecutionId?: string;
     runId?: string;
+  }>
+  | Envelope<"branch-start", {
+    definitionPath: string;
+    branchId: string;
+    branchKey: string;
+    containerExecutionId?: string;
+    containerInstanceId?: string;
+  }>
+  | Envelope<"branch-end", {
+    definitionPath: string;
+    branchId: string;
+    branchKey: string;
+    outcome: "succeeded" | "failed" | "cancelled" | "timed-out";
+    message?: string;
+    containerExecutionId?: string;
+    containerInstanceId?: string;
   }>;
 
 export type EventType = ExecutionEvent["type"];

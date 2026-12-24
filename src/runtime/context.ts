@@ -32,6 +32,20 @@ function current(root: ScopeNode, scopes: readonly string[]): ScopeNode {
   return chain(root, scopes).at(-1) ?? root;
 }
 
+function writeAddress(scopes: readonly string[], key: string): string {
+  return `${scopes.join("/")}\0${key}`;
+}
+
+function copyScope(from: ScopeNode, to: ScopeNode): void {
+  to.state = Object.fromEntries(Object.entries(from.state).map(([key, value]) => [key, cloneData(value)]));
+  to.children = new Map();
+  for (const [name, child] of from.children) {
+    const cloned = { state: {}, children: new Map() };
+    copyScope(child, cloned);
+    to.children.set(name, cloned);
+  }
+}
+
 function cloneData<T>(value: T): T {
   if (value === undefined) return value;
   return JSON.parse(JSON.stringify(value)) as T;
@@ -61,6 +75,7 @@ export class WorkflowContext {
   private readonly frames: ContextFrame[] = [{ inputs: {}, returns: {}, isolation: [] }];
   private importing = false;
   private readonly triggerEvents: Array<{ token: symbol; event: TriggerEvent }> = [];
+  private readonly writes = new Map<string, unknown>();
 
   private frame(): ContextFrame {
     return this.frames.at(-1) ?? this.frames[0]!;
@@ -114,7 +129,9 @@ export class WorkflowContext {
     if (!insideBoundary(scopes, this.frame().isolation)) {
       throw new Error(`State path is outside this isolation boundary: ${path}`);
     }
-    current(this.root, scopes).state[writableStateKey(path, scopes)] = value;
+    const key = writableStateKey(path, scopes);
+    current(this.root, scopes).state[key] = value;
+    this.writes.set(writeAddress(scopes, key), value);
   }
 
   getReturn<T = unknown>(name: string): T | undefined {
@@ -220,6 +237,46 @@ export class WorkflowContext {
       next[key] = this.frame().isolation.length > 0 ? cloneData(value) : value;
     }
     Object.assign(current(this.root, scopes).state, next);
+    for (const [key, value] of Object.entries(next)) this.writes.set(writeAddress(scopes, key), value);
+  }
+
+  /** Independent context view for one parallel branch. Mutations stay local until merge. */
+  fork(): WorkflowContext {
+    const cloned = new WorkflowContext(this.commandArgs);
+    copyScope(this.root, cloned.root);
+    cloned.frames.splice(0, cloned.frames.length, ...this.frames.map((frame) => ({
+      inputs: Object.fromEntries(Object.entries(frame.inputs).map(([name, value]) => [name, cloneData(value)])),
+      returns: Object.fromEntries(Object.entries(frame.returns).map(([name, values]) => [name, values.map((value) => cloneData(value))])),
+      isolation: [...frame.isolation],
+    })));
+    cloned.importing = this.importing;
+    for (const item of this.triggerEvents) cloned.triggerEvents.push({ token: item.token, event: cloneTriggerEvent(item.event) });
+    return cloned;
+  }
+
+  recordedWrites(): ReadonlyMap<string, unknown> {
+    return this.writes;
+  }
+
+  /** Apply successful branch writes. Caller must already have checked conflicts. */
+  applyWrites(writes: ReadonlyMap<string, unknown>): void {
+    for (const [address, value] of writes) {
+      const split = address.indexOf("\0");
+      const scopePath = split === -1 ? "" : address.slice(0, split);
+      const key = split === -1 ? address : address.slice(split + 1);
+      const scopes = scopePath === "" ? [] : scopePath.split("/");
+      current(this.root, scopes).state[key] = this.frame().isolation.length > 0 ? cloneData(value) : value;
+      this.writes.set(address, value);
+    }
+  }
+
+  absorbReturns(source: WorkflowContext): void {
+    const from = source.frame();
+    const into = this.frame();
+    for (const [name, values] of Object.entries(from.returns)) {
+      const existing = into.returns[name] ?? [];
+      if (values.length > existing.length) into.returns[name] = values.map((value) => cloneData(value));
+    }
   }
 
   recordReturn(name: string, value: unknown): void {

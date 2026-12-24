@@ -39,6 +39,10 @@ export function newAssignmentId(): string {
   return randomUUID();
 }
 
+export function newBranchId(): string {
+  return randomUUID();
+}
+
 export function loggedScope(scopes: readonly string[]): string {
   return scopes.length ? `/${scopes.join("/")}` : "/";
 }

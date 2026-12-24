@@ -391,5 +391,5 @@ test('isolated programs change identity, run directly, and reuse the environment
   assert.equal(run2.status, 0, run2.stderr);
   assert.deepEqual(await readdir(join(again.dir, '.workflow', 'environments')), envs);
   const product = await buildWorkflowFile(again.file);
-  assert.equal(product.runtimeAbi, '11');
+  assert.equal(product.runtimeAbi, '12');
 });

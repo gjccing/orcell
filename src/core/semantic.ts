@@ -1,5 +1,5 @@
 import { cellReturnPath, resolveReturnPath } from "../runtime/path.js";
-import { containerScopes, isRootContainer, walkWorkflowContainers } from "./container.js";
+import { containerScopes, isRootContainer, walkContainers, walkWorkflowContainers } from "./container.js";
 import type { Container, ContainerNode, NestedContainer, OutputNode, Step, Workflow } from "./types.js";
 
 function isSelfOrAncestor(target: readonly string[], from: readonly string[]): boolean {
@@ -48,9 +48,22 @@ interface WalkState {
 }
 
 function assertContainerIdentity(container: Container): void {
-  if (container.mode !== "sequential") {
+  if (container.mode !== "sequential" && container.mode !== "parallel") {
     const label = isRootContainer(container) ? "Workflow" : `Scope '${container.name}'`;
     throw new Error(`${label} has an unsupported execution mode '${container.mode}'`);
+  }
+  if (container.join !== undefined && container.join !== "all" && container.join !== "race") {
+    throw new Error(`Container '${container.identity.path}' has an invalid join '${container.join}'`);
+  }
+  if (container.join !== undefined && container.mode !== "parallel") {
+    throw new Error(`Container '${container.identity.path}' join requires mode="parallel"`);
+  }
+  if (container.mode === "parallel") {
+    for (const node of container.nodes) {
+      if (node.type === "goto" || node.type === "exit") {
+        throw new Error(`Parallel container '${container.identity.path}' cannot contain a direct <${node.type}>`);
+      }
+    }
   }
   if (isRootContainer(container)) {
     if (container.identity.path !== "/") {
@@ -126,6 +139,29 @@ function validateContainer(container: Container, state: WalkState): void {
   }
 }
 
+function containerAt(workflow: Workflow, scopes: readonly string[]): Container {
+  if (scopes.length === 0) return workflow.root;
+  let found: Container | undefined;
+  walkContainers(workflow.root, ({ container, scopes: containerScopes }) => {
+    if (!found && containerScopes.length === scopes.length && containerScopes.every((name, index) => name === scopes[index])) {
+      found = container;
+    }
+  });
+  if (!found) throw new Error(`Container '/${scopes.join("/")}' was not found`);
+  return found;
+}
+
+function crossesParallelBoundary(workflow: Workflow, from: readonly string[], target: readonly string[]): boolean {
+  if (containerAt(workflow, target).mode === "parallel") return true;
+  if (from.length === target.length && from.every((name, index) => name === target[index])) {
+    return false;
+  }
+  for (let length = target.length + 1; length <= from.length; length += 1) {
+    if (containerAt(workflow, from.slice(0, length)).mode === "parallel") return true;
+  }
+  return false;
+}
+
 function validateNestedContainer(container: NestedContainer, enclosing: readonly string[], state: WalkState): void {
   segmentName("scope", container.name);
   if (container.isolated !== true && container.isolated !== false) {
@@ -150,6 +186,9 @@ export function validateWorkflowSemantics(workflow: Workflow): void {
     if (!step) throw new Error(`Goto target '${goto.target}' was not found`);
     if (!isSelfOrAncestor(step.identity.scopes, goto.scopes)) {
       throw new Error(`Goto target '${goto.target}' is not a direct step of this container or an ancestor`);
+    }
+    if (crossesParallelBoundary(workflow, goto.scopes, step.identity.scopes)) {
+      throw new Error(`Goto target '${goto.target}' crosses a parallel container boundary`);
     }
   }
   walkWorkflowContainers(workflow, ({ container }) => {

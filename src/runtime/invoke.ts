@@ -27,6 +27,7 @@ export interface InvocationHost {
   registry: ExecutorRegistry;
   signal?: AbortSignal;
   current?: ActiveVisit;
+  branchId?: string;
 }
 
 interface AttemptDeadline {
@@ -143,6 +144,7 @@ export async function invokeStep(step: Step, host: InvocationHost): Promise<unkn
       nodeId,
       visitId,
       attemptId,
+      ...(host.branchId ? { branchId: host.branchId } : {}),
     };
     await host.events.publish({
       type: "attempt-start",

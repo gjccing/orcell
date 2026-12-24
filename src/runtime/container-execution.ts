@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { newContainerExecutionId, newContainerInstanceId } from "../events/identity.js";
 import type { EventPublisher } from "../events/publisher.js";
 import { CancelledError, asError, isCancelled, isTimeout } from "./errors.js";
@@ -450,9 +451,21 @@ export class ContainerExecution {
   }
 }
 
+export interface BranchLifecycleScope {
+  branchId: string;
+  stack: ContainerExecution[];
+}
+
+const branchLifecycle = new AsyncLocalStorage<BranchLifecycleScope>();
+
+export function runWithBranchLifecycle<T>(scope: BranchLifecycleScope, body: () => Promise<T>): Promise<T> {
+  return branchLifecycle.run(scope, body);
+}
+
 export class ContainerLifecycle {
   private root: ContainerExecution | undefined;
   private readonly stack: ContainerExecution[] = [];
+  private readonly branchStacks = new Set<ContainerExecution[]>();
   private finishing: Promise<CleanupResult> | undefined;
   private opening: Promise<ContainerExecution> | undefined;
   private finished = false;
@@ -465,11 +478,29 @@ export class ContainerLifecycle {
   ) {}
 
   get current(): ContainerExecution | undefined {
-    return this.stack.at(-1);
+    return this.activeStack().at(-1);
   }
 
   openPaths(): string[] {
-    return this.stack.map((execution) => execution.definitionPath);
+    return this.activeStack().map((execution) => execution.definitionPath);
+  }
+
+  snapshotStack(): ContainerExecution[] {
+    return [...this.activeStack()];
+  }
+
+  createBranchStack(): ContainerExecution[] {
+    const stack = [...this.activeStack()];
+    this.branchStacks.add(stack);
+    return stack;
+  }
+
+  releaseBranchStack(stack: ContainerExecution[]): void {
+    this.branchStacks.delete(stack);
+  }
+
+  private activeStack(): ContainerExecution[] {
+    return branchLifecycle.getStore()?.stack ?? this.stack;
   }
 
   get outcome(): ExecutionOutcome | undefined {
@@ -533,7 +564,7 @@ export class ContainerLifecycle {
       await execution.close(outcomeFromError(error, parent.currentInstance?.signal ?? parent.signal), asError(error).message);
       throw error;
     }
-    this.stack.push(execution);
+    this.activeStack().push(execution);
     return execution;
   }
 
@@ -542,11 +573,11 @@ export class ContainerLifecycle {
     if (!current || current.definitionPath !== path) {
       throw new Error(`Cannot leave container '${path}' because the current container is '${current?.definitionPath ?? "none"}'`);
     }
-    if (this.stack.length === 1) {
+    if (this.activeStack().length === 1) {
       return this.finish(outcome, message);
     }
     const cleanup = await current.close(outcome, message);
-    this.stack.pop();
+    this.activeStack().pop();
     current.parent?.releaseClosedChild(current);
     throwIfCleanupFailed(cleanup);
     return cleanup;
@@ -556,14 +587,15 @@ export class ContainerLifecycle {
     this.assertOpenable();
     if (!this.readyRoot()) await this.openRoot();
     const desired = ancestorPaths(scopes);
-    while (this.stack.length > desired.length) {
+    const stack = this.activeStack();
+    while (stack.length > desired.length) {
       const current = this.current;
       if (!current) break;
       await this.leave(current.definitionPath);
     }
-    for (let index = 0; index < this.stack.length; index += 1) {
-      if (this.stack[index]?.definitionPath !== desired[index]) {
-        while (this.stack.length > index) {
+    for (let index = 0; index < stack.length; index += 1) {
+      if (stack[index]?.definitionPath !== desired[index]) {
+        while (stack.length > index) {
           const current = this.current;
           if (!current) break;
           await this.leave(current.definitionPath);
@@ -571,8 +603,8 @@ export class ContainerLifecycle {
         break;
       }
     }
-    while (this.stack.length < desired.length) {
-      await this.enter(desired[this.stack.length] ?? "/");
+    while (stack.length < desired.length) {
+      await this.enter(desired[stack.length] ?? "/");
     }
   }
 
@@ -647,8 +679,18 @@ export class ContainerLifecycle {
       this.runSignal?.aborted || this.root?.signal.aborted || this.root?.currentInstance?.signal.aborted,
     );
     const decided = outcome === "succeeded" && aborted ? "cancelled" : outcome;
+    for (const stack of this.branchStacks) {
+      while (stack.length > this.stack.length) {
+        const current = stack.at(-1);
+        if (!current) break;
+        await current.close(decided, message);
+        stack.pop();
+        current.parent?.releaseClosedChild(current);
+      }
+    }
+    this.branchStacks.clear();
     while (this.stack.length > 1) {
-      const current = this.current;
+      const current = this.stack.at(-1);
       if (!current) break;
       await current.close(decided, message);
       this.stack.pop();

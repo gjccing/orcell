@@ -44,6 +44,7 @@ export interface RunOptions {
   triggers?: import("../triggers/registry.js").TriggerRegistry;
   maxWorkers?: number;
   maxQueue?: number;
+  maxBranches?: number;
 }
 
 async function closeWorkers(workers: WorkerManager | undefined): Promise<unknown> {
@@ -220,6 +221,7 @@ export async function executeGeneratedProgram(
       {
         ...(options.maxWorkers !== undefined ? { maxWorkers: options.maxWorkers } : {}),
         ...(options.maxQueue !== undefined ? { maxQueue: options.maxQueue } : {}),
+        ...(options.maxBranches !== undefined ? { maxBranches: options.maxBranches } : {}),
       },
     );
     workers = session.workers;

@@ -10,6 +10,8 @@ import type {
   ExitNode,
   GotoNode,
   InputNode,
+  ExecutionMode,
+  JoinMode,
   NestedContainer,
   NodeIdentity,
   OutputNode,
@@ -120,12 +122,32 @@ function parseLifetime(element: XmlElement): number | undefined {
   return value;
 }
 
+function parseModeJoin(element: XmlElement): { mode: ExecutionMode; join?: JoinMode } {
+  const modeRaw = optional(element, "mode")?.trim() || "sequential";
+  if (modeRaw !== "sequential" && modeRaw !== "parallel") {
+    throw new Error(`<${element.name}> @mode must be sequential or parallel`);
+  }
+  const joinRaw = optional(element, "join")?.trim();
+  if (joinRaw !== undefined && joinRaw !== "all" && joinRaw !== "race") {
+    throw new Error(`<${element.name}> @join must be all or race`);
+  }
+  if (joinRaw && modeRaw !== "parallel") {
+    throw new Error(`<${element.name}> @join requires mode="parallel"`);
+  }
+  return {
+    mode: modeRaw,
+    ...(modeRaw === "parallel" ? { join: (joinRaw ?? "all") as JoinMode } : {}),
+  };
+}
+
 function parseSchedule(element: XmlElement, root: boolean, registry: TriggerRegistry): {
   trigger: string;
   triggerConfig: Record<string, unknown>;
   runs: number | "unlimited";
   lifetime?: number;
   timeout?: number;
+  mode: ExecutionMode;
+  join?: JoinMode;
 } {
   const trigger = parseTrigger(element, root);
   const timeout = timeoutMilliseconds(element);
@@ -135,6 +157,7 @@ function parseSchedule(element: XmlElement, root: boolean, registry: TriggerRegi
     runs: parseRuns(element, trigger.trigger, registry),
     ...(lifetime !== undefined ? { lifetime } : {}),
     ...(timeout !== undefined ? { timeout } : {}),
+    ...parseModeJoin(element),
   };
 }
 
@@ -257,7 +280,8 @@ function parseNodes(root: XmlElement, scopes: readonly string[], registry: Trigg
         type: "scope",
         identity: identity(scopes, index, node, name),
         name,
-        mode: "sequential",
+        mode: nestedSchedule.mode,
+        ...(nestedSchedule.join ? { join: nestedSchedule.join } : {}),
         isolated: flag(node, "isolated"),
         trigger: nestedSchedule.trigger,
         triggerConfig: nestedSchedule.triggerConfig,
@@ -338,7 +362,8 @@ export function parseWorkflow(root: XmlElement, registry: TriggerRegistry = crea
         index: 0,
         ...(sourceOf(root) ? { source: sourceOf(root) } : {}),
       },
-      mode: "sequential",
+      mode: schedule.mode,
+      ...(schedule.join ? { join: schedule.join } : {}),
       trigger: schedule.trigger,
       triggerConfig: schedule.triggerConfig,
       runs: schedule.runs,
