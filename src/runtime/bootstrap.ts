@@ -42,6 +42,8 @@ export interface RunOptions {
   subscribe?: EventListener;
   onReady?: (handle: RunHandle) => void;
   triggers?: import("../triggers/registry.js").TriggerRegistry;
+  maxWorkers?: number;
+  maxQueue?: number;
 }
 
 async function closeWorkers(workers: WorkerManager | undefined): Promise<unknown> {
@@ -207,7 +209,19 @@ export async function executeGeneratedProgram(
     options.onReady?.(handle);
     await assertRunnable(payload);
     if (controller.signal.aborted) throw new CancelledError();
-    const session = createDefaultRuntime(wf, payload.environment, events, payload.build, controller.signal, projector, options.triggers);
+    const session = createDefaultRuntime(
+      wf,
+      payload.environment,
+      events,
+      payload.build,
+      controller.signal,
+      projector,
+      options.triggers,
+      {
+        ...(options.maxWorkers !== undefined ? { maxWorkers: options.maxWorkers } : {}),
+        ...(options.maxQueue !== undefined ? { maxQueue: options.maxQueue } : {}),
+      },
+    );
     workers = session.workers;
     runtime = session.runtime;
     await events.publish({

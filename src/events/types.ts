@@ -61,6 +61,14 @@ export type ExecutionEvent =
   | Envelope<"worker-error", { message: string; pid?: number }>
   | Envelope<"worker-close", { pid?: number }>
   | Envelope<"worker-closed", { pid?: number }>
+  | Envelope<"worker-acquired", { assignmentId: string; invocationId?: string }>
+  | Envelope<"worker-assigned", { assignmentId: string; requestId: string; invocationId?: string; attemptId?: string }>
+  | Envelope<"worker-invocation-completed", { assignmentId: string; requestId: string; ok: boolean }>
+  | Envelope<"worker-invocation-cancelled", { assignmentId?: string; requestId?: string; message: string }>
+  | Envelope<"worker-released", { assignmentId: string }>
+  | Envelope<"worker-crashed", { message: string; pid?: number }>
+  | Envelope<"worker-terminated", { pid?: number }>
+  | Envelope<"worker-pool-shutdown", { force: boolean; workers: number }>
   | Envelope<"stdout", { text: string; cell?: string; scope?: string }>
   | Envelope<"stderr", { text: string; cell?: string; scope?: string }>
   | Envelope<"context", { cell: string; method: string; key: string; value?: unknown }>

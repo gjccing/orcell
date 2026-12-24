@@ -2,6 +2,8 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { pathToFileURL } from "node:url";
 import { argumentAt, readInput } from "../runtime/context.js";
 import { readReturn, readReturns, readState, writableStateKey } from "../runtime/path.js";
+import { cloneJsonValue } from "../triggers/json.js";
+import { cloneContextSnapshot } from "../workers/snapshot.js";
 import type { ContextSnapshot, WorkerRequest, WorkerResponse } from "../workers/types.js";
 import { WORKER_PROTOCOL_VERSION } from "../workers/types.js";
 
@@ -19,8 +21,23 @@ interface CodeWf {
 
 const requests = new AsyncLocalStorage<{ requestId: string }>();
 
-function jsonClone<T>(value: T): T {
-  return JSON.parse(JSON.stringify(value)) as T;
+function jsonClone<T>(value: T, label = "Worker value"): T {
+  if (value === undefined) return value;
+  if (value === null || typeof value === "boolean" || typeof value === "string" || typeof value === "number") {
+    return cloneJsonValue(value, label) as T;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item, index) => jsonClone(item, `${label}[${index}]`)) as T;
+  }
+  if (typeof value === "object") {
+    const cloned: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+      if (item === undefined) continue;
+      cloned[key] = jsonClone(item, `${label}.${key}`);
+    }
+    return cloned as T;
+  }
+  return cloneJsonValue(value, label) as T;
 }
 
 function send(message: unknown): void {
@@ -104,10 +121,11 @@ function createExpressionContext(snapshot: ContextSnapshot): CodeWf {
 }
 
 async function execute(request: WorkerRequest): Promise<WorkerResponse> {
-  const snapshot = jsonClone(request.snapshot);
+  const snapshot = cloneContextSnapshot(request.snapshot);
   const cwd = process.env.ORCELL_WORKER_CWD;
   if (cwd) process.chdir(cwd);
-  const mod: unknown = await import(pathToFileURL(request.artifact.path).href);
+  const href = `${pathToFileURL(request.artifact.path).href}?invocation=${encodeURIComponent(request.requestId)}`;
+  const mod: unknown = await import(href);
   const entry = (mod as { default?: unknown }).default;
   if (typeof entry !== "function") {
     throw new TypeError(request.kind === "code"
@@ -116,17 +134,21 @@ async function execute(request: WorkerRequest): Promise<WorkerResponse> {
   }
   if (request.kind === "expression") {
     const value: unknown = await entry(createExpressionContext(snapshot));
-    return jsonClone({ requestId: request.requestId, ok: true, result: value });
+    return {
+      requestId: request.requestId,
+      ok: true,
+      result: value === undefined ? undefined : jsonClone(value),
+    };
   }
   const context = createCodeContext(snapshot);
   const value: unknown = await entry(context.wf);
-  return jsonClone({
+  return {
     requestId: request.requestId,
     ok: true,
-    result: value,
-    changes: context.changes,
-    operations: context.operations,
-  });
+    result: value === undefined ? undefined : jsonClone(value),
+    changes: jsonClone(context.changes),
+    operations: jsonClone(context.operations),
+  };
 }
 
 function fail(requestId: string, error: unknown): WorkerResponse {

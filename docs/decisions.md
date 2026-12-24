@@ -17,5 +17,6 @@ These decisions are not fully recoverable from a single source file.
 - Generator version 10 and runtime ABI 9 reject older generated programs that do not start container triggers.
 - Phase 2.7 adds container `runs`, `lifetime`, and `timeout`. A scheduler starts at most one instance at a time, consumes one run when an instance starts, and treats lifetime expiry as a normal drain. Instance timeout is a timeout failure and is distinct from lifetime.
 - Generator version 11 and runtime ABI 10 reject older generated programs that do not schedule container instances.
+- Phase 2.8 adds a bounded Worker Manager. Sequential workflows still reuse workers. Default capacity is one worker. Each worker runs one active attempt. Invocation responses are correlated by request id. The manager does not retry a delivered step.
 - Concurrency, sandboxing, and cross-run persistence are deferred.
 - A CLI `SIGKILL` can still leave a detached process group. That remains technical debt.

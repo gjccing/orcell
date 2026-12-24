@@ -50,6 +50,7 @@ export class CodeExecutor implements Executor {
         nodeId: context.nodeId,
         visitId: context.visitId,
         attemptId: context.attemptId,
+        runId: context.events.runId,
       },
       timeoutMs: requireTimeoutMs(context.timeoutMs ?? DEFAULT_STEP_TIMEOUT_MS, `Step '${step.name}' timeout`),
     }, context.signal);

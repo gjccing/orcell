@@ -12,7 +12,7 @@ import { ContainerLifecycle } from "../runtime/container-execution.js";
 import type { WorkflowContext } from "../runtime/context.js";
 import type { PreparedEnvironment } from "../resources/types.js";
 import { WorkerManager } from "../workers/manager.js";
-import type { WorkerOutput } from "../workers/types.js";
+import type { WorkerManagerOptions, WorkerOutput } from "../workers/types.js";
 import { createDefaultTriggerRegistry } from "../triggers/defaults.js";
 import type { TriggerRegistry } from "../triggers/registry.js";
 
@@ -49,11 +49,19 @@ export function createDefaultRuntime(
   signal?: AbortSignal,
   projector?: RunStateProjector,
   triggers?: TriggerRegistry,
+  workersOptions?: WorkerManagerOptions,
 ): RuntimeSession {
   let workers: WorkerManager;
+  const envMaxWorkers = process.env.ORCELL_MAX_WORKERS?.trim();
+  const envMaxQueue = process.env.ORCELL_MAX_QUEUE?.trim();
   workers = new WorkerManager(() => createNodeWorker(environment, (output) => {
     publishOutput(events, workers, output);
-  }), events);
+  }), events, {
+    environmentIdentity: environment.resolvedIdentity,
+    ...(envMaxWorkers ? { maxWorkers: Number(envMaxWorkers) } : {}),
+    ...(envMaxQueue ? { maxQueue: Number(envMaxQueue) } : {}),
+    ...workersOptions,
+  });
   const expressions = new NodeExpressionEvaluator(environment, build, workers, undefined, signal);
   const registry = new ExecutorRegistry();
   registry.register(new CodeExecutor(environment, build, workers));

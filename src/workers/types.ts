@@ -2,7 +2,26 @@ import type { ContextOperation } from "../runtime/executor.js";
 
 export const WORKER_PROTOCOL_VERSION = "3";
 
+/** Conservative default: sequential workflows reuse one worker. */
+export const DEFAULT_MAX_WORKERS = 1;
+
+/** Bounded waiters for a worker slot. */
+export const DEFAULT_MAX_QUEUE = 64;
+
+/** Consecutive start failures before the manager stops replacing a worker. */
+export const MAX_WORKER_START_FAILURES = 8;
+
 export type WorkerState = "created" | "starting" | "ready" | "busy" | "closing" | "closed" | "failed";
+
+/** Manager-facing lifecycle. Adapter `ready` maps to idle, `closing` to stopping, `closed` to terminated. */
+export type WorkerLifecycleState =
+  | "created"
+  | "starting"
+  | "idle"
+  | "busy"
+  | "stopping"
+  | "terminated"
+  | "failed";
 
 export type InvocationKind = "code" | "expression";
 
@@ -36,6 +55,12 @@ export interface InvocationIdentity {
   visitId?: string;
   attemptId?: string;
   occurrence?: number;
+  runId?: string;
+  containerExecutionId?: string;
+  instanceId?: string;
+  branchId?: string;
+  invocationId?: string;
+  workerId?: string;
 }
 
 export interface WorkerRequest {
@@ -69,6 +94,42 @@ export interface Worker {
   start(): Promise<void>;
   invoke(request: WorkerRequest, signal?: AbortSignal): Promise<WorkerResponse>;
   close(): Promise<void>;
+}
+
+export interface WorkerManagerOptions {
+  maxWorkers?: number;
+  maxQueue?: number;
+  environmentIdentity?: string;
+  protocolVersion?: string;
+}
+
+export interface WorkerLease {
+  readonly workerId: string;
+  readonly assignmentId: string;
+  release(): Promise<void>;
+}
+
+export interface WorkerPoolInspection {
+  maxWorkers: number;
+  maxQueue: number;
+  workerCount: number;
+  idleCount: number;
+  busyCount: number;
+  queuedCount: number;
+  createdCount: number;
+  reuseCount: number;
+  peakWorkers: number;
+  queueHighWater: number;
+  closed: boolean;
+  workers: Array<{
+    workerId: string;
+    lifecycle: WorkerLifecycleState;
+    pid?: number;
+    assignmentId?: string;
+    requestId?: string;
+    environmentIdentity?: string;
+    protocolVersion: string;
+  }>;
 }
 
 export interface WorkerOutput {
