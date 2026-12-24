@@ -11,6 +11,9 @@ export const DEFAULT_MAX_QUEUE = 64;
 /** Consecutive start failures before the manager stops replacing a worker. */
 export const MAX_WORKER_START_FAILURES = 8;
 
+/** Recycle an idle worker after this many invocations so module state cannot accumulate without bound. */
+export const DEFAULT_MAX_WORKER_INVOCATIONS = 512;
+
 export type WorkerState = "created" | "starting" | "ready" | "busy" | "closing" | "closed" | "failed";
 
 /** Manager-facing lifecycle. Adapter `ready` maps to idle, `closing` to stopping, `closed` to terminated. */
@@ -99,6 +102,7 @@ export interface Worker {
 export interface WorkerManagerOptions {
   maxWorkers?: number;
   maxQueue?: number;
+  maxInvocations?: number;
   environmentIdentity?: string;
   protocolVersion?: string;
 }
@@ -118,6 +122,8 @@ export interface WorkerPoolInspection {
   queuedCount: number;
   createdCount: number;
   reuseCount: number;
+  recycleCount: number;
+  lastRecycleReason?: string;
   peakWorkers: number;
   queueHighWater: number;
   closed: boolean;

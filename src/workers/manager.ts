@@ -16,6 +16,7 @@ import type {
 import {
   DEFAULT_MAX_QUEUE,
   DEFAULT_MAX_WORKERS,
+  DEFAULT_MAX_WORKER_INVOCATIONS,
   MAX_WORKER_START_FAILURES,
   WORKER_PROTOCOL_VERSION,
 } from "./types.js";
@@ -31,6 +32,7 @@ interface PooledWorker {
   assignmentId?: string;
   requestId?: string;
   reused: boolean;
+  invocations: number;
 }
 
 interface Waiter {
@@ -79,11 +81,14 @@ export class WorkerManager {
   private startFailures = 0;
   private createdCount = 0;
   private reuseCount = 0;
+  private recycleCount = 0;
+  private lastRecycleReason: string | undefined;
   private peakWorkers = 0;
   private queueHighWater = 0;
   private lastWorkerId: string | undefined;
   readonly maxWorkers: number;
   readonly maxQueue: number;
+  readonly maxInvocations: number;
   readonly environmentIdentity?: string;
   readonly protocolVersion: string;
 
@@ -94,6 +99,7 @@ export class WorkerManager {
   ) {
     this.maxWorkers = requireCapacity(options.maxWorkers ?? DEFAULT_MAX_WORKERS, "maxWorkers");
     this.maxQueue = requireCapacity(options.maxQueue ?? DEFAULT_MAX_QUEUE, "maxQueue");
+    this.maxInvocations = requireCapacity(options.maxInvocations ?? DEFAULT_MAX_WORKER_INVOCATIONS, "maxInvocations");
     this.environmentIdentity = options.environmentIdentity;
     this.protocolVersion = options.protocolVersion ?? WORKER_PROTOCOL_VERSION;
   }
@@ -125,6 +131,8 @@ export class WorkerManager {
       queuedCount: this.waiters.length,
       createdCount: this.createdCount,
       reuseCount: this.reuseCount,
+      recycleCount: this.recycleCount,
+      ...(this.lastRecycleReason ? { lastRecycleReason: this.lastRecycleReason } : {}),
       peakWorkers: this.peakWorkers,
       queueHighWater: this.queueHighWater,
       closed: this.closed,
@@ -260,6 +268,7 @@ export class WorkerManager {
       if (live.assignmentId !== lease.assignmentId) {
         throw new Error("Late worker response does not match the current assignment");
       }
+      live.invocations += 1;
       await this.events?.publish({
         type: "worker-invocation-completed",
         workerId: live.workerId,
@@ -353,7 +362,13 @@ export class WorkerManager {
       live.requestId = undefined;
       if (live.worker.state === "ready") {
         live.lifecycle = "idle";
-        if (!this.closed) this.idle.push(live.workerId);
+        if (!this.closed && live.invocations >= this.maxInvocations) {
+          this.recycleCount += 1;
+          this.lastRecycleReason = "invocation-limit";
+          await this.retire(live, "invocation-limit", false);
+        } else if (!this.closed) {
+          this.idle.push(live.workerId);
+        }
       }
     }
     await this.events?.publish({
@@ -385,6 +400,7 @@ export class WorkerManager {
       environmentIdentity: this.environmentIdentity,
       protocolVersion: this.protocolVersion,
       reused: false,
+      invocations: 0,
     };
     this.workers.set(workerId, live);
     this.createdCount += 1;
