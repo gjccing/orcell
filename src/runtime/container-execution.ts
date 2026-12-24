@@ -156,9 +156,33 @@ export class ContainerInstance {
   }
 
   close(outcome: ExecutionOutcome, message?: string): Promise<CleanupResult> {
+    if (this.closing) return this.closing.then(async (cleanup) => {
+      await this.publishEnd(message);
+      return cleanup;
+    });
+    this.closing = this.finish(outcome, message);
+    return this.closing.then(async (cleanup) => {
+      await this.publishEnd(message);
+      return cleanup;
+    });
+  }
+
+  prepareClose(outcome: ExecutionOutcome, message?: string): Promise<CleanupResult> {
     if (this.closing) return this.closing;
     this.closing = this.finish(outcome, message);
     return this.closing;
+  }
+
+  rejectPrepared(outcome: ExecutionOutcome, message?: string): void {
+    if (this.ended || this.current !== "closed") {
+      throw new Error(`Container instance '${this.instanceId}' cannot revise an unpublished outcome`);
+    }
+    this.terminal = outcome;
+    if (message) this.cancel(message);
+  }
+
+  publishTerminal(message?: string): Promise<void> {
+    return this.publishEnd(message);
   }
 
   private async finish(outcome: ExecutionOutcome, message?: string): Promise<CleanupResult> {
@@ -174,7 +198,6 @@ export class ContainerInstance {
     this.endedAt = now();
     assertTransition(this.current, "closed", `Container instance '${this.instanceId}'`);
     this.current = "closed";
-    await this.publishEnd(message);
     return cleanup;
   }
 
@@ -325,9 +348,21 @@ export class ContainerExecution {
     this.releaseClosedInstance(instance);
   }
 
+  async prepareInstance(outcome: ExecutionOutcome, message?: string, instanceId?: string): Promise<ContainerInstance | undefined> {
+    const instance = instanceId ? this.activeInstances.get(instanceId) ?? this.currentInstance : this.runningInstance();
+    if (!instance || instance.state === "closed") return instance;
+    await instance.prepareClose(outcome, message);
+    return instance;
+  }
+
+  async publishInstance(instance: ContainerInstance, message?: string): Promise<void> {
+    await instance.publishTerminal(message);
+    this.releaseClosedInstance(instance);
+  }
+
   runningInstance(): ContainerInstance | undefined {
-    const framed = instanceLifecycle.getStore();
-    if (framed && framed.executionId === this.executionId) return framed.instance;
+    const framed = lifecycleScope.getStore();
+    if (framed?.instance && framed.executionId === this.executionId) return framed.instance;
     return this.currentInstance;
   }
 
@@ -436,7 +471,12 @@ export class ContainerExecution {
     if (this.currentInstance && !openInstances.includes(this.currentInstance)) openInstances.push(this.currentInstance);
     const instanceResults: CleanupResult[] = [];
     for (const instance of openInstances) {
-      instanceResults.push(instance.state === "closed" ? instance.cleanup : await instance.close(outcome, message));
+      if (instance.state === "closed") {
+        await instance.publishTerminal(message);
+        instanceResults.push(instance.cleanup);
+      } else {
+        instanceResults.push(await instance.close(outcome, message));
+      }
     }
     const instanceCleanup = combineCleanup(...instanceResults);
     const instance = openInstances.at(-1);
@@ -477,8 +517,14 @@ export interface BranchLifecycleScope {
   stack: ContainerExecution[];
 }
 
-const branchLifecycle = new AsyncLocalStorage<BranchLifecycleScope>();
-const instanceLifecycle = new AsyncLocalStorage<InstanceLifecycleScope>();
+interface LifecycleScope {
+  stack: ContainerExecution[];
+  branchId?: string;
+  executionId?: string;
+  instance?: ContainerInstance;
+}
+
+const lifecycleScope = new AsyncLocalStorage<LifecycleScope>();
 
 export interface InstanceLifecycleScope {
   executionId: string;
@@ -487,11 +533,20 @@ export interface InstanceLifecycleScope {
 }
 
 export function runWithBranchLifecycle<T>(scope: BranchLifecycleScope, body: () => Promise<T>): Promise<T> {
-  return branchLifecycle.run(scope, body);
+  const parent = lifecycleScope.getStore();
+  return lifecycleScope.run({
+    stack: scope.stack,
+    branchId: scope.branchId,
+    ...(parent?.instance ? { instance: parent.instance, executionId: parent.executionId } : {}),
+  }, body);
 }
 
 export function runWithInstanceLifecycle<T>(scope: InstanceLifecycleScope, body: () => Promise<T>): Promise<T> {
-  return instanceLifecycle.run(scope, body);
+  return lifecycleScope.run({
+    stack: scope.stack,
+    executionId: scope.executionId,
+    instance: scope.instance,
+  }, body);
 }
 
 function parentInstanceOf(parent: ContainerExecution | undefined): ContainerInstance | undefined {
@@ -548,7 +603,7 @@ export class ContainerLifecycle {
   }
 
   private activeStack(): ContainerExecution[] {
-    return branchLifecycle.getStore()?.stack ?? instanceLifecycle.getStore()?.stack ?? this.stack;
+    return lifecycleScope.getStore()?.stack ?? this.stack;
   }
 
   get outcome(): ExecutionOutcome | undefined {

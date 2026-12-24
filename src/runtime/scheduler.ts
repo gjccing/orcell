@@ -452,6 +452,13 @@ export class ContainerScheduler {
     return parent;
   }
 
+  claimOutput(executionId: string, index: number): boolean {
+    const activation = this.activations.get(executionId);
+    if (!activation || index < activation.highestOutputIndex) return false;
+    activation.highestOutputIndex = index;
+    return true;
+  }
+
   recordSuccess(path: string, value: unknown, present: boolean, index?: number, executionId?: string): void {
     const activation = executionId ? this.activations.get(executionId) : this.byPath.get(path)?.at(-1);
     if (!activation || !present) return;

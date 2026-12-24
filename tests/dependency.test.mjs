@@ -145,25 +145,25 @@ test('expression state reads participate in concurrent conflict detection', asyn
   const { dir, file } = await writeWorkflow('<workflow></workflow>');
   const readerReady = join(dir, 'expr-ready');
   const writerDone = join(dir, 'expr-wrote');
+  const writerCommitted = join(dir, 'expr-committed');
   await writeFile(file, `<workflow>
     <step name="seed" executor="code">export default (wf) => { wf.setState("x", 0); return 1; }</step>
     <scope name="jobs" trigger="finite" trigger-config='{"events":[1,2]}' runs="2" concurrency="2">
       <step name="gate" executor="code"><![CDATA[export default async (wf) => {
         const fs = process.getBuiltinModule("fs");
-        if (wf.trigger().payload === 1) {
-          fs.writeFileSync(${JSON.stringify(readerReady)}, "1");
+        const wait = async (path, label) => {
           const start = Date.now();
-          while (!fs.existsSync(${JSON.stringify(writerDone)})) {
-            if (Date.now() - start > 4000) throw new Error("writer barrier");
+          while (!fs.existsSync(path)) {
+            if (Date.now() - start > 4000) throw new Error(label);
             await new Promise((resolve) => setTimeout(resolve, 10));
           }
+        };
+        if (wf.trigger().payload === 1) {
+          fs.writeFileSync(${JSON.stringify(readerReady)}, "1");
+          await wait(${JSON.stringify(writerCommitted)}, "writer commit barrier");
           return 1;
         }
-        const start = Date.now();
-        while (!fs.existsSync(${JSON.stringify(readerReady)})) {
-          if (Date.now() - start > 4000) throw new Error("reader barrier");
-          await new Promise((resolve) => setTimeout(resolve, 10));
-        }
+        await wait(${JSON.stringify(readerReady)}, "reader barrier");
         wf.setState("x", 1);
         fs.writeFileSync(${JSON.stringify(writerDone)}, "1");
         return 2;
@@ -171,7 +171,19 @@ test('expression state reads participate in concurrent conflict detection', asyn
       <output>wf.getState("x")</output>
     </scope>
   </workflow>`);
-  await assert.rejects(() => runWorkflow(file, [], { triggers, maxWorkers: 4 }), /State conflict on '.*x'/);
+  const writerIds = new Set();
+  await assert.rejects(() => runWorkflow(file, [], {
+    triggers,
+    maxWorkers: 4,
+    subscribe: (event) => {
+      if (event.type === 'container-instance-start' && event.payload.definitionPath === '/jobs') {
+        writerIds.add(event.payload.containerInstanceId);
+      }
+      if (event.type === 'container-instance-end' && event.payload.definitionPath === '/jobs' && event.payload.outcome === 'succeeded') {
+        writeFile(writerCommitted, '1');
+      }
+    },
+  }), /State conflict on '.*x'/);
 });
 
 test('unrelated keys do not conflict and failed joins do not publish reads', async () => {

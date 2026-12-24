@@ -70,8 +70,6 @@ interface BranchFrame {
   budgetHeld: boolean;
 }
 
-const branchStore = new AsyncLocalStorage<BranchFrame>();
-
 interface InstanceFrame {
   path: string;
   executionId: string;
@@ -83,9 +81,27 @@ interface InstanceFrame {
   parentWf: WorkflowContext;
   base: Map<string, number>;
   concurrent: boolean;
+  current?: ActiveVisit;
 }
 
-const instanceStore = new AsyncLocalStorage<InstanceFrame>();
+type RuntimeFrame =
+  | { kind: "branch"; branch: BranchFrame; parent?: RuntimeFrame }
+  | { kind: "instance"; instance: InstanceFrame; parent?: RuntimeFrame };
+
+const frameStore = new AsyncLocalStorage<RuntimeFrame>();
+
+function innermostInstance(frame: RuntimeFrame | undefined): InstanceFrame | undefined {
+  return frame?.kind === "instance" ? frame.instance : undefined;
+}
+
+function innermostBranch(frame: RuntimeFrame | undefined): BranchFrame | undefined {
+  let current = frame;
+  while (current) {
+    if (current.kind === "branch") return current.branch;
+    current = current.parent;
+  }
+  return undefined;
+}
 
 /** Runtime session for one run. It executes steps and expressions; it does not walk a workflow tree. */
 export class Runtime {
@@ -98,7 +114,6 @@ export class Runtime {
   readonly scheduler: ContainerScheduler;
   private lastRootOutput: { present: boolean; value?: unknown } = { present: false };
   private lastRootIndex = 0;
-  private readonly publishedIndex = new Map<string, number>();
   private schedulerCleanup: CleanupResult = { failures: [] };
   private readonly branchBudget: BranchBudget;
   private rootCurrent: ActiveVisit | undefined;
@@ -124,35 +139,43 @@ export class Runtime {
   }
 
   get wf(): WorkflowContext {
-    return branchStore.getStore()?.wf ?? instanceStore.getStore()?.wf ?? this.rootWf;
+    const frame = frameStore.getStore();
+    if (!frame) return this.rootWf;
+    return frame.kind === "branch" ? frame.branch.wf : frame.instance.wf;
   }
 
   get current(): ActiveVisit | undefined {
-    return branchStore.getStore()?.current ?? this.rootCurrent;
+    const frame = frameStore.getStore();
+    if (!frame) return this.rootCurrent;
+    return frame.kind === "branch" ? frame.branch.current : frame.instance.current;
   }
 
   set current(visit: ActiveVisit | undefined) {
-    const frame = branchStore.getStore();
-    if (frame) frame.current = visit;
-    else this.rootCurrent = visit;
+    const frame = frameStore.getStore();
+    if (!frame) this.rootCurrent = visit;
+    else if (frame.kind === "branch") frame.branch.current = visit;
+    else frame.instance.current = visit;
   }
 
   get branchId(): string | undefined {
-    return branchStore.getStore()?.branchId;
+    return innermostBranch(frameStore.getStore())?.branchId;
   }
 
   get isolatedOpen(): string[] {
-    return branchStore.getStore()?.isolatedOpen ?? instanceStore.getStore()?.isolatedOpen ?? this.rootIsolatedOpen;
+    const frame = frameStore.getStore();
+    if (!frame) return this.rootIsolatedOpen;
+    return frame.kind === "branch" ? frame.branch.isolatedOpen : frame.instance.isolatedOpen;
   }
 
   get signal(): AbortSignal | undefined {
-    const frame = instanceStore.getStore();
+    const stored = frameStore.getStore();
+    const frame = innermostInstance(stored);
     const path = this.lifecycle.current?.definitionPath;
     const timeout = path
       ? this.scheduler.instanceSignal(path, undefined, frame?.instance.instanceId, frame?.executionId ?? this.lifecycle.current?.executionId)
       : undefined;
     if (timeout?.aborted) return timeout;
-    const branch = branchStore.getStore()?.controller.signal;
+    const branch = stored?.kind === "branch" ? stored.branch.controller.signal : undefined;
     const base = this.lifecycle.currentSignal() ?? this.runSignal;
     if (branch?.aborted) return branch;
     if (branch && base) return AbortSignal.any([branch, base]);
@@ -413,18 +436,23 @@ export class Runtime {
       }
       if (output) await this.evaluateContainerOutput(execution, instance, output);
       const pending = this.pendingOutputs.get(instance.instanceId);
-      await execution.completeInstance("succeeded");
-      const committed = instance.outcome === "succeeded" && !instance.signal.aborted && !this.runSignal?.aborted;
+      const prepared = await execution.prepareInstance("succeeded");
+      const committed = prepared?.outcome === "succeeded" && !instance.signal.aborted && !this.runSignal?.aborted;
       if (isolated) {
         this.wf.leaveIsolation(path === "/" ? [] : path.slice(1).split("/"));
         this.isolatedOpen.pop();
       }
-      await this.commitPendingOutput(instance.instanceId, committed, isolated);
+      if (!committed) {
+        if (prepared) await execution.publishInstance(prepared);
+        this.releaseInstanceState(instance.instanceId);
+        throw new CancelledError();
+      }
+      await this.commitPendingOutput(instance.instanceId, true, isolated);
+      if (prepared) await execution.publishInstance(prepared);
       this.releaseInstanceState(instance.instanceId);
-      if (!committed) throw new CancelledError();
-      if (committed && path === "/") {
+      if (path === "/") {
         this.lastRootOutput = pending ? { present: true, value: pending.value } : this.lastRootOutput;
-      } else if (committed && pending) {
+      } else if (pending) {
         this.scheduler.recordSuccess(path, pending.value, true);
       }
       this.unbindPath(path);
@@ -432,7 +460,7 @@ export class Runtime {
     } catch (error) {
       this.releaseInstanceState(instance.instanceId);
       const classified = classifyInstanceError(error, timeoutAlready ? timeoutSignal?.reason : undefined, instance.signal);
-      await execution.completeInstance(classified.outcome, error instanceof Error ? error.message : String(error));
+      await this.finishPreparedInstance(execution, instance, classified.outcome, error instanceof Error ? error.message : String(error));
       if (isolated && this.isolatedOpen.at(-1) === path) {
         this.wf.leaveIsolation(path === "/" ? [] : path.slice(1).split("/"));
         this.isolatedOpen.pop();
@@ -650,7 +678,7 @@ export class Runtime {
     let instanceResult: unknown;
     let pendingValue: unknown;
     try {
-      await instanceStore.run(frame, () => runWithInstanceLifecycle({
+      await frameStore.run({ kind: "instance", instance: frame, parent: frameStore.getStore() }, () => runWithInstanceLifecycle({
         executionId: execution.executionId,
         instance,
         stack,
@@ -679,13 +707,16 @@ export class Runtime {
         if (output) await this.evaluateContainerOutput(execution, instance, output);
         const pending = this.pendingOutputs.get(instance.instanceId);
         pendingValue = pending?.value;
-        await execution.completeInstance("succeeded", undefined, instance.instanceId);
-        const committed = instance.outcome === "succeeded" && !instance.signal.aborted && !this.runSignal?.aborted;
+        const prepared = await execution.prepareInstance("succeeded", undefined, instance.instanceId);
+        const committed = prepared?.outcome === "succeeded" && !instance.signal.aborted && !this.runSignal?.aborted;
         if (isolated && this.isolatedOpen.at(-1) === path) {
           this.wf.leaveIsolation(path === "/" ? [] : path.slice(1).split("/"));
           this.isolatedOpen.pop();
         }
-        if (!committed) throw new CancelledError();
+        if (!committed) {
+          if (prepared) await execution.publishInstance(prepared);
+          throw new CancelledError();
+        }
         try {
           commitInstanceContext(parentWf, {
             owner: instance.instanceId,
@@ -694,18 +725,20 @@ export class Runtime {
             isolated,
           });
         } catch (error) {
+          prepared?.rejectPrepared("failed", error instanceof Error ? error.message : String(error));
+          if (prepared) await execution.publishInstance(prepared, error instanceof Error ? error.message : String(error));
           this.releaseInstanceState(instance.instanceId);
           throw error;
         }
-        const publish = index >= (this.publishedIndex.get(path) ?? 0);
-        if (publish) this.publishedIndex.set(path, index);
-        await instanceStore.exit(() => this.commitPendingOutput(instance.instanceId, true, isolated, publish));
+        const publish = this.scheduler.claimOutput(execution.executionId, index);
+        await frameStore.exit(() => this.commitPendingOutput(instance.instanceId, true, isolated, publish));
+        if (prepared) await execution.publishInstance(prepared);
         this.releaseInstanceState(instance.instanceId);
-        if (path === "/" && index >= this.lastRootIndex) {
+        if (path === "/" && publish) {
           this.lastRootIndex = index;
           this.lastRootOutput = pending ? { present: true, value: pending.value } : this.lastRootOutput;
         }
-        if (pending) this.scheduler.recordSuccess(path, pending.value, true, index, execution.executionId);
+        if (pending && publish) this.scheduler.recordSuccess(path, pending.value, true, index, execution.executionId);
         wf.unbindTrigger(token);
         await this.scheduler.finishInstance(path, "succeeded", undefined, instance.instanceId, execution.executionId);
       }));
@@ -716,12 +749,12 @@ export class Runtime {
       const classified = classifyInstanceError(error, timeoutSignal?.aborted ? timeoutSignal.reason : undefined, instance.signal);
       const activation = this.scheduler.getByExecution(execution.executionId);
       if (classified.outcome === "cancelled" && activation?.stopInstances && (activation.reason === "exit-all" || activation.reason === "exit-scope")) {
-        await execution.completeInstance("succeeded", undefined, instance.instanceId);
+        await this.finishPreparedInstance(execution, instance, "succeeded");
         wf.unbindTrigger(token);
         await this.scheduler.finishInstance(path, "succeeded", undefined, instance.instanceId, execution.executionId);
         return { exitAll: true, ok: false };
       }
-      await execution.completeInstance(classified.outcome, error instanceof Error ? error.message : String(error), instance.instanceId);
+      await this.finishPreparedInstance(execution, instance, classified.outcome, error instanceof Error ? error.message : String(error));
       wf.unbindTrigger(token);
       await this.scheduler.finishInstance(path, classified.outcome, classified.reason, instance.instanceId, execution.executionId);
       throw classified.error instanceof StateConflictError ? classified.error : classified.error;
@@ -747,7 +780,8 @@ export class Runtime {
     branches: readonly ParallelBranchSpec[],
   ): Promise<{ exitAll: boolean }> {
     this.throwIfInstanceStopped();
-    const parentFrame = branchStore.getStore();
+    const stored = frameStore.getStore();
+    const parentFrame = stored?.kind === "branch" ? stored.branch : undefined;
     if (parentFrame?.budgetHeld) {
       this.branchBudget.release();
       parentFrame.budgetHeld = false;
@@ -904,7 +938,7 @@ export class Runtime {
     try {
       await this.branchBudget.acquire(controller.signal);
       frame.budgetHeld = true;
-      await branchStore.run(frame, () => runWithBranchLifecycle({ branchId, stack }, async () => {
+      await frameStore.run({ kind: "branch", branch: frame, parent: frameStore.getStore() }, () => runWithBranchLifecycle({ branchId, stack }, async () => {
         const result = await spec.run(this);
         if (result?.exitAll) outcome.exitAll = true;
         else {
@@ -918,7 +952,7 @@ export class Runtime {
       outcome.context = frame.wf;
     } finally {
       try {
-        await branchStore.run(frame, () => runWithBranchLifecycle({ branchId, stack }, async () => {
+        await frameStore.run({ kind: "branch", branch: frame, parent: frameStore.getStore() }, () => runWithBranchLifecycle({ branchId, stack }, async () => {
           while (this.lifecycle.openPaths().length > depth) {
             const current = this.lifecycle.current;
             if (!current) break;
@@ -1003,7 +1037,7 @@ export class Runtime {
   }
 
   private throwIfInstanceStopped(): void {
-    const frame = instanceStore.getStore();
+    const frame = innermostInstance(frameStore.getStore());
     const path = this.lifecycle.current?.definitionPath;
     const timeout = path
       ? this.scheduler.instanceSignal(path, undefined, frame?.instance.instanceId, frame?.executionId ?? this.lifecycle.current?.executionId)
@@ -1065,6 +1099,20 @@ export class Runtime {
       });
       throw error;
     }
+  }
+
+  private async finishPreparedInstance(
+    execution: ContainerExecution,
+    instance: ContainerInstance,
+    outcome: ExecutionOutcome,
+    message?: string,
+  ): Promise<void> {
+    if (instance.state !== "closed") {
+      await execution.completeInstance(outcome, message, instance.instanceId);
+      return;
+    }
+    if (instance.outcome !== outcome) instance.rejectPrepared(outcome, message);
+    await execution.publishInstance(instance, message);
   }
 
   private async commitPendingOutput(instanceId: string, succeeded: boolean, exported = false, publish = true): Promise<void> {
