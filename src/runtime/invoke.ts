@@ -197,6 +197,9 @@ export async function invokeStep(step: Step, host: InvocationHost): Promise<unkn
         }
       }
       host.wf.commit(changes, step.identity.scopes);
+      for (const operation of result.operations ?? []) {
+        if (operation.method === "getState") host.wf.getState(operation.key, step.identity.scopes);
+      }
       await host.events.publish({
         type: "state-committed",
         nodeId,

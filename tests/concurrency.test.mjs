@@ -61,27 +61,32 @@ test('concurrency=1 keeps sequential instance order and last output', async () =
 
 test('concurrency=3 runs=10 admits ten instances and peaks at three', async () => {
   const { dir, file } = await writeWorkflow('peak.xml', '<workflow></workflow>');
-  const peak = join(dir, 'peak');
-  const active = join(dir, 'active');
+  const log = join(dir, 'active.log');
   await writeFile(file, `<workflow ${finite([1,2,3,4,5,6,7,8,9,10])} runs="10" concurrency="3">
     <step name="work" executor="code"><![CDATA[export default async (wf) => {
       const fs = process.getBuiltinModule("fs");
-      const activePath = ${JSON.stringify(active)};
-      const peakPath = ${JSON.stringify(peak)};
-      const now = Number(fs.existsSync(activePath) ? fs.readFileSync(activePath, "utf8") : "0") + 1;
-      fs.writeFileSync(activePath, String(now));
-      const high = Number(fs.existsSync(peakPath) ? fs.readFileSync(peakPath, "utf8") : "0");
-      if (now > high) fs.writeFileSync(peakPath, String(now));
+      const logPath = ${JSON.stringify(log)};
+      fs.appendFileSync(logPath, "+\\n");
       await new Promise((resolve) => setTimeout(resolve, 40));
-      fs.writeFileSync(activePath, String(Number(fs.readFileSync(activePath, "utf8")) - 1));
+      fs.appendFileSync(logPath, "-\\n");
       return wf.trigger().payload;
     }]]></step>
     <output>wf.getReturn("work")</output>
   </workflow>`);
   const result = await runWorkflow(file, [], { triggers, maxWorkers: 4 });
   assert.equal(result, 10);
-  assert.equal(Number(await readFile(peak, 'utf8')) <= 3, true);
-  assert.equal(Number(await readFile(peak, 'utf8')) >= 2, true);
+  let active = 0;
+  let peak = 0;
+  for (const line of (await readFile(log, 'utf8')).trim().split('\n')) {
+    if (line === '+') {
+      active += 1;
+      peak = Math.max(peak, active);
+    } else {
+      active -= 1;
+    }
+  }
+  assert.equal(peak <= 3, true);
+  assert.equal(peak >= 2, true);
 });
 
 test('concurrency greater than runs starts only runs instances', async () => {
@@ -336,21 +341,39 @@ test('projector keeps two running visits of the same node', () => {
   assert.equal(node.visits.filter((visit) => visit.status === 'running').length, 1);
 });
 
-test('read write conflict uses StateConflictError', () => {
+test('read write conflict uses StateConflictError', async () => {
   const error = new StateConflictError('shared', ['i1']);
   assert.equal(error.name, 'StateConflictError');
+  const { file } = await writeWorkflow('read-write.xml', `<workflow ${finite([1, 2])} runs="2" concurrency="2">
+    <step name="work" executor="code"><![CDATA[export default async (wf) => {
+      const seen = wf.getState("shared") ?? 0;
+      await new Promise((resolve) => setTimeout(resolve, wf.trigger().payload === 1 ? 40 : 5));
+      if (wf.trigger().payload === 2) wf.setState("shared", 2);
+      else wf.setState("other", seen);
+      return wf.trigger().payload;
+    }]]></step>
+  </workflow>`);
+  await assert.rejects(() => runWorkflow(file, [], { triggers, maxWorkers: 2 }), /State conflict/);
 });
 
 test('lifetime drains active instances and timeout during drain fails', async () => {
-  const { file } = await writeWorkflow('life.xml', `<workflow ${finite([1,2,3])} runs="unlimited" concurrency="2" lifetime="80">
+  const drain = await writeWorkflow('life.xml', `<workflow ${finite([1,2,3])} runs="unlimited" concurrency="2" lifetime="80">
     <step name="work" executor="code"><![CDATA[export default async (wf) => {
       await new Promise((resolve) => setTimeout(resolve, 40));
       return wf.trigger().payload;
     }]]></step>
     <output>wf.getReturn("work")</output>
   </workflow>`);
-  const result = await runWorkflow(file, [], { triggers, maxWorkers: 2 });
+  const result = await runWorkflow(drain.file, [], { triggers, maxWorkers: 2 });
   assert.equal(typeof result, 'number');
+  const timed = await writeWorkflow('drain-timeout.xml', `<workflow ${finite([1,2,3])} runs="unlimited" concurrency="2" lifetime="40" timeout="70">
+    <step name="work" executor="code"><![CDATA[export default async (wf) => {
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      return wf.trigger().payload;
+    }]]></step>
+    <output>wf.getReturn("work")</output>
+  </workflow>`);
+  await assert.rejects(() => runWorkflow(timed.file, [], { triggers, maxWorkers: 2 }), /timed out/i);
 });
 
 test('exit all inside a concurrent instance cancels the workflow', async () => {
