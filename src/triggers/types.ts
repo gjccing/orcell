@@ -1,4 +1,4 @@
-import { cloneJsonValue } from "./json.js";
+import { cloneJsonValue } from "../json.js";
 
 /** Serializable trigger event delivered to one container instance. */
 export interface TriggerEvent {

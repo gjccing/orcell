@@ -16,6 +16,7 @@ import type { Executor, InvocationContext } from "./executor.js";
 import type { ExecutorRegistry } from "./registry.js";
 import type { WorkflowContext } from "./context.js";
 import type { Step } from "../core/types.js";
+import { cloneRuntimeValue, defineOwn } from "../json.js";
 import { replayStateReads } from "./operations.js";
 import { loggedScope, newAttemptId, newVisitId, stableNodeId } from "../events/identity.js";
 import type { EventPublisher } from "../events/publisher.js";
@@ -192,12 +193,14 @@ export async function invokeStep(step: Step, host: InvocationHost): Promise<unkn
       if (changes == null || typeof changes !== "object" || Array.isArray(changes)) {
         throw new Error(`Step '${step.name}' committed an invalid state change set`);
       }
-      for (const key of Object.keys(changes)) {
+      const accepted: Record<string, unknown> = {};
+      for (const key of Object.getOwnPropertyNames(changes)) {
         if (typeof key !== "string" || key === "" || key.includes("/")) {
           throw new Error(`Step '${step.name}' committed an invalid state key`);
         }
+        defineOwn(accepted, key, cloneRuntimeValue(changes[key], `Step '${step.name}' state '${key}'`));
       }
-      host.wf.commit(changes, step.identity.scopes);
+      host.wf.commit(accepted, step.identity.scopes);
       replayStateReads(host.wf, result.operations, step.identity.scopes);
       await host.events.publish({
         type: "state-committed",

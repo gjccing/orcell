@@ -1,6 +1,7 @@
 import type { TriggerEvent } from "../triggers/types.js";
 import { cloneTriggerEvent } from "../triggers/types.js";
 import { StateConflictError } from "./errors.js";
+import { defineOwn } from "../json.js";
 import { readState, resolveStatePath, writableStateKey } from "./path.js";
 
 interface ScopeNode {
@@ -169,7 +170,7 @@ export class WorkflowContext {
       throw new Error(`State path is outside this isolation boundary: ${path}`);
     }
     const key = writableStateKey(path, scopes);
-    current(this.root, scopes).state[key] = value;
+    defineOwn(current(this.root, scopes).state, key, value);
     const address = writeAddress(scopes, key);
     this.writes.set(address, value);
     this.versions.set(address, (this.versions.get(address) ?? 0) + 1);
@@ -273,14 +274,15 @@ export class WorkflowContext {
       throw new Error("State commit must be an object");
     }
     const next: Record<string, unknown> = {};
-    for (const [key, value] of Object.entries(changes)) {
+    for (const key of Object.getOwnPropertyNames(changes)) {
       if (key === "" || key.includes("/")) throw new Error(`State commit has an invalid key '${key}'`);
-      next[key] = this.frame().isolation.length > 0 ? cloneData(value) : value;
+      defineOwn(next, key, this.frame().isolation.length > 0 ? cloneData(changes[key]) : changes[key]);
     }
-    Object.assign(current(this.root, scopes).state, next);
-    for (const [key, value] of Object.entries(next)) {
+    const state = current(this.root, scopes).state;
+    for (const key of Object.getOwnPropertyNames(next)) {
+      defineOwn(state, key, next[key]);
       const address = writeAddress(scopes, key);
-      this.writes.set(address, value);
+      this.writes.set(address, next[key]);
       this.versions.set(address, (this.versions.get(address) ?? 0) + 1);
     }
   }
@@ -330,7 +332,7 @@ export class WorkflowContext {
       const scopePath = split === -1 ? "" : address.slice(0, split);
       const key = split === -1 ? address : address.slice(split + 1);
       const scopes = scopePath === "" ? [] : scopePath.split("/");
-      current(this.root, scopes).state[key] = this.frame().isolation.length > 0 ? cloneData(value) : value;
+      defineOwn(current(this.root, scopes).state, key, this.frame().isolation.length > 0 ? cloneData(value) : value);
       this.writes.set(address, value);
       this.versions.set(address, (this.versions.get(address) ?? 0) + 1);
     }

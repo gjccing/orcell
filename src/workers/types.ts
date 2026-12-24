@@ -1,6 +1,6 @@
 import type { ContextOperation } from "../runtime/executor.js";
 
-export const WORKER_PROTOCOL_VERSION = "3";
+export const WORKER_PROTOCOL_VERSION = "4";
 
 /** Conservative default: sequential workflows reuse one worker. */
 export const DEFAULT_MAX_WORKERS = 1;

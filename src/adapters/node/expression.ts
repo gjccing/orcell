@@ -4,6 +4,7 @@ import type { PreparedEnvironment } from "../../resources/types.js";
 import type { WorkflowContext } from "../../runtime/context.js";
 import type { ExpressionCall, ExpressionEvaluator } from "../../runtime/executor.js";
 import { requireTimeoutMs } from "../../runtime/errors.js";
+import { cloneRuntimeValue } from "../../json.js";
 import { replayStateReads } from "../../runtime/operations.js";
 import { DEFAULT_INVOCATION_TIMEOUT_MS, WorkerManager } from "../../workers/manager.js";
 
@@ -44,6 +45,6 @@ export class NodeExpressionEvaluator implements ExpressionEvaluator {
     }, call?.signal ?? this.signal);
     if (!response.ok) throw new Error(response.error?.message ?? "Expression failed");
     replayStateReads(wf, response.operations, scopes, false);
-    return response.result;
+    return cloneRuntimeValue(response.result, "Expression result");
   }
 }

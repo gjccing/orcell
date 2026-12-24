@@ -2,7 +2,7 @@ import { parentPort, workerData } from "node:worker_threads";
 import { pathToFileURL } from "node:url";
 import { argumentAt, readInput } from "../runtime/context.js";
 import { readReturn, readReturns, readState, writableStateKey } from "../runtime/path.js";
-import { cloneJsonValue } from "../triggers/json.js";
+import { cloneJsonValue, cloneRuntimeValue } from "../json.js";
 import { cloneContextSnapshot } from "../workers/snapshot.js";
 import type { ContextSnapshot, WorkerRequest, WorkerResponse } from "../workers/types.js";
 
@@ -18,23 +18,19 @@ interface CodeWf {
   trigger(): unknown;
 }
 
-function jsonClone<T>(value: T, label = "Worker value"): T {
-  if (value === undefined) return value;
-  if (value === null || typeof value === "boolean" || typeof value === "string" || typeof value === "number") {
-    return cloneJsonValue(value, label) as T;
-  }
-  if (Array.isArray(value)) {
-    return value.map((item, index) => jsonClone(item, `${label}[${index}]`)) as T;
-  }
-  if (typeof value === "object") {
-    const cloned: Record<string, unknown> = {};
-    for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
-      if (item === undefined) continue;
-      cloned[key] = jsonClone(item, `${label}.${key}`);
+function cloneOperations(
+  operations: { method: string; key: string; value?: unknown }[],
+): { method: string; key: string; value?: unknown }[] {
+  return operations.map((operation, index) => {
+    const cloned: { method: string; key: string; value?: unknown } = {
+      method: operation.method,
+      key: operation.key,
+    };
+    if (operation.value !== undefined) {
+      cloned.value = cloneRuntimeValue(operation.value, `Worker operation ${index}`);
     }
-    return cloned as T;
-  }
-  return cloneJsonValue(value, label) as T;
+    return cloned;
+  });
 }
 
 function post(message: unknown): void {
@@ -94,7 +90,7 @@ function createCodeContext(snapshot: ContextSnapshot): {
     arg: (index) => argumentAt(snapshot.args ?? [], index),
     args: () => [...(snapshot.args ?? [])],
     input: (name) => readInput(snapshot.inputs ?? {}, name),
-    trigger: () => snapshot.trigger === undefined ? undefined : jsonClone(snapshot.trigger),
+    trigger: () => snapshot.trigger === undefined ? undefined : cloneJsonValue(snapshot.trigger, "Worker trigger"),
   };
   return { wf, changes, operations };
 }
@@ -120,7 +116,7 @@ function createExpressionContext(snapshot: ContextSnapshot): {
     arg: (index) => argumentAt(snapshot.args ?? [], index),
     args: () => [...(snapshot.args ?? [])],
     input: (name) => readInput(snapshot.inputs ?? {}, name),
-    trigger: () => snapshot.trigger === undefined ? undefined : jsonClone(snapshot.trigger),
+    trigger: () => snapshot.trigger === undefined ? undefined : cloneJsonValue(snapshot.trigger, "Worker trigger"),
   };
   return { wf, operations };
 }
@@ -140,8 +136,8 @@ async function execute(request: WorkerRequest): Promise<WorkerResponse> {
     return {
       requestId: request.requestId,
       ok: true,
-      result: value === undefined ? undefined : jsonClone(value),
-      operations: jsonClone(context.operations),
+      result: cloneRuntimeValue(value, "Worker result"),
+      operations: cloneOperations(context.operations),
     };
   }
   const context = createCodeContext(snapshot);
@@ -149,9 +145,9 @@ async function execute(request: WorkerRequest): Promise<WorkerResponse> {
   return {
     requestId: request.requestId,
     ok: true,
-    result: value === undefined ? undefined : jsonClone(value),
-    changes: jsonClone(context.changes),
-    operations: jsonClone(context.operations),
+    result: cloneRuntimeValue(value, "Worker result"),
+    changes: cloneRuntimeValue(context.changes, "Worker changes") as Record<string, unknown>,
+    operations: cloneOperations(context.operations),
   };
 }
 

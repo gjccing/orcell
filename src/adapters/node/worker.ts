@@ -67,6 +67,7 @@ export class NodeWorker implements Worker {
     const child = spawn(this.environment.executable, [workerScript()], {
       cwd: this.environment.path,
       stdio: ["ignore", "pipe", "pipe", "ipc"],
+      serialization: "advanced",
       env,
     });
     this.child = child;

@@ -1,3 +1,4 @@
+import { cloneRuntimeValue } from "../json.js";
 import type { ContextOperation } from "./executor.js";
 
 /** Accept only worker state operations that the host can replay onto the owning context. */
@@ -17,10 +18,13 @@ export function validatedOperations(operations: unknown): ContextOperation[] {
     if (typeof key !== "string" || key === "") {
       throw new Error("Worker operation key is invalid");
     }
+    const value = "value" in operation ? (operation as ContextOperation).value : undefined;
     accepted.push({
       method,
       key,
-      ...("value" in operation ? { value: (operation as ContextOperation).value } : {}),
+      ...("value" in operation
+        ? { value: value === undefined ? undefined : cloneRuntimeValue(value, `Worker operation ${accepted.length}`) }
+        : {}),
     });
   }
   return accepted;
