@@ -98,6 +98,9 @@ function validateContainer(container: Container, state: WalkState): void {
   if (container.timeout !== undefined && (!Number.isSafeInteger(container.timeout) || container.timeout < 1)) {
     throw new Error(`Container '${container.identity.path}' timeout must be a positive integer`);
   }
+  if (!Number.isSafeInteger(container.concurrency) || container.concurrency < 1) {
+    throw new Error(`Container '${container.identity.path}' concurrency must be a positive integer`);
+  }
   if (container.output) assertOutput(container, container.output);
   for (const node of container.nodes) {
     if (node.type === "description") continue;
@@ -162,6 +165,14 @@ function crossesParallelBoundary(workflow: Workflow, from: readonly string[], ta
   return false;
 }
 
+function crossesConcurrentBoundary(workflow: Workflow, from: readonly string[], target: readonly string[]): boolean {
+  if (from.length === target.length && from.every((name, index) => name === target[index])) return false;
+  for (let length = target.length; length <= from.length; length += 1) {
+    if (containerAt(workflow, from.slice(0, length)).concurrency > 1) return true;
+  }
+  return false;
+}
+
 function validateNestedContainer(container: NestedContainer, enclosing: readonly string[], state: WalkState): void {
   segmentName("scope", container.name);
   if (container.isolated !== true && container.isolated !== false) {
@@ -189,6 +200,9 @@ export function validateWorkflowSemantics(workflow: Workflow): void {
     }
     if (crossesParallelBoundary(workflow, goto.scopes, step.identity.scopes)) {
       throw new Error(`Goto target '${goto.target}' crosses a parallel container boundary`);
+    }
+    if (crossesConcurrentBoundary(workflow, goto.scopes, step.identity.scopes)) {
+      throw new Error(`Goto target '${goto.target}' crosses a concurrent container boundary`);
     }
   }
   walkWorkflowContainers(workflow, ({ container }) => {

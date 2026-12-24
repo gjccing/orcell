@@ -17,10 +17,13 @@ import {
   ContainerLifecycle,
   outcomeFromError,
   runWithBranchLifecycle,
+  runWithInstanceLifecycle,
   type ContainerExecution,
   type ContainerInstance,
   type ExecutionOutcome,
 } from "./container-execution.js";
+import { commitInstanceContext } from "./instances.js";
+import { StateConflictError } from "./errors.js";
 import { cleanupMessage, combineCleanup, type CleanupResult } from "./resources.js";
 import { createDefaultTriggerRegistry } from "../triggers/defaults.js";
 import type { TriggerDeclaration } from "../triggers/types.js";
@@ -69,6 +72,21 @@ interface BranchFrame {
 
 const branchStore = new AsyncLocalStorage<BranchFrame>();
 
+interface InstanceFrame {
+  path: string;
+  executionId: string;
+  instance: ContainerInstance;
+  index: number;
+  wf: WorkflowContext;
+  isolatedOpen: string[];
+  isolated: boolean;
+  parentWf: WorkflowContext;
+  base: Map<string, number>;
+  concurrent: boolean;
+}
+
+const instanceStore = new AsyncLocalStorage<InstanceFrame>();
+
 /** Runtime session for one run. It executes steps and expressions; it does not walk a workflow tree. */
 export class Runtime {
   readonly lifecycle: ContainerLifecycle;
@@ -79,6 +97,8 @@ export class Runtime {
   private readonly bindings = new Map<string, InstanceBinding>();
   readonly scheduler: ContainerScheduler;
   private lastRootOutput: { present: boolean; value?: unknown } = { present: false };
+  private lastRootIndex = 0;
+  private readonly publishedIndex = new Map<string, number>();
   private schedulerCleanup: CleanupResult = { failures: [] };
   private readonly branchBudget: BranchBudget;
   private rootCurrent: ActiveVisit | undefined;
@@ -104,7 +124,7 @@ export class Runtime {
   }
 
   get wf(): WorkflowContext {
-    return branchStore.getStore()?.wf ?? this.rootWf;
+    return branchStore.getStore()?.wf ?? instanceStore.getStore()?.wf ?? this.rootWf;
   }
 
   get current(): ActiveVisit | undefined {
@@ -122,12 +142,15 @@ export class Runtime {
   }
 
   get isolatedOpen(): string[] {
-    return branchStore.getStore()?.isolatedOpen ?? this.rootIsolatedOpen;
+    return branchStore.getStore()?.isolatedOpen ?? instanceStore.getStore()?.isolatedOpen ?? this.rootIsolatedOpen;
   }
 
   get signal(): AbortSignal | undefined {
+    const frame = instanceStore.getStore();
     const path = this.lifecycle.current?.definitionPath;
-    const timeout = path ? this.scheduler.instanceSignal(path) : undefined;
+    const timeout = path
+      ? this.scheduler.instanceSignal(path, undefined, frame?.instance.instanceId, frame?.executionId ?? this.lifecycle.current?.executionId)
+      : undefined;
     if (timeout?.aborted) return timeout;
     const branch = branchStore.getStore()?.controller.signal;
     const base = this.lifecycle.currentSignal() ?? this.runSignal;
@@ -221,7 +244,7 @@ export class Runtime {
   async leaveContainer(path: string): Promise<void> {
     const scopes = path === "/" ? [] : path.slice(1).split("/");
     const parent = scopes.slice(0, -1);
-    await this.closeActivation(path, { outcome: "succeeded", reason: "natural" });
+    await this.closeActivation(path, { outcome: "succeeded", reason: "natural" }, this.executionFor(path)?.executionId);
     await this.lifecycle.sync(parent);
     this.reconcileIsolation();
   }
@@ -245,7 +268,7 @@ export class Runtime {
     if (!execution || execution.definitionPath !== path) {
       throw new Error(`Cannot complete container '${path}' because the current container is '${execution?.definitionPath ?? "none"}'`);
     }
-    if (this.scheduler.get(path) && this.bindings.has(path)) {
+    if (this.scheduler.getByExecution(execution.executionId) && this.bindings.has(path)) {
       await this.finishInstance(path, output, isolated);
       await this.leaveContainer(path);
       return;
@@ -327,11 +350,12 @@ export class Runtime {
       throw new LifecycleError(`Cannot activate scheduled container '${path}' while a manual instance is running`);
     }
     const signal = execution.signal;
-    await this.scheduler.begin({ ...schedule, path, executionId: execution.executionId }, { args: this.wf.args(), signal });
+    if ((schedule.concurrency ?? 1) > 1) execution.allowConcurrentInstances = true;
+    await this.scheduler.begin({ ...schedule, path, executionId: execution.executionId, concurrency: schedule.concurrency ?? 1 }, { args: this.wf.args(), signal });
     execution.own({
       name: `scheduler:${path}`,
       close: async () => {
-        await this.closeActivation(path);
+        await this.closeActivation(path, undefined, execution.executionId);
       },
     });
   }
@@ -344,10 +368,13 @@ export class Runtime {
     if (execution.currentInstance && execution.currentInstance.state !== "closed") {
       throw new LifecycleError(`Container '${path}' already has an active instance admission`);
     }
+    if (this.scheduler.getByExecution(execution.executionId)?.admissionPending) {
+      throw new LifecycleError(`Container '${path}' already has an active instance admission`);
+    }
     const signal = execution.signal;
     let event;
     try {
-      event = await this.scheduler.takeInstance(path, signal);
+      event = await this.scheduler.takeByExecution(execution.executionId, signal);
     } catch (error) {
       if (isLifecycleError(error)) throw error;
       const outcome = outcomeFromError(error, signal);
@@ -360,14 +387,14 @@ export class Runtime {
     }
     const instance = execution.currentInstance;
     if (!instance) throw new Error(`Container '${path}' has no running instance`);
-    this.scheduler.bindInstance(path, instance.instanceId);
+    this.scheduler.bindInstance(path, instance.instanceId, execution.executionId);
     const token = this.wf.bindTrigger(event);
     this.bindings.set(path, { path, instanceId: instance.instanceId, token });
     if (isolated) {
       this.wf.enterIsolation(path === "/" ? [] : path.slice(1).split("/"));
       this.isolatedOpen.push(path);
     }
-    this.scheduler.ownInstanceTimeout(path, instance);
+    this.scheduler.ownInstanceTimeout(path, instance, execution.executionId);
     return true;
   }
 
@@ -378,7 +405,7 @@ export class Runtime {
     }
     const instance = execution.currentInstance;
     if (!instance) throw new Error(`Container '${path}' has no running instance`);
-    const timeoutSignal = this.scheduler.instanceSignal(path);
+    const timeoutSignal = this.scheduler.instanceSignal(path, undefined, instance.instanceId, execution.executionId);
     const timeoutAlready = Boolean(timeoutSignal?.aborted && isTimeout(timeoutSignal.reason));
     try {
       if (timeoutAlready) {
@@ -401,7 +428,7 @@ export class Runtime {
         this.scheduler.recordSuccess(path, pending.value, true);
       }
       this.unbindPath(path);
-      return await this.scheduler.finishInstance(path, "succeeded");
+      return await this.scheduler.finishInstance(path, "succeeded", undefined, instance.instanceId, execution.executionId);
     } catch (error) {
       this.releaseInstanceState(instance.instanceId);
       const classified = classifyInstanceError(error, timeoutAlready ? timeoutSignal?.reason : undefined, instance.signal);
@@ -411,18 +438,20 @@ export class Runtime {
         this.isolatedOpen.pop();
       }
       this.unbindPath(path);
-      await this.scheduler.finishInstance(path, classified.outcome, classified.reason);
+      await this.scheduler.finishInstance(path, classified.outcome, classified.reason, instance.instanceId, execution.executionId);
       throw classified.error;
     }
   }
 
   requestStopInstances(path: string): void {
-    this.scheduler.requestStop(path, "exit-scope");
+    const execution = this.executionFor(path);
+    this.scheduler.requestStop(path, "exit-scope", execution?.executionId);
   }
 
   lastOutput(path: string): unknown {
     if (path === "/") return this.lastRootOutput.present ? this.lastRootOutput.value : undefined;
-    const activation = this.scheduler.get(path);
+    const execution = this.executionFor(path);
+    const activation = execution ? this.scheduler.getByExecution(execution.executionId) : this.scheduler.get(path);
     return activation?.lastSuccessfulOutput.present ? activation.lastSuccessfulOutput.value : undefined;
   }
 
@@ -453,6 +482,218 @@ export class Runtime {
   }
 
   /**
+   * Admit and run concurrent instances of one activation.
+   * Provider.next stays serialized. Each instance owns its context, timeout, and lifecycle stack.
+   */
+  async runInstances(
+    path: string,
+    isolated: boolean,
+    body: (runtime: Runtime) => Promise<{ exitAll?: boolean } | void>,
+    output?: OutputCall,
+  ): Promise<{ exitAll: boolean; result?: unknown }> {
+    const execution = this.lifecycle.current;
+    if (!execution || execution.definitionPath !== path) {
+      throw new Error(`Cannot run instances of '${path}'`);
+    }
+    execution.allowConcurrentInstances = true;
+    const parentWf = this.wf;
+    const parentSignal = execution.signal;
+    const admission = new AbortController();
+    const unlink = parentSignal
+      ? () => parentSignal.removeEventListener("abort", onParentAbort)
+      : undefined;
+    const onParentAbort = () => {
+      if (!admission.signal.aborted) admission.abort(parentSignal?.reason ?? new CancelledError());
+    };
+    if (parentSignal?.aborted) onParentAbort();
+    else parentSignal?.addEventListener("abort", onParentAbort, { once: true });
+    const running = new Set<Promise<void>>();
+    let firstFailure: unknown;
+    let exitAll = false;
+    let published: { index: number; result: unknown } | undefined;
+    const cancelSiblings = () => {
+      if (!admission.signal.aborted) admission.abort(new CancelledError());
+      for (const instance of execution.activeInstances.values()) instance.cancel();
+    };
+    try {
+      while (!firstFailure && !exitAll && !parentSignal?.aborted) {
+        let event;
+        try {
+          event = await this.scheduler.takeByExecution(execution.executionId, admission.signal);
+        } catch (error) {
+          if (isCancelled(error) && firstFailure) break;
+          if (isCancelled(error) && parentSignal?.aborted) break;
+          throw error;
+        }
+        if (!event) break;
+        const instance = await execution.startInstance();
+        this.scheduler.bindInstance(path, instance.instanceId, execution.executionId);
+        const activation = this.scheduler.getByExecution(execution.executionId);
+        const index = activation?.leases.get(instance.instanceId)?.index ?? activation?.instanceIndex ?? 1;
+        const task = this.executeConcurrentInstance(path, isolated, body, output, execution, parentWf, event, index, instance)
+          .then((result) => {
+            if (result.exitAll) {
+              exitAll = true;
+              this.scheduler.requestStop(path, "exit-all", execution.executionId);
+            } else if (result.ok && (!published || index >= published.index)) {
+              published = { index, result: result.value };
+            }
+          })
+          .catch((error) => {
+            if (firstFailure === undefined && !isCancelled(error)) {
+              firstFailure = error;
+              this.scheduler.recordOutcome(path, isTimeout(error) ? "timed-out" : "failed", isTimeout(error) ? "timeout" : "body", execution.executionId);
+              cancelSiblings();
+            } else if (firstFailure === undefined && parentSignal?.aborted) {
+              firstFailure = error;
+            }
+          })
+          .finally(() => {
+            running.delete(task);
+          });
+        running.add(task);
+      }
+      await Promise.all(running);
+    } finally {
+      unlink?.();
+    }
+    if (firstFailure !== undefined) throw firstFailure;
+    if (exitAll) {
+      execution.exitAll = true;
+      this.requestStopInstances("/");
+      return { exitAll: true };
+    }
+    if (parentSignal?.aborted) {
+      if (isTimeout(parentSignal.reason)) throw parentSignal.reason instanceof Error ? parentSignal.reason : new TimeoutError();
+      throw new CancelledError();
+    }
+    const activation = this.scheduler.getByExecution(execution.executionId);
+    if (activation?.outcome === "failed" || activation?.outcome === "timed-out" || activation?.outcome === "cancelled") {
+      throw activation.outcome === "timed-out" ? new TimeoutError() : activation.outcome === "cancelled" ? new CancelledError() : new Error(`Container '${path}' failed`);
+    }
+    return { exitAll: false, result: published?.result };
+  }
+
+  private async executeConcurrentInstance(
+    path: string,
+    isolated: boolean,
+    body: (runtime: Runtime) => Promise<{ exitAll?: boolean } | void>,
+    output: OutputCall | undefined,
+    execution: ContainerExecution,
+    parentWf: WorkflowContext,
+    event: import("../triggers/types.js").TriggerEvent,
+    index: number,
+    instance: ContainerInstance,
+  ): Promise<{ exitAll: boolean; ok: boolean; value?: unknown }> {
+    const wf = parentWf.fork();
+    wf.enableReadTracking();
+    const frame: InstanceFrame = {
+      path,
+      executionId: execution.executionId,
+      instance,
+      index,
+      wf,
+      isolatedOpen: [...this.isolatedOpen],
+      isolated,
+      parentWf,
+      base: parentWf.snapshotVersions(),
+      concurrent: true,
+    };
+    const stack = this.lifecycle.createInstanceStack();
+    const token = wf.bindTrigger(event);
+    this.scheduler.ownInstanceTimeout(path, instance, execution.executionId);
+    let exitAll = false;
+    let instanceResult: unknown;
+    let pendingValue: unknown;
+    try {
+      await instanceStore.run(frame, () => runWithInstanceLifecycle({
+        executionId: execution.executionId,
+        instance,
+        stack,
+      }, async () => {
+        if (isolated) {
+          this.wf.enterIsolation(path === "/" ? [] : path.slice(1).split("/"));
+          this.isolatedOpen.push(path);
+        }
+        const result = await body(this);
+        if (result?.exitAll) {
+          exitAll = true;
+          this.scheduler.requestStop(path, "exit-all", execution.executionId);
+          for (const sibling of execution.activeInstances.values()) {
+            if (sibling !== instance) sibling.cancel();
+          }
+          await execution.completeInstance("succeeded", undefined, instance.instanceId);
+          wf.unbindTrigger(token);
+          await this.scheduler.finishInstance(path, "succeeded", undefined, instance.instanceId, execution.executionId);
+          return;
+        }
+        instanceResult = result && "result" in result ? result.result : result;
+        const timeoutSignal = this.scheduler.instanceSignal(path, undefined, instance.instanceId, execution.executionId);
+        if (timeoutSignal?.aborted && isTimeout(timeoutSignal.reason)) {
+          throw timeoutSignal.reason instanceof Error ? timeoutSignal.reason : new TimeoutError();
+        }
+        if (output) await this.evaluateContainerOutput(execution, instance, output);
+        const pending = this.pendingOutputs.get(instance.instanceId);
+        pendingValue = pending?.value;
+        await execution.completeInstance("succeeded", undefined, instance.instanceId);
+        const committed = instance.outcome === "succeeded" && !instance.signal.aborted && !this.runSignal?.aborted;
+        if (isolated && this.isolatedOpen.at(-1) === path) {
+          this.wf.leaveIsolation(path === "/" ? [] : path.slice(1).split("/"));
+          this.isolatedOpen.pop();
+        }
+        if (!committed) throw new CancelledError();
+        try {
+          commitInstanceContext(parentWf, {
+            owner: instance.instanceId,
+            context: wf,
+            base: frame.base,
+            isolated,
+          });
+        } catch (error) {
+          this.releaseInstanceState(instance.instanceId);
+          throw error;
+        }
+        const publish = index >= (this.publishedIndex.get(path) ?? 0);
+        if (publish) this.publishedIndex.set(path, index);
+        await instanceStore.exit(() => this.commitPendingOutput(instance.instanceId, true, isolated, publish));
+        this.releaseInstanceState(instance.instanceId);
+        if (path === "/" && index >= this.lastRootIndex) {
+          this.lastRootIndex = index;
+          this.lastRootOutput = pending ? { present: true, value: pending.value } : this.lastRootOutput;
+        }
+        if (pending) this.scheduler.recordSuccess(path, pending.value, true, index, execution.executionId);
+        wf.unbindTrigger(token);
+        await this.scheduler.finishInstance(path, "succeeded", undefined, instance.instanceId, execution.executionId);
+      }));
+      return { exitAll, ok: !exitAll, value: pendingValue ?? instanceResult };
+    } catch (error) {
+      this.releaseInstanceState(instance.instanceId);
+      const timeoutSignal = this.scheduler.instanceSignal(path, undefined, instance.instanceId, execution.executionId);
+      const classified = classifyInstanceError(error, timeoutSignal?.aborted ? timeoutSignal.reason : undefined, instance.signal);
+      const activation = this.scheduler.getByExecution(execution.executionId);
+      if (classified.outcome === "cancelled" && activation?.stopInstances && (activation.reason === "exit-all" || activation.reason === "exit-scope")) {
+        await execution.completeInstance("succeeded", undefined, instance.instanceId);
+        wf.unbindTrigger(token);
+        await this.scheduler.finishInstance(path, "succeeded", undefined, instance.instanceId, execution.executionId);
+        return { exitAll: true, ok: false };
+      }
+      await execution.completeInstance(classified.outcome, error instanceof Error ? error.message : String(error), instance.instanceId);
+      wf.unbindTrigger(token);
+      await this.scheduler.finishInstance(path, classified.outcome, classified.reason, instance.instanceId, execution.executionId);
+      throw classified.error instanceof StateConflictError ? classified.error : classified.error;
+    } finally {
+      while (stack.length > 0 && stack.at(-1)?.definitionPath !== path && stack.length > (this.lifecycle.snapshotStack().length)) {
+        const current = stack.at(-1);
+        if (!current || current === execution) break;
+        await current.close("failed");
+        stack.pop();
+        current.parent?.releaseClosedChild(current);
+      }
+      this.lifecycle.releaseInstanceStack(stack);
+    }
+  }
+
+  /**
    * Run the generated branch functions of one parallel container.
    * Inputs have already been evaluated. Output runs after a successful join.
    */
@@ -470,7 +711,7 @@ export class Runtime {
     const parentWf = this.wf;
     const parentSignal = this.signal;
     const execution = this.lifecycle.current;
-    const instance = execution?.currentInstance;
+    const instance = execution?.runningInstance();
     const outcomes: BranchOutcome[] = branches.map((branch) => ({
       id: branch.id,
       branchId: "",
@@ -717,8 +958,11 @@ export class Runtime {
   }
 
   private throwIfInstanceStopped(): void {
+    const frame = instanceStore.getStore();
     const path = this.lifecycle.current?.definitionPath;
-    const timeout = path ? this.scheduler.instanceSignal(path) : undefined;
+    const timeout = path
+      ? this.scheduler.instanceSignal(path, undefined, frame?.instance.instanceId, frame?.executionId ?? this.lifecycle.current?.executionId)
+      : undefined;
     if (timeout?.aborted) {
       throw timeout.reason instanceof Error ? timeout.reason : new TimeoutError();
     }
@@ -778,12 +1022,12 @@ export class Runtime {
     }
   }
 
-  private async commitPendingOutput(instanceId: string, succeeded: boolean, exported = false): Promise<void> {
+  private async commitPendingOutput(instanceId: string, succeeded: boolean, exported = false, publish = true): Promise<void> {
     const pending = this.pendingOutputs.get(instanceId);
     this.pendingOutputs.delete(instanceId);
     this.evaluatedOutputs.delete(instanceId);
     if (!pending || !succeeded) return;
-    if (pending.path !== "/") {
+    if (publish && pending.path !== "/") {
       if (exported) this.wf.recordExportedReturn(pending.path, pending.value);
       else this.wf.recordReturn(pending.path, pending.value);
     }
@@ -821,9 +1065,9 @@ export class Runtime {
     return undefined;
   }
 
-  private async closeActivation(path: string, fallback?: { outcome: ExecutionOutcome; reason: CompletionReason }): Promise<void> {
+  private async closeActivation(path: string, fallback?: { outcome: ExecutionOutcome; reason: CompletionReason }, executionId?: string): Promise<void> {
     this.unbindPath(path);
-    const closed = await this.scheduler.close(path, fallback);
+    const closed = await this.scheduler.close(path, fallback, executionId ?? this.executionFor(path)?.executionId);
     if (closed?.cleanup?.failures.length) {
       this.schedulerCleanup = combineCleanup(this.schedulerCleanup, closed.cleanup);
       this.executionFor(path)?.absorbCleanup(closed.cleanup);

@@ -31,7 +31,7 @@ export class StateConflictError extends Error {
   readonly branches: readonly string[];
 
   constructor(key: string, branches: readonly string[]) {
-    super(`State conflict on '${key}' between branches ${branches.join(", ")}`);
+    super(`State conflict on '${key}' between ${branches.join(", ")}`);
     this.name = "StateConflictError";
     this.key = key;
     this.branches = [...branches];

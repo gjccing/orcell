@@ -162,7 +162,7 @@ export class RunStateProjector implements EventSink {
   private readonly instances = new Map<string, ContainerInstanceRecord>();
   private readonly visits = new Map<string, { nodeId: string; visit: VisitRecord }>();
   private readonly attempts = new Map<string, { visitId: string; attempt: AttemptRecord }>();
-  private readonly runningVisit = new Map<string, string>();
+  private readonly runningVisit = new Map<string, Set<string>>();
   private readonly latestVisit = new Map<string, string>();
   private readonly runningAttempt = new Map<string, string>();
   private readonly completedExecutions: string[] = [];
@@ -311,7 +311,9 @@ export class RunStateProjector implements EventSink {
       node.visits.push(visit);
       if (event.visitId) {
         this.visits.set(event.visitId, { nodeId, visit });
-        this.runningVisit.set(nodeId, event.visitId);
+        const running = this.runningVisit.get(nodeId) ?? new Set<string>();
+        running.add(event.visitId);
+        this.runningVisit.set(nodeId, running);
         this.latestVisit.set(nodeId, event.visitId);
         this.completedAttempts.set(event.visitId, []);
       }
@@ -330,7 +332,9 @@ export class RunStateProjector implements EventSink {
       else if (event.payload.status === "failed") this.visitCounts.failed += 1;
       else if (event.payload.status === "cancelled") this.visitCounts.cancelled += 1;
       if (event.visitId) {
-        if (this.runningVisit.get(nodeId) === event.visitId) this.runningVisit.delete(nodeId);
+        const running = this.runningVisit.get(nodeId);
+        running?.delete(event.visitId);
+        if (running && running.size === 0) this.runningVisit.delete(nodeId);
         if (!this.runningVisit.has(nodeId)) this.latestVisit.set(nodeId, event.visitId);
         const completed = this.completedVisits.get(nodeId) ?? [];
         if (!completed.includes(event.visitId)) completed.push(event.visitId);
@@ -531,7 +535,8 @@ export class RunStateProjector implements EventSink {
 
   /** Node summary follows the open visit, identified by visit id, not by event arrival order. */
   private refresh(node: NodeRecord): void {
-    const currentId = this.runningVisit.get(node.nodeId) ?? this.latestVisit.get(node.nodeId);
+    const running = this.runningVisit.get(node.nodeId);
+    const currentId = (running && running.size > 0 ? [...running].at(-1) : undefined) ?? this.latestVisit.get(node.nodeId);
     const current = currentId ? this.visits.get(currentId)?.visit : node.visits.at(-1);
     if (!current) {
       node.status = "not-run";

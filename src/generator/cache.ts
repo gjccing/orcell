@@ -53,6 +53,7 @@ function executionNodes(nodes: readonly ContainerNode[]): unknown[] {
         timeout: node.timeout ?? null,
         mode: node.mode,
         join: node.join ?? null,
+        concurrency: node.concurrency,
       });
       continue;
     }
@@ -102,6 +103,7 @@ export function programIdentity(input: {
       timeout: input.workflow.root.timeout ?? null,
       mode: input.workflow.root.mode,
       join: input.workflow.root.join ?? null,
+      concurrency: input.workflow.root.concurrency,
     },
     artifacts: input.build.artifacts.map((artifact) => ({
       id: artifact.id,

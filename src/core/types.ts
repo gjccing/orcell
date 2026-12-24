@@ -134,6 +134,8 @@ export interface ContainerDefinition {
   lifetime?: number;
   /** Per-instance timeout in milliseconds. Omitted means unlimited. */
   timeout?: number;
+  /** Maximum instances this activation may run at once. Omitted means 1. */
+  concurrency: number;
 }
 
 /** Nested container. XML `<scope name>` maps here. The name is one path segment. */

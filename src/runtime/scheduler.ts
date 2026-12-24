@@ -42,6 +42,7 @@ export interface ContainerSchedule {
   timeout?: number;
   isolated?: boolean;
   executionId?: string;
+  concurrency?: number;
 }
 
 export interface InstanceLease {
@@ -76,6 +77,10 @@ export interface SchedulerActivation {
   lifetimeDeadline?: number;
   lifetimeStop: AbortController;
   currentInstance?: InstanceLease;
+  readonly leases: Map<string, InstanceLease>;
+  highestOutputIndex: number;
+  slotWaiters: Array<() => void>;
+  admissionChain: Promise<void>;
   pendingEvent?: TriggerEvent;
   startedAt: number;
   resources: ResourceBag;
@@ -88,6 +93,10 @@ export interface SchedulerActivation {
 export class ContainerScheduler {
   private readonly activations = new Map<string, SchedulerActivation>();
   private readonly retained = new Map<string, SchedulerActivation>();
+  private readonly byPath = new Map<string, SchedulerActivation[]>();
+  private readonly retainedByPath = new Map<string, SchedulerActivation>();
+  peakActiveInstances = 0;
+  queueHighWater = 0;
 
   constructor(
     private readonly registry: TriggerRegistry,
@@ -96,11 +105,20 @@ export class ContainerScheduler {
   ) {}
 
   get(path: string): SchedulerActivation | undefined {
-    return this.activations.get(path) ?? this.retained.get(path);
+    const active = this.byPath.get(path);
+    return active?.at(-1) ?? this.retainedByPath.get(path);
+  }
+
+  getAll(path: string): SchedulerActivation[] {
+    return [...(this.byPath.get(path) ?? [])];
+  }
+
+  getByExecution(executionId: string): SchedulerActivation | undefined {
+    return this.activations.get(executionId) ?? this.retained.get(executionId);
   }
 
   hasActiveActivation(path: string): boolean {
-    return this.activations.has(path);
+    return (this.byPath.get(path)?.length ?? 0) > 0;
   }
 
   activationCount(): number {
@@ -119,7 +137,9 @@ export class ContainerScheduler {
     let count = 0;
     for (const activation of this.activations.values()) {
       if (activation.lifetimeTimer) count += 1;
-      if (activation.currentInstance?.timeoutTimer) count += 1;
+      for (const lease of activation.leases.values()) {
+        if (lease.timeoutTimer) count += 1;
+      }
     }
     return count;
   }
@@ -128,14 +148,15 @@ export class ContainerScheduler {
     args: readonly string[];
     signal: AbortSignal;
   }): Promise<SchedulerActivation> {
-    if (this.activations.has(schedule.path)) {
+    const executionId = schedule.executionId ?? schedule.path;
+    if (this.activations.has(executionId)) {
       throw new Error(`Container '${schedule.path}' already has an activation`);
     }
     const startedAt = this.clock.now();
     const activation: SchedulerActivation = {
       path: schedule.path,
-      executionId: schedule.executionId ?? schedule.path,
-      schedule,
+      executionId,
+      schedule: { ...schedule, concurrency: schedule.concurrency ?? 1 },
       state: "initializing",
       runsUsed: 0,
       instanceIndex: 0,
@@ -149,11 +170,18 @@ export class ContainerScheduler {
       subscriptionDisposed: false,
       lastSuccessfulOutput: { present: false },
       lifetimeStop: new AbortController(),
+      leases: new Map(),
+      highestOutputIndex: 0,
+      slotWaiters: [],
+      admissionChain: Promise.resolve(),
       startedAt,
       resources: new ResourceBag(),
       ...(schedule.lifetime !== undefined ? { lifetimeDeadline: startedAt + schedule.lifetime } : {}),
     };
-    this.activations.set(schedule.path, activation);
+    this.activations.set(executionId, activation);
+    const stacked = this.byPath.get(schedule.path) ?? [];
+    stacked.push(activation);
+    this.byPath.set(schedule.path, stacked);
     this.armLifetime(activation);
     await this.events.publish({
       type: "container-activation-start",
@@ -208,12 +236,13 @@ export class ContainerScheduler {
       return activation;
     } catch (error) {
       if (input.signal.aborted) {
-        this.recordOutcome(
-          schedule.path,
-          isTimeout(input.signal.reason) || isTimeout(error) ? "timed-out" : "cancelled",
-          isTimeout(input.signal.reason) || isTimeout(error) ? "timeout" : "cancelled",
-        );
-        await this.close(schedule.path);
+      this.recordOutcome(
+        schedule.path,
+        isTimeout(input.signal.reason) || isTimeout(error) ? "timed-out" : "cancelled",
+        isTimeout(input.signal.reason) || isTimeout(error) ? "timeout" : "cancelled",
+        executionId,
+      );
+      await this.close(schedule.path, undefined, executionId);
         throw this.signalError(input.signal, error);
       }
       if (this.isLifetimeCancellation(error, activation, activation.lifetimeStop.signal) && !isTimeout(error)) {
@@ -225,23 +254,53 @@ export class ContainerScheduler {
         schedule.path,
         isTimeout(error) ? "timed-out" : isCancelled(error) ? "cancelled" : "failed",
         isTimeout(error) ? "timeout" : isCancelled(error) ? "cancelled" : "provider-init",
+        executionId,
       );
-      await this.close(schedule.path);
+      await this.close(schedule.path, undefined, executionId);
       throw error;
     }
   }
 
   async takeInstance(path: string, signal: AbortSignal): Promise<TriggerEvent | undefined> {
-    const activation = this.require(path);
-    if (activation.admissionPending || activation.currentInstance) {
+    return this.admit(this.require(path), signal);
+  }
+
+  async takeByExecution(executionId: string, signal: AbortSignal): Promise<TriggerEvent | undefined> {
+    return this.admit(this.requireExecution(executionId), signal);
+  }
+
+  private async admit(activation: SchedulerActivation, signal: AbortSignal): Promise<TriggerEvent | undefined> {
+    const path = activation.path;
+    const concurrency = activation.schedule.concurrency ?? 1;
+    if (concurrency === 1 && (activation.admissionPending || activation.currentInstance || activation.leases.size > 0)) {
       throw new LifecycleError(`Container '${path}' already has an active instance admission`);
     }
-    activation.admissionPending = true;
+    if (concurrency === 1) activation.admissionPending = true;
+    if (concurrency > 1) {
+      await this.waitForSlot(activation, signal);
+      if (activation.stopInstances || activation.lifetimeExpired || signal.aborted) {
+        if (signal.aborted) this.throwIfSignalAborted(signal);
+        if (activation.lifetimeExpired) this.markDraining(activation);
+        return undefined;
+      }
+    }
+    let releaseChain: () => void = () => undefined;
+    if (concurrency > 1) {
+      const previous = activation.admissionChain;
+      activation.admissionChain = new Promise<void>((resolve) => {
+        releaseChain = resolve;
+      });
+      await previous;
+      activation.admissionPending = true;
+    }
     try {
       await this.observeDeadline(activation);
       this.throwIfSignalAborted(signal);
       if (activation.stopInstances || activation.lifetimeExpired || this.runsExhausted(activation)) {
         if (activation.lifetimeExpired) this.markDraining(activation);
+        return undefined;
+      }
+      if (this.activeCount(activation) >= concurrency) {
         return undefined;
       }
       activation.state = "waiting";
@@ -275,10 +334,12 @@ export class ContainerScheduler {
       }
       const cloned = cloneTriggerEvent(event);
       activation.pendingEvent = undefined;
-      activation.currentInstance = {
+      const lease: InstanceLease = {
         index: activation.instanceIndex + 1,
         event: cloned,
       };
+      activation.currentInstance = lease;
+      activation.leases.set(`pending:${lease.index}`, lease);
       activation.runsUsed += 1;
       activation.instanceIndex += 1;
       activation.state = "running";
@@ -292,41 +353,63 @@ export class ContainerScheduler {
           runsUsed: activation.runsUsed,
         }),
       });
-      this.armInstanceTimeout(activation);
+      this.armInstanceTimeout(activation, lease);
+      this.peakActiveInstances = Math.max(this.peakActiveInstances, this.totalActiveInstances());
       return cloned;
     } finally {
       activation.admissionPending = false;
+      releaseChain();
     }
   }
 
-  bindInstance(path: string, instanceId: string): void {
-    const activation = this.activations.get(path);
-    if (!activation?.currentInstance) return;
-    if (activation.currentInstance.instanceId && activation.currentInstance.instanceId !== instanceId) {
+  bindInstance(path: string, instanceId: string, executionId?: string): void {
+    const activation = executionId ? this.activations.get(executionId) : this.byPath.get(path)?.at(-1);
+    if (!activation) return;
+    const lease = [...activation.leases.values()].find((item) => !item.instanceId) ?? activation.currentInstance;
+    if (!lease) return;
+    if (lease.instanceId && lease.instanceId !== instanceId) {
       throw new Error(`Container '${path}' instance lease is already bound`);
     }
-    activation.currentInstance.instanceId = instanceId;
+    const pendingKey = `pending:${lease.index}`;
+    activation.leases.delete(pendingKey);
+    lease.instanceId = instanceId;
+    activation.leases.set(instanceId, lease);
+    activation.currentInstance = lease;
   }
 
-  requestStop(path: string, reason: CompletionReason = "exit-scope"): void {
-    const activation = this.activations.get(path);
+  requestStop(path: string, reason: CompletionReason = "exit-scope", executionId?: string): void {
+    const activation = executionId ? this.activations.get(executionId) : this.byPath.get(path)?.at(-1);
     if (!activation) return;
     activation.stopInstances = true;
     if (!activation.reason) activation.reason = reason;
   }
 
-  instanceSignal(path: string, parent?: AbortSignal): AbortSignal | undefined {
-    return this.activations.get(path)?.currentInstance?.timeoutController?.signal ?? parent;
+  instanceSignal(path: string, parent?: AbortSignal, instanceId?: string, executionId?: string): AbortSignal | undefined {
+    const activation = executionId
+      ? this.activations.get(executionId) ?? this.retained.get(executionId)
+      : this.byPath.get(path)?.at(-1);
+    if (!activation) return parent;
+    if (instanceId) {
+      const lease = activation.leases.get(instanceId);
+      if (lease?.timeoutController) return lease.timeoutController.signal;
+      return parent;
+    }
+    if (activation.currentInstance?.timeoutController) return activation.currentInstance.timeoutController.signal;
+    return parent;
   }
 
-  recordSuccess(path: string, value: unknown, present: boolean): void {
-    const activation = this.activations.get(path);
+  recordSuccess(path: string, value: unknown, present: boolean, index?: number, executionId?: string): void {
+    const activation = executionId ? this.activations.get(executionId) : this.byPath.get(path)?.at(-1);
     if (!activation || !present) return;
-    activation.lastSuccessfulOutput = { present: true, value };
+    const committed = index ?? activation.currentInstance?.index ?? activation.instanceIndex;
+    if (committed >= activation.highestOutputIndex) {
+      activation.highestOutputIndex = committed;
+      activation.lastSuccessfulOutput = { present: true, value };
+    }
   }
 
-  recordOutcome(path: string, outcome: ExecutionOutcome, reason: CompletionReason): void {
-    const activation = this.activations.get(path);
+  recordOutcome(path: string, outcome: ExecutionOutcome, reason: CompletionReason, executionId?: string): void {
+    const activation = executionId ? this.activations.get(executionId) : this.byPath.get(path)?.at(-1);
     if (!activation) return;
     if (activation.outcome === "failed" || activation.outcome === "timed-out") return;
     if (activation.outcome === "cancelled" && outcome !== "failed" && outcome !== "timed-out") return;
@@ -337,9 +420,11 @@ export class ContainerScheduler {
     if (outcome !== "succeeded") activation.stopInstances = true;
   }
 
-  clearInstanceTimeout(path: string): void {
-    const activation = this.activations.get(path) ?? this.retained.get(path);
-    const lease = activation?.currentInstance;
+  clearInstanceTimeout(path: string, instanceId?: string, executionId?: string): void {
+    const activation = executionId
+      ? this.activations.get(executionId) ?? this.retained.get(executionId)
+      : this.byPath.get(path)?.at(-1) ?? this.retainedByPath.get(path);
+    const lease = instanceId ? activation?.leases.get(instanceId) : activation?.currentInstance;
     if (!lease) return;
     lease.timeoutTimer?.clear();
     lease.timeoutTimer = undefined;
@@ -348,36 +433,48 @@ export class ContainerScheduler {
     lease.timeoutController = undefined;
   }
 
-  ownInstanceTimeout(path: string, instance: { own(resource: { name: string; close(): void }): void; cancel(reason?: unknown): void }): void {
-    const activation = this.activations.get(path);
-    const timeout = activation?.currentInstance?.timeoutController?.signal;
-    if (!activation?.currentInstance || !timeout) return;
+  ownInstanceTimeout(path: string, instance: { instanceId?: string; own(resource: { name: string; close(): void }): void; cancel(reason?: unknown): void }, executionId?: string): void {
+    const activation = executionId ? this.activations.get(executionId) : this.byPath.get(path)?.at(-1);
+    const lease = instance.instanceId
+      ? activation?.leases.get(instance.instanceId) ?? activation?.currentInstance
+      : activation?.currentInstance;
+    const timeout = lease?.timeoutController?.signal;
+    if (!activation || !lease || !timeout) return;
     const onTimeout = () => instance.cancel(timeout.reason);
     if (timeout.aborted) onTimeout();
     else timeout.addEventListener("abort", onTimeout);
-    activation.currentInstance.timeoutUnlink = () => timeout.removeEventListener("abort", onTimeout);
+    lease.timeoutUnlink = () => timeout.removeEventListener("abort", onTimeout);
     instance.own({
       name: `instance-timeout:${path}`,
       close: () => {
         timeout.removeEventListener("abort", onTimeout);
-        if (activation.currentInstance) activation.currentInstance.timeoutUnlink = undefined;
+        lease.timeoutUnlink = undefined;
       },
     });
   }
 
-  async finishInstance(path: string, outcome: ExecutionOutcome, reason?: CompletionReason): Promise<boolean> {
-    const activation = this.require(path);
-    this.clearInstanceTimeout(path);
-    activation.currentInstance = undefined;
+  async finishInstance(path: string, outcome: ExecutionOutcome, reason?: CompletionReason, instanceId?: string, executionId?: string): Promise<boolean> {
+    const activation = executionId ? this.requireExecution(executionId) : this.require(path);
+    const lease = instanceId ? activation.leases.get(instanceId) ?? [...activation.leases.values()].find((item) => item.instanceId === instanceId) : activation.currentInstance;
+    this.clearInstanceTimeout(path, lease?.instanceId);
+    if (lease?.instanceId) activation.leases.delete(lease.instanceId);
+    else if (lease) activation.leases.delete(`pending:${lease.index}`);
+    if (activation.currentInstance === lease) activation.currentInstance = [...activation.leases.values()].at(-1);
     activation.pendingEvent = undefined;
     activation.admissionPending = false;
+    this.releaseSlot(activation);
     if (outcome !== "succeeded") {
       this.recordOutcome(path, outcome, reason ?? (outcome === "cancelled" ? "cancelled" : outcome === "timed-out" ? "timeout" : "body"));
+      this.cancelLeases(activation);
       return false;
     }
     await this.observeDeadline(activation);
     if (this.runsExhausted(activation)) {
       await this.publishRunsExhausted(activation);
+    }
+    if (activation.leases.size > 0) {
+      activation.state = "running";
+      return !(activation.stopInstances || activation.lifetimeExpired || this.runsExhausted(activation));
     }
     if (activation.stopInstances || activation.lifetimeExpired || this.runsExhausted(activation)) {
       if (activation.lifetimeExpired) this.markDraining(activation);
@@ -395,19 +492,28 @@ export class ContainerScheduler {
     return true;
   }
 
-  async close(path: string, fallback?: { outcome: ExecutionOutcome; reason: CompletionReason }): Promise<SchedulerActivation | undefined> {
-    const activation = this.activations.get(path) ?? this.retained.get(path);
+  async close(path: string, fallback?: { outcome: ExecutionOutcome; reason: CompletionReason }, executionId?: string): Promise<SchedulerActivation | undefined> {
+    const activation = executionId
+      ? this.activations.get(executionId) ?? this.retained.get(executionId)
+      : this.byPath.get(path)?.at(-1) ?? this.retainedByPath.get(path);
     if (!activation) return undefined;
     if (activation.closing) return activation.closing;
     activation.closing = this.closeOnce(activation, fallback);
     return activation.closing;
   }
 
+  async closeByExecution(executionId: string, fallback?: { outcome: ExecutionOutcome; reason: CompletionReason }): Promise<SchedulerActivation | undefined> {
+    const activation = this.activations.get(executionId) ?? this.retained.get(executionId);
+    if (!activation) return undefined;
+    return this.close(activation.path, fallback, executionId);
+  }
+
   async closeAll(fallback?: { outcome: ExecutionOutcome; reason: CompletionReason }): Promise<CleanupResult> {
     const failures: CleanupResult["failures"] = [];
-    for (const path of [...this.activations.keys()].reverse()) {
+    for (const activation of [...this.activations.values()].reverse()) {
+      const path = activation.path;
       try {
-        const closed = await this.close(path, fallback);
+        const closed = await this.close(path, fallback, activation.executionId);
         if (closed?.cleanup) failures.push(...closed.cleanup.failures);
       } catch (error) {
         failures.push({
@@ -439,7 +545,7 @@ export class ContainerScheduler {
     }
     activation.lifetimeTimer?.clear();
     activation.lifetimeTimer = undefined;
-    this.clearInstanceTimeout(activation.path);
+    for (const lease of activation.leases.values()) this.clearLeaseTimeout(lease);
     this.finalizeOutcome(activation, fallback);
     const cleanup = await activation.resources.close();
     this.mergeCleanup(activation, cleanup);
@@ -448,8 +554,12 @@ export class ContainerScheduler {
       activation.reason = "cleanup";
       activation.state = "failed";
     }
-    this.activations.delete(activation.path);
-    this.retained.set(activation.path, activation);
+    this.activations.delete(activation.executionId);
+    this.retained.set(activation.executionId, activation);
+    const stacked = (this.byPath.get(activation.path) ?? []).filter((item) => item !== activation);
+    if (stacked.length > 0) this.byPath.set(activation.path, stacked);
+    else this.byPath.delete(activation.path);
+    this.retainedByPath.set(activation.path, activation);
     if (!activation.terminalPublished) {
       activation.terminalPublished = true;
       await this.events.publish({
@@ -463,9 +573,11 @@ export class ContainerScheduler {
       });
     }
     activation.currentInstance = undefined;
+    activation.leases.clear();
     activation.pendingEvent = undefined;
     activation.subscription = undefined;
     activation.admissionPending = false;
+    this.releaseSlot(activation);
     return activation;
   }
 
@@ -497,9 +609,59 @@ export class ContainerScheduler {
   }
 
   private require(path: string): SchedulerActivation {
-    const activation = this.activations.get(path);
+    const activation = this.byPath.get(path)?.at(-1);
     if (!activation) throw new Error(`Container '${path}' has no activation`);
     return activation;
+  }
+
+  private requireExecution(executionId: string): SchedulerActivation {
+    const activation = this.activations.get(executionId);
+    if (!activation) throw new Error(`Container execution '${executionId}' has no activation`);
+    return activation;
+  }
+
+  private totalActiveInstances(): number {
+    let count = 0;
+    for (const activation of this.activations.values()) count += activation.leases.size;
+    return count;
+  }
+
+  private activeCount(activation: SchedulerActivation): number {
+    return activation.leases.size;
+  }
+
+  private async waitForSlot(activation: SchedulerActivation, signal: AbortSignal): Promise<void> {
+    while (this.activeCount(activation) >= (activation.schedule.concurrency ?? 1)) {
+      if (activation.stopInstances || activation.lifetimeExpired || signal.aborted) return;
+      this.queueHighWater = Math.max(this.queueHighWater, activation.slotWaiters.length + 1);
+      await new Promise<void>((resolve, reject) => {
+        const onAbort = () => {
+          reject(this.signalError(signal));
+        };
+        if (signal.aborted) {
+          reject(this.signalError(signal));
+          return;
+        }
+        signal.addEventListener("abort", onAbort, { once: true });
+        activation.slotWaiters.push(() => {
+          signal.removeEventListener("abort", onAbort);
+          resolve();
+        });
+      });
+    }
+  }
+
+  private releaseSlot(activation: SchedulerActivation): void {
+    const waiter = activation.slotWaiters.shift();
+    waiter?.();
+  }
+
+  private cancelLeases(activation: SchedulerActivation): void {
+    for (const lease of activation.leases.values()) {
+      if (lease.timeoutController && !lease.timeoutController.signal.aborted) {
+        lease.timeoutController.abort(new CancelledError());
+      }
+    }
   }
 
   private runsExhausted(activation: SchedulerActivation): boolean {
@@ -531,16 +693,25 @@ export class ContainerScheduler {
     });
   }
 
-  private armInstanceTimeout(activation: SchedulerActivation): void {
-    this.clearInstanceTimeout(activation.path);
-    if (activation.schedule.timeout === undefined || !activation.currentInstance) return;
+  private armInstanceTimeout(activation: SchedulerActivation, lease = activation.currentInstance): void {
+    if (!lease) return;
+    this.clearLeaseTimeout(lease);
+    if (activation.schedule.timeout === undefined) return;
     const controller = new AbortController();
-    activation.currentInstance.timeoutController = controller;
-    activation.currentInstance.timeoutTimer = this.clock.setTimeout(() => {
+    lease.timeoutController = controller;
+    lease.timeoutTimer = this.clock.setTimeout(() => {
       if (!controller.signal.aborted) {
         controller.abort(new TimeoutError(`Container '${activation.path}' timed out after ${activation.schedule.timeout}ms`));
       }
     }, activation.schedule.timeout);
+  }
+
+  private clearLeaseTimeout(lease: InstanceLease): void {
+    lease.timeoutTimer?.clear();
+    lease.timeoutTimer = undefined;
+    lease.timeoutUnlink?.();
+    lease.timeoutUnlink = undefined;
+    lease.timeoutController = undefined;
   }
 
   private async expireLifetime(activation: SchedulerActivation): Promise<void> {
@@ -670,7 +841,7 @@ export class ContainerScheduler {
   ): Promise<boolean> {
     if (signal.aborted) throw this.signalError(signal, error);
     if (isTimeout(error)) {
-      this.recordOutcome(activation.path, "timed-out", "timeout");
+      this.recordOutcome(activation.path, "timed-out", "timeout", activation.executionId);
       throw error;
     }
     if (this.isLifetimeCancellation(error, activation, waitSignal)) {

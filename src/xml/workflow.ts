@@ -148,6 +148,7 @@ function parseSchedule(element: XmlElement, root: boolean, registry: TriggerRegi
   timeout?: number;
   mode: ExecutionMode;
   join?: JoinMode;
+  concurrency: number;
 } {
   const trigger = parseTrigger(element, root);
   const timeout = timeoutMilliseconds(element);
@@ -158,7 +159,22 @@ function parseSchedule(element: XmlElement, root: boolean, registry: TriggerRegi
     ...(lifetime !== undefined ? { lifetime } : {}),
     ...(timeout !== undefined ? { timeout } : {}),
     ...parseModeJoin(element),
+    concurrency: parseConcurrency(element),
   };
+}
+
+function parseConcurrency(element: XmlElement): number {
+  const raw = optional(element, "concurrency");
+  if (raw === undefined) return 1;
+  const text = raw.trim();
+  if (!/^[0-9]+$/.test(text)) {
+    throw new Error(`<${element.name}> @concurrency must be a positive integer`);
+  }
+  const value = Number(text);
+  if (!Number.isSafeInteger(value) || value < 1) {
+    throw new Error(`<${element.name}> @concurrency must be a positive integer`);
+  }
+  return value;
 }
 
 function parseJsonObject(raw: string, label: string): Record<string, unknown> {
@@ -288,6 +304,7 @@ function parseNodes(root: XmlElement, scopes: readonly string[], registry: Trigg
         runs: nestedSchedule.runs,
         ...(nestedSchedule.lifetime !== undefined ? { lifetime: nestedSchedule.lifetime } : {}),
         ...(nestedSchedule.timeout !== undefined ? { timeout: nestedSchedule.timeout } : {}),
+        concurrency: nestedSchedule.concurrency,
         nodes: nestedContent.nodes,
         ...(nestedContent.output ? { output: nestedContent.output } : {}),
       };
@@ -369,6 +386,7 @@ export function parseWorkflow(root: XmlElement, registry: TriggerRegistry = crea
       runs: schedule.runs,
       ...(schedule.lifetime !== undefined ? { lifetime: schedule.lifetime } : {}),
       ...(schedule.timeout !== undefined ? { timeout: schedule.timeout } : {}),
+      concurrency: schedule.concurrency,
       nodes: content.nodes,
       ...(content.output ? { output: content.output } : {}),
     },

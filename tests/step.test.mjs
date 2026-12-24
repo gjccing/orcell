@@ -486,7 +486,7 @@ test('build integrity and generated programs still run under Node.js', async () 
     <step name="n" executor="code">export default () => 7</step>
   </workflow>`);
   const product = await buildWorkflowFile(file);
-  assert.equal(product.runtimeAbi, '12');
+  assert.equal(product.runtimeAbi, '13');
   assert.equal(await executeBuiltProgram(product), 7);
   const direct = spawnSync(process.execPath, [product.programPath], { encoding: 'utf8', cwd: dir, timeout: 20000 });
   assert.equal(direct.status, 0, direct.stderr);

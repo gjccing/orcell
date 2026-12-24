@@ -211,6 +211,11 @@
         <xs:documentation>只在 mode="parallel" 時有效。all 等待全部成功。race 採用第一個成功 Branch。省略時為 all。</xs:documentation>
       </xs:annotation>
     </xs:attribute>
+    <xs:attribute name="concurrency" type="xs:string" use="optional">
+      <xs:annotation>
+        <xs:documentation>同一個 Activation 可以同時執行的 Instance 數量。正整數。省略時為 1。</xs:documentation>
+      </xs:annotation>
+    </xs:attribute>
   </xs:complexType>
 
   <xs:element name="workflow">
@@ -270,7 +275,12 @@
           <xs:documentation>只在 mode="parallel" 時有效。all 等待全部成功。race 採用第一個成功 Branch。省略時為 all。</xs:documentation>
         </xs:annotation>
       </xs:attribute>
-    </xs:complexType>
+      <xs:attribute name="concurrency" type="xs:string" use="optional">
+        <xs:annotation>
+          <xs:documentation>根容器同一個 Activation 可以同時執行的 Instance 數量。正整數。省略時為 1。</xs:documentation>
+        </xs:annotation>
+      </xs:attribute>
+  </xs:complexType>
 
     <xs:key name="inputNames">
       <xs:selector xpath=".//input"/>

@@ -20,5 +20,7 @@ These decisions are not fully recoverable from a single source file.
 - Phase 2.8 adds a bounded Worker Manager. Sequential workflows still reuse workers. Default capacity is one worker. Each worker runs one active attempt. Invocation responses are correlated by request id. The manager does not retry a delivered step.
 - Phase 2.9 adds container `mode="sequential|parallel"` and parallel `join="all|race"`. Direct children of a parallel container run as branches with independent generated functions, context snapshots, and cancellation. Join-all merges distinct state keys in XML order and rejects conflicts. Join-race commits only the first successful branch. Goto and direct exit cannot cross a parallel boundary. Worker capacity stays independent of branch count.
 - Generator version 13 and runtime ABI 12 reject older generated programs that do not emit parallel branch functions.
-- Concurrency, sandboxing, and cross-run persistence are deferred.
+- Phase 2.10 adds container `concurrency`. One activation may run multiple instances up to that bound. Mode still controls execution inside one instance. Runs still count admitted instances. Successful output is the highest committed instance index. A final instance failure cancels sibling instances. Goto cannot leave an activation whose concurrency is greater than 1.
+- Generator version 14 and runtime ABI 13 reject older generated programs that do not schedule concurrent instances.
+- Sandboxing and cross-run persistence are deferred.
 - A CLI `SIGKILL` can still leave a detached process group. That remains technical debt.

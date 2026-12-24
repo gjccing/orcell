@@ -26,6 +26,7 @@ interface ContainerBoundary {
   output?: OutputNode;
   join?: JoinMode;
   branches?: ParallelBranch[];
+  concurrency?: number;
   trigger?: { type: string; config: Record<string, unknown> };
   schedule?: {
     trigger: { type: string; config: Record<string, unknown> };
@@ -33,6 +34,7 @@ interface ContainerBoundary {
     lifetime?: number;
     timeout?: number;
     isolated?: boolean;
+    concurrency?: number;
   };
 }
 
@@ -68,6 +70,7 @@ function schedule(
   output?: OutputNode,
   mode: "sequential" | "parallel" = "sequential",
   join: JoinMode = "all",
+  concurrency = 1,
 ): ProgramOp[] {
   const inputs: ProgramOp[] = [];
   const rest: ProgramOp[] = [];
@@ -104,11 +107,12 @@ function schedule(
           trigger: { type: node.trigger, config: node.triggerConfig },
           runs: node.runs,
           isolated: node.isolated,
+          concurrency: node.concurrency,
           ...(node.lifetime !== undefined ? { lifetime: node.lifetime } : {}),
           ...(node.timeout !== undefined ? { timeout: node.timeout } : {}),
         },
       });
-      rest.push(...schedule(node.nodes, nested, childHidden, node.isolated, node.output, node.mode, node.join ?? "all"));
+      rest.push(...schedule(node.nodes, nested, childHidden, node.isolated, node.output, node.mode, node.join ?? "all", node.concurrency));
       rest.push({
         type: "leave",
         path,
@@ -121,13 +125,13 @@ function schedule(
   }
   const path = containerPath(scopes);
   return [
-    { type: "wait", path, scopes, isolated },
+    { type: "wait", path, scopes, isolated, concurrency },
     ...inputs,
     ...(isolated ? [{ type: "seal" as const, path, scopes, isolated: true }] : []),
     ...(mode === "parallel"
-      ? [{ type: "parallel" as const, path, scopes, isolated, join, branches }]
+      ? [{ type: "parallel" as const, path, scopes, isolated, join, branches, concurrency }]
       : rest),
-    { type: "repeat", path, scopes, isolated, ...(output ? { output } : {}) },
+    { type: "repeat", path, scopes, isolated, concurrency, ...(output ? { output } : {}) },
   ];
 }
 
@@ -167,11 +171,12 @@ function branchOps(branch: ParallelBranch): ProgramOp[] {
         trigger: { type: node.trigger, config: node.triggerConfig },
         runs: node.runs,
         isolated: node.isolated,
+        concurrency: node.concurrency,
         ...(node.lifetime !== undefined ? { lifetime: node.lifetime } : {}),
         ...(node.timeout !== undefined ? { timeout: node.timeout } : {}),
       },
     },
-    ...schedule(node.nodes, nested, childHidden, node.isolated, node.output, node.mode, node.join ?? "all"),
+    ...schedule(node.nodes, nested, childHidden, node.isolated, node.output, node.mode, node.join ?? "all", node.concurrency),
     { type: "leave", path, scopes: nested, isolated: node.isolated },
   ];
 }
@@ -257,6 +262,7 @@ export function describeProgram(workflow: Workflow): {
     workflow.root.output,
     workflow.root.mode,
     workflow.root.join ?? "all",
+    workflow.root.concurrency,
   );
   const steps = scheduledNodes(ops);
   return {
@@ -279,7 +285,7 @@ function collectTargets(ops: readonly ProgramOp[]): Map<string, { pc: number; sc
   return targets;
 }
 
-function emitCases(ops: readonly ProgramOp[], state: EmitState, branch: boolean): string[] {
+function emitCases(ops: readonly ProgramOp[], state: EmitState, branch: boolean, instanceBody = false): string[] {
   const waitPc = new Map<string, number>();
   const afterRepeat = new Map<string, number>();
   ops.forEach((entry, index) => {
@@ -288,9 +294,11 @@ function emitCases(ops: readonly ProgramOp[], state: EmitState, branch: boolean)
   });
   const targets = collectTargets(ops);
   const cases: string[] = [];
+  let skipUntil = -1;
   for (let index = 0; index < ops.length; index += 1) {
     const op = ops[index]!;
     const next = index + 1;
+    if (index <= skipUntil) continue;
     if (isBoundary(op)) {
       if (op.type === "enter") {
         cases.push(`    case ${index}: { // ${comment(`${op.type} ${op.path}`)}
@@ -309,6 +317,30 @@ function emitCases(ops: readonly ProgramOp[], state: EmitState, branch: boolean)
         continue;
       }
       if (op.type === "wait") {
+        if ((op.concurrency ?? 1) > 1) {
+          const repeatIndex = ops.findIndex((entry, entryIndex) => entryIndex > index && isBoundary(entry) && entry.type === "repeat" && entry.path === op.path);
+          const body = ops.slice(index + 1, repeatIndex === -1 ? ops.length : repeatIndex);
+          const repeat = repeatIndex === -1 ? undefined : ops[repeatIndex];
+          const outputArg = repeat && isBoundary(repeat) && repeat.output
+            ? literal({ expression: repeat.output.expression, scopes: repeat.scopes })
+            : "undefined";
+          const name = emitInstanceFunction(body, state);
+          const after = repeatIndex === -1 ? next : repeatIndex + 1;
+          cases.push(`    case ${index}: { // ${comment(`instances ${op.path} concurrency ${op.concurrency}`)}
+      const ran = await runtime.runInstances(${literal(op.path)}, ${literal(Boolean(op.isolated))}, ${name}, ${outputArg});
+      if (ran.exitAll) {
+        await runtime.unwindContainers([]);
+        completed = false;
+        pc = ${ops.length};
+      } else {
+        result = ran.result;
+        pc = ${after};
+      }
+      break;
+    }`);
+          skipUntil = repeatIndex === -1 ? ops.length : repeatIndex;
+          continue;
+        }
         cases.push(`    case ${index}: { // ${comment(`${op.type} ${op.path}`)}
       pc = await runtime.takeInstance(${literal(op.path)}, ${literal(Boolean(op.isolated))}) ? ${next} : ${afterRepeat.get(op.path) ?? next};
       break;
@@ -391,7 +423,7 @@ function emitCases(ops: readonly ProgramOp[], state: EmitState, branch: boolean)
       const boundary = node.stop === "all" ? [] : scopes;
       const path = containerPath(boundary);
       const repeatTo = ops.findIndex((entry, entryIndex) => entryIndex > index && isBoundary(entry) && entry.type === "repeat" && entry.path === path);
-      const leaveTo = repeatTo === -1 ? indexAfterScope(ops, index, boundary) : repeatTo;
+      const leaveTo = repeatTo === -1 ? (instanceBody ? ops.length : indexAfterScope(ops, index, boundary)) : repeatTo;
       cases.push(`    case ${index}: { // ${comment(`exit ${node.identity.path}${node.identity.source ? ` line ${node.identity.source.line}` : ""}`)}
       await runtime.runNode(${nodeMeta(node, scopes)}, async () => {
         const value = await runtime.evaluate(${literal(node.condition)}, ${literal(scopes)});
@@ -449,6 +481,26 @@ ${cases.join("\n")}
   return name;
 }
 
+function emitInstanceFunction(ops: readonly ProgramOp[], state: EmitState): string {
+  const name = `instance${state.nextBranch}`;
+  state.nextBranch += 1;
+  const cases = emitCases(ops, state, false, true);
+  state.functions.push(`async function ${name}(runtime) {
+  let result;
+  let completed = true;
+  let pc = 0;
+  while (pc >= 0 && pc < ${ops.length}) {
+    switch (pc) {
+${cases.join("\n")}
+      default:
+        pc = -1;
+    }
+  }
+  return { exitAll: !completed, result, completed };
+}`);
+  return name;
+}
+
 /** Generate an ESM workflow program with resolved control flow. */
 export class JavaScriptProgramGenerator implements ProgramGenerator {
   readonly target = "javascript-esm";
@@ -470,6 +522,7 @@ export class JavaScriptProgramGenerator implements ProgramGenerator {
       input.workflow.root.output,
       input.workflow.root.mode,
       input.workflow.root.join ?? "all",
+      input.workflow.root.concurrency,
     );
     const described = describeProgram(input.workflow);
     const state: EmitState = { build: input.build, functions: [], nextBranch: 0 };
@@ -505,6 +558,7 @@ async function run(runtime) {
     isolated: false,
     ...(input.workflow.root.lifetime !== undefined ? { lifetime: input.workflow.root.lifetime } : {}),
     ...(input.workflow.root.timeout !== undefined ? { timeout: input.workflow.root.timeout } : {}),
+    concurrency: input.workflow.root.concurrency,
   })});
   let pc = 0;
   while (pc >= 0 && pc < ${ops.length}) {

@@ -1,6 +1,7 @@
 import type { TriggerEvent } from "../triggers/types.js";
 import { cloneTriggerEvent } from "../triggers/types.js";
-import { readState, writableStateKey } from "./path.js";
+import { StateConflictError } from "./errors.js";
+import { readState, resolveStatePath, writableStateKey } from "./path.js";
 
 interface ScopeNode {
   state: Record<string, unknown>;
@@ -76,6 +77,9 @@ export class WorkflowContext {
   private importing = false;
   private readonly triggerEvents: Array<{ token: symbol; event: TriggerEvent }> = [];
   private readonly writes = new Map<string, unknown>();
+  private readonly versions = new Map<string, number>();
+  private readonly reads = new Set<string>();
+  private trackReads = false;
 
   private frame(): ContextFrame {
     return this.frames.at(-1) ?? this.frames[0]!;
@@ -122,7 +126,34 @@ export class WorkflowContext {
     const nodes = chain(this.root, scopes);
     const isolation = this.isolation;
     const states = nodes.map((node, index) => (index < isolation.length ? {} : node.state));
-    return readState(states, scopes, path) as T | undefined;
+    const value = readState(states, scopes, path) as T | undefined;
+    if (this.trackReads) this.noteRead(path, scopes);
+    return value;
+  }
+
+  enableReadTracking(): void {
+    this.trackReads = true;
+  }
+
+  recordedReads(): ReadonlySet<string> {
+    return this.reads;
+  }
+
+  versionOf(address: string): number {
+    return this.versions.get(address) ?? 0;
+  }
+
+  snapshotVersions(): Map<string, number> {
+    return new Map(this.versions);
+  }
+
+  private noteRead(path: string, scopes: readonly string[]): void {
+    try {
+      const resolved = resolveStatePath(path, scopes);
+      this.reads.add(writeAddress(resolved.scopes, resolved.key));
+    } catch {
+      /* Illegal reads fail later through the normal state contract. */
+    }
   }
 
   setState(path: string, value: unknown, scopes: readonly string[] = []): void {
@@ -131,7 +162,9 @@ export class WorkflowContext {
     }
     const key = writableStateKey(path, scopes);
     current(this.root, scopes).state[key] = value;
-    this.writes.set(writeAddress(scopes, key), value);
+    const address = writeAddress(scopes, key);
+    this.writes.set(address, value);
+    this.versions.set(address, (this.versions.get(address) ?? 0) + 1);
   }
 
   getReturn<T = unknown>(name: string): T | undefined {
@@ -237,7 +270,11 @@ export class WorkflowContext {
       next[key] = this.frame().isolation.length > 0 ? cloneData(value) : value;
     }
     Object.assign(current(this.root, scopes).state, next);
-    for (const [key, value] of Object.entries(next)) this.writes.set(writeAddress(scopes, key), value);
+    for (const [key, value] of Object.entries(next)) {
+      const address = writeAddress(scopes, key);
+      this.writes.set(address, value);
+      this.versions.set(address, (this.versions.get(address) ?? 0) + 1);
+    }
   }
 
   /** Independent context view for one parallel branch. Mutations stay local until merge. */
@@ -251,7 +288,21 @@ export class WorkflowContext {
     })));
     cloned.importing = this.importing;
     for (const item of this.triggerEvents) cloned.triggerEvents.push({ token: item.token, event: cloneTriggerEvent(item.event) });
+    for (const [address, version] of this.versions) cloned.versions.set(address, version);
     return cloned;
+  }
+
+  /** Commit this context's writes onto `parent` if versions still match `base`. */
+  commitIfCurrent(parent: WorkflowContext, base: ReadonlyMap<string, number>, owner: string): void {
+    const touched = new Set([...this.writes.keys(), ...this.reads]);
+    for (const address of touched) {
+      const expected = base.get(address) ?? 0;
+      if (parent.versionOf(address) !== expected) {
+        throw new StateConflictError(address.replace("\0", "/"), [owner]);
+      }
+    }
+    parent.applyWrites(this.writes);
+    parent.absorbReturns(this);
   }
 
   recordedWrites(): ReadonlyMap<string, unknown> {
@@ -267,6 +318,7 @@ export class WorkflowContext {
       const scopes = scopePath === "" ? [] : scopePath.split("/");
       current(this.root, scopes).state[key] = this.frame().isolation.length > 0 ? cloneData(value) : value;
       this.writes.set(address, value);
+      this.versions.set(address, (this.versions.get(address) ?? 0) + 1);
     }
   }
 
