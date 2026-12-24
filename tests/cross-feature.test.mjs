@@ -98,11 +98,19 @@ test('concurrent instances each join race and discard loser mutations', async ()
       <step name="role" executor="code">export default (wf) => wf.trigger().payload</step>
       <scope name="tasks" mode="parallel" join="race">
         <step name="fast" executor="code"><![CDATA[export default (wf) => {
+          const fs = process.getBuiltinModule("fs");
           wf.setState("winner", wf.getReturn("/jobs/role"));
+          fs.writeFileSync(${JSON.stringify(join(dir, 'fast-done'))} + "-" + wf.getReturn("/jobs/role"), "1");
           return wf.getReturn("/jobs/role");
         }]]></step>
         <step name="slow" executor="code"><![CDATA[export default async (wf) => {
-          await new Promise((resolve) => setTimeout(resolve, 40));
+          const fs = process.getBuiltinModule("fs");
+          const flag = ${JSON.stringify(join(dir, 'fast-done'))} + "-" + wf.getReturn("/jobs/role");
+          const start = Date.now();
+          while (!fs.existsSync(flag)) {
+            if (Date.now() - start > 4000) throw new Error("fast barrier");
+            await new Promise((resolve) => setTimeout(resolve, 10));
+          }
           wf.setState("loser", wf.getReturn("/jobs/role"));
           return 0;
         }]]></step>
@@ -252,6 +260,7 @@ test('worker state read inside a parallel branch participates in instance commit
   const { dir, file } = await writeWorkflow('<workflow></workflow>');
   const readerReady = join(dir, 'worker-ready');
   const writerDone = join(dir, 'worker-wrote');
+  const writerCommitted = join(dir, 'worker-committed');
   await writeFile(file, `<workflow>
     <step name="seed" executor="code">export default (wf) => { wf.setState("x", 0); wf.setState("y", 0); return 1; }</step>
     <scope name="jobs" trigger="finite" trigger-config='{"events":[1,2]}' runs="2" concurrency="2">
@@ -268,6 +277,11 @@ test('worker state read inside a parallel branch participates in instance commit
             await new Promise((resolve) => setTimeout(resolve, 10));
           }
           wf.setState("y", x);
+          const committedStart = Date.now();
+          while (!fs.existsSync(${JSON.stringify(writerCommitted)})) {
+            if (Date.now() - committedStart > 4000) throw new Error("writer commit barrier");
+            await new Promise((resolve) => setTimeout(resolve, 10));
+          }
           return x;
         }]]></step>
         <step name="writer" executor="code"><![CDATA[export default async (wf) => {
@@ -285,7 +299,15 @@ test('worker state read inside a parallel branch participates in instance commit
       </scope>
     </scope>
   </workflow>`);
-  await assert.rejects(() => runWorkflow(file, [], { triggers, maxWorkers: 4 }), /State conflict on '.*x'/);
+  await assert.rejects(() => runWorkflow(file, [], {
+    triggers,
+    maxWorkers: 4,
+    subscribe: (event) => {
+      if (event.type === 'container-instance-end' && event.payload.definitionPath === '/jobs' && event.payload.outcome === 'succeeded') {
+        writeFile(writerCommitted, '1');
+      }
+    },
+  }), /State conflict on '.*x'/);
 });
 
 test('isolated nested state exports output without leaking writes', async () => {

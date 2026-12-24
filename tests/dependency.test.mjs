@@ -105,6 +105,7 @@ test('concurrent branch read conflicts with another instance write', async () =>
   const { dir, file } = await writeWorkflow('<workflow></workflow>');
   const readerReady = join(dir, 'reader-ready');
   const writerDone = join(dir, 'writer-done');
+  const writerCommitted = join(dir, 'writer-committed');
   await writeFile(file, `<workflow>
     <step name="seed" executor="code">export default (wf) => { wf.setState("x", 0); wf.setState("y", 0); return 1; }</step>
     <scope name="jobs" trigger="finite" trigger-config='{"events":[1,2]}' runs="2" concurrency="2">
@@ -121,6 +122,11 @@ test('concurrent branch read conflicts with another instance write', async () =>
             await new Promise((resolve) => setTimeout(resolve, 10));
           }
           wf.setState("y", x);
+          const committedStart = Date.now();
+          while (!fs.existsSync(${JSON.stringify(writerCommitted)})) {
+            if (Date.now() - committedStart > 4000) throw new Error("writer commit barrier");
+            await new Promise((resolve) => setTimeout(resolve, 10));
+          }
           return x;
         }]]></step>
         <step name="writer" executor="code"><![CDATA[export default async (wf) => {
@@ -138,7 +144,15 @@ test('concurrent branch read conflicts with another instance write', async () =>
       </scope>
     </scope>
   </workflow>`);
-  await assert.rejects(() => runWorkflow(file, [], { triggers, maxWorkers: 4 }), /State conflict on '.*x'/);
+  await assert.rejects(() => runWorkflow(file, [], {
+    triggers,
+    maxWorkers: 4,
+    subscribe: (event) => {
+      if (event.type === 'container-instance-end' && event.payload.definitionPath === '/jobs' && event.payload.outcome === 'succeeded') {
+        writeFile(writerCommitted, '1');
+      }
+    },
+  }), /State conflict on '.*x'/);
 });
 
 test('expression state reads participate in concurrent conflict detection', async () => {
