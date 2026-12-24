@@ -5,7 +5,7 @@ import type { EventListener } from "../events/types.js";
 import type { EventPublisher } from "../events/publisher.js";
 import { DEFAULT_LIVE_HISTORY_LIMIT, type RunStateProjector, type RunSnapshot } from "../events/projector.js";
 import type { WorkflowContext } from "./context.js";
-import { CancelledError, LifecycleError, asError, isCancelled, isLifecycleError, isTimeout, throwIfAborted, TimeoutError } from "./errors.js";
+import { CancelledError, LifecycleError, asError, isAdmissionStop, isCancelled, isLifecycleError, isTimeout, throwIfAborted, TimeoutError } from "./errors.js";
 import { ContainerScheduler, type CompletionReason, type ContainerSchedule } from "./scheduler.js";
 import type { Clock } from "./clock.js";
 import { systemClock } from "./clock.js";
@@ -509,6 +509,7 @@ export class Runtime {
     else parentSignal?.addEventListener("abort", onParentAbort, { once: true });
     const running = new Set<Promise<void>>();
     let firstFailure: unknown;
+    let admissionFailure: unknown;
     let exitAll = false;
     let published: { index: number; result: unknown } | undefined;
     const cancelSiblings = () => {
@@ -516,18 +517,56 @@ export class Runtime {
       for (const instance of execution.activeInstances.values()) instance.cancel();
     };
     try {
-      while (!firstFailure && !exitAll && !parentSignal?.aborted) {
+      while (!firstFailure && !exitAll && !parentSignal?.aborted && admissionFailure === undefined) {
         let event;
         try {
           event = await this.scheduler.takeByExecution(execution.executionId, admission.signal);
         } catch (error) {
+          if (isAdmissionStop(error)) break;
           if (isCancelled(error) && firstFailure) break;
           if (isCancelled(error) && parentSignal?.aborted) break;
-          throw error;
+          admissionFailure = error;
+          this.scheduler.recordOutcome(
+            path,
+            isTimeout(error) ? "timed-out" : isCancelled(error) ? "cancelled" : "failed",
+            isTimeout(error) ? "timeout" : isCancelled(error) ? "cancelled" : "provider-next",
+            execution.executionId,
+          );
+          cancelSiblings();
+          break;
         }
         if (!event) break;
-        const instance = await execution.startInstance();
-        this.scheduler.bindInstance(path, instance.instanceId, execution.executionId);
+        let instance: ContainerInstance | undefined;
+        try {
+          instance = await execution.startInstance();
+          this.scheduler.bindInstance(path, instance.instanceId, execution.executionId);
+        } catch (error) {
+          admissionFailure = error;
+          this.scheduler.recordOutcome(
+            path,
+            isTimeout(error) ? "timed-out" : isCancelled(error) ? "cancelled" : "failed",
+            isTimeout(error) ? "timeout" : isCancelled(error) ? "cancelled" : "body",
+            execution.executionId,
+          );
+          if (instance && instance.state !== "closed") {
+            instance.cancel(error);
+            await execution.completeInstance(
+              isCancelled(error) ? "cancelled" : isTimeout(error) ? "timed-out" : "failed",
+              error instanceof Error ? error.message : String(error),
+              instance.instanceId,
+            );
+            await this.scheduler.finishInstance(
+              path,
+              isCancelled(error) ? "cancelled" : isTimeout(error) ? "timed-out" : "failed",
+              isTimeout(error) ? "timeout" : isCancelled(error) ? "cancelled" : "body",
+              instance.instanceId,
+              execution.executionId,
+            );
+          }
+          cancelSiblings();
+          break;
+        }
+        if (!instance) throw new Error(`Container '${path}' has no running instance`);
         const activation = this.scheduler.getByExecution(execution.executionId);
         const index = activation?.leases.get(instance.instanceId)?.index ?? activation?.instanceIndex ?? 1;
         const task = this.executeConcurrentInstance(path, isolated, body, output, execution, parentWf, event, index, instance)
@@ -553,10 +592,15 @@ export class Runtime {
           });
         running.add(task);
       }
-      await Promise.all(running);
     } finally {
+      if (admissionFailure !== undefined || firstFailure !== undefined) cancelSiblings();
+      else if (parentSignal?.aborted && !admission.signal.aborted) {
+        admission.abort(parentSignal.reason ?? new CancelledError());
+      }
+      await Promise.allSettled([...running]);
       unlink?.();
     }
+    if (admissionFailure !== undefined) throw admissionFailure;
     if (firstFailure !== undefined) throw firstFailure;
     if (exitAll) {
       execution.exitAll = true;

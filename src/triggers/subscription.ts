@@ -1,8 +1,12 @@
-import { CancelledError } from "../runtime/errors.js";
+import { AdmissionStopError, CancelledError } from "../runtime/errors.js";
 import type { TriggerEvent, TriggerSubscription } from "./types.js";
 import { cloneTriggerEvent } from "./types.js";
 
 function abortError(signal?: AbortSignal): Error {
+  if (signal?.reason instanceof AdmissionStopError) return signal.reason;
+  if (signal?.reason instanceof Error && signal.reason.name === "AdmissionStopError") {
+    return signal.reason;
+  }
   if (signal?.reason instanceof CancelledError) return signal.reason;
   if (signal?.reason instanceof Error && signal.reason.name === "TimeoutError") return signal.reason;
   return new CancelledError();

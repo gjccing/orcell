@@ -1,5 +1,5 @@
 import type { EventPublisher } from "../events/publisher.js";
-import { CancelledError, LifecycleError, TimeoutError, isCancelled, isTimeout } from "./errors.js";
+import { AdmissionStopError, CancelledError, LifecycleError, TimeoutError, isAdmissionStop, isCancelled, isTimeout } from "./errors.js";
 import type { Clock, ClockTimer } from "./clock.js";
 import { systemClock } from "./clock.js";
 import type { TriggerDeclaration, TriggerEvent, TriggerSubscription } from "../triggers/types.js";
@@ -76,6 +76,7 @@ export interface SchedulerActivation {
   lifetimeTimer?: ClockTimer;
   lifetimeDeadline?: number;
   lifetimeStop: AbortController;
+  admissionStop: AbortController;
   currentInstance?: InstanceLease;
   readonly leases: Map<string, InstanceLease>;
   highestOutputIndex: number;
@@ -90,9 +91,20 @@ export interface SchedulerActivation {
   cleanup?: CleanupResult;
 }
 
+export interface SchedulerRetention {
+  activeActivations: number;
+  retainedActivations: number;
+  summaries: number;
+  leases: number;
+  slotWaiters: number;
+  pendingAdmissions: number;
+  pendingEvents: number;
+  subscriptions: number;
+  timers: number;
+}
+
 export class ContainerScheduler {
   private readonly activations = new Map<string, SchedulerActivation>();
-  private readonly retained = new Map<string, SchedulerActivation>();
   private readonly byPath = new Map<string, SchedulerActivation[]>();
   private readonly retainedByPath = new Map<string, SchedulerActivation>();
   peakActiveInstances = 0;
@@ -114,7 +126,43 @@ export class ContainerScheduler {
   }
 
   getByExecution(executionId: string): SchedulerActivation | undefined {
-    return this.activations.get(executionId) ?? this.retained.get(executionId);
+    const active = this.activations.get(executionId);
+    if (active) return active;
+    for (const summary of this.retainedByPath.values()) {
+      if (summary.executionId === executionId) return summary;
+    }
+    return undefined;
+  }
+
+  inspectRetention(): SchedulerRetention {
+    let leases = 0;
+    let slotWaiters = 0;
+    let pendingAdmissions = 0;
+    let pendingEvents = 0;
+    let subscriptions = 0;
+    let timers = 0;
+    for (const activation of this.activations.values()) {
+      leases += activation.leases.size;
+      slotWaiters += activation.slotWaiters.length;
+      if (activation.admissionPending) pendingAdmissions += 1;
+      if (activation.pendingEvent) pendingEvents += 1;
+      if (activation.subscription) subscriptions += 1;
+      if (activation.lifetimeTimer) timers += 1;
+      for (const lease of activation.leases.values()) {
+        if (lease.timeoutTimer) timers += 1;
+      }
+    }
+    return {
+      activeActivations: this.activations.size,
+      retainedActivations: 0,
+      summaries: this.retainedByPath.size,
+      leases,
+      slotWaiters,
+      pendingAdmissions,
+      pendingEvents,
+      subscriptions,
+      timers,
+    };
   }
 
   hasActiveActivation(path: string): boolean {
@@ -170,6 +218,7 @@ export class ContainerScheduler {
       subscriptionDisposed: false,
       lastSuccessfulOutput: { present: false },
       lifetimeStop: new AbortController(),
+      admissionStop: new AbortController(),
       leases: new Map(),
       highestOutputIndex: 0,
       slotWaiters: [],
@@ -201,7 +250,7 @@ export class ContainerScheduler {
       }
       const provider = this.registry.resolve(schedule.trigger.type);
       provider.validateConfig(schedule.trigger.config);
-      const openSignal = combineSignals([input.signal, activation.lifetimeStop.signal]) ?? input.signal;
+      const openSignal = combineSignals([input.signal, activation.lifetimeStop.signal, activation.admissionStop.signal]) ?? input.signal;
       const subscription = await provider.open({
         config: schedule.trigger.config,
         signal: openSignal,
@@ -247,6 +296,10 @@ export class ContainerScheduler {
       }
       if (this.isLifetimeCancellation(error, activation, activation.lifetimeStop.signal) && !isTimeout(error)) {
         await this.expireLifetime(activation);
+        this.markDraining(activation);
+        return activation;
+      }
+      if (this.isAdmissionStop(error, activation, activation.admissionStop.signal) && !input.signal.aborted) {
         this.markDraining(activation);
         return activation;
       }
@@ -314,7 +367,7 @@ export class ContainerScheduler {
         if (activation.lifetimeExpired) this.markDraining(activation);
         return undefined;
       }
-      const waitSignal = combineSignals([signal, activation.lifetimeStop.signal]);
+      const waitSignal = combineSignals([signal, activation.lifetimeStop.signal, activation.admissionStop.signal]);
       let event: TriggerEvent | undefined;
       try {
         event = await activation.subscription?.next(waitSignal);
@@ -382,11 +435,12 @@ export class ContainerScheduler {
     if (!activation) return;
     activation.stopInstances = true;
     if (!activation.reason) activation.reason = reason;
+    this.stopAdmission(activation);
   }
 
   instanceSignal(path: string, parent?: AbortSignal, instanceId?: string, executionId?: string): AbortSignal | undefined {
     const activation = executionId
-      ? this.activations.get(executionId) ?? this.retained.get(executionId)
+      ? this.getByExecution(executionId)
       : this.byPath.get(path)?.at(-1);
     if (!activation) return parent;
     if (instanceId) {
@@ -417,12 +471,15 @@ export class ContainerScheduler {
     activation.reason = reason;
     if (outcome === "cancelled") activation.state = "cancelled";
     else if (outcome === "failed" || outcome === "timed-out") activation.state = "failed";
-    if (outcome !== "succeeded") activation.stopInstances = true;
+    if (outcome !== "succeeded") {
+      activation.stopInstances = true;
+      this.stopAdmission(activation);
+    }
   }
 
   clearInstanceTimeout(path: string, instanceId?: string, executionId?: string): void {
     const activation = executionId
-      ? this.activations.get(executionId) ?? this.retained.get(executionId)
+      ? this.getByExecution(executionId)
       : this.byPath.get(path)?.at(-1) ?? this.retainedByPath.get(path);
     const lease = instanceId ? activation?.leases.get(instanceId) : activation?.currentInstance;
     if (!lease) return;
@@ -494,16 +551,17 @@ export class ContainerScheduler {
 
   async close(path: string, fallback?: { outcome: ExecutionOutcome; reason: CompletionReason }, executionId?: string): Promise<SchedulerActivation | undefined> {
     const activation = executionId
-      ? this.activations.get(executionId) ?? this.retained.get(executionId)
+      ? this.activations.get(executionId) ?? this.getByExecution(executionId)
       : this.byPath.get(path)?.at(-1) ?? this.retainedByPath.get(path);
     if (!activation) return undefined;
+    if (!this.activations.has(activation.executionId)) return activation;
     if (activation.closing) return activation.closing;
     activation.closing = this.closeOnce(activation, fallback);
     return activation.closing;
   }
 
   async closeByExecution(executionId: string, fallback?: { outcome: ExecutionOutcome; reason: CompletionReason }): Promise<SchedulerActivation | undefined> {
-    const activation = this.activations.get(executionId) ?? this.retained.get(executionId);
+    const activation = this.getByExecution(executionId);
     if (!activation) return undefined;
     return this.close(activation.path, fallback, executionId);
   }
@@ -543,6 +601,7 @@ export class ContainerScheduler {
         /* Lifetime cleanup failures are recorded on the activation. */
       }
     }
+    this.stopAdmission(activation);
     activation.lifetimeTimer?.clear();
     activation.lifetimeTimer = undefined;
     for (const lease of activation.leases.values()) this.clearLeaseTimeout(lease);
@@ -554,12 +613,6 @@ export class ContainerScheduler {
       activation.reason = "cleanup";
       activation.state = "failed";
     }
-    this.activations.delete(activation.executionId);
-    this.retained.set(activation.executionId, activation);
-    const stacked = (this.byPath.get(activation.path) ?? []).filter((item) => item !== activation);
-    if (stacked.length > 0) this.byPath.set(activation.path, stacked);
-    else this.byPath.delete(activation.path);
-    this.retainedByPath.set(activation.path, activation);
     if (!activation.terminalPublished) {
       activation.terminalPublished = true;
       await this.events.publish({
@@ -572,13 +625,58 @@ export class ContainerScheduler {
         }),
       });
     }
+    this.activations.delete(activation.executionId);
+    const stacked = (this.byPath.get(activation.path) ?? []).filter((item) => item !== activation);
+    if (stacked.length > 0) this.byPath.set(activation.path, stacked);
+    else this.byPath.delete(activation.path);
+    const summary = this.summarize(activation);
+    this.retainedByPath.set(activation.path, summary);
+    this.releaseActivation(activation);
+    return summary;
+  }
+
+  private summarize(activation: SchedulerActivation): SchedulerActivation {
+    return {
+      path: activation.path,
+      executionId: activation.executionId,
+      schedule: { ...activation.schedule },
+      state: activation.state,
+      ...(activation.outcome ? { outcome: activation.outcome } : {}),
+      ...(activation.reason ? { reason: activation.reason } : {}),
+      runsUsed: activation.runsUsed,
+      instanceIndex: activation.instanceIndex,
+      stopInstances: activation.stopInstances,
+      lifetimeExpired: activation.lifetimeExpired,
+      lifetimePublished: activation.lifetimePublished,
+      runsExhaustedPublished: activation.runsExhaustedPublished,
+      terminalPublished: activation.terminalPublished,
+      admissionPending: false,
+      subscriptionStopped: activation.subscriptionStopped,
+      subscriptionDisposed: activation.subscriptionDisposed,
+      lastSuccessfulOutput: { ...activation.lastSuccessfulOutput },
+      lifetimeStop: new AbortController(),
+      admissionStop: new AbortController(),
+      leases: new Map(),
+      highestOutputIndex: activation.highestOutputIndex,
+      slotWaiters: [],
+      admissionChain: Promise.resolve(),
+      startedAt: activation.startedAt,
+      resources: new ResourceBag(),
+      ...(activation.cleanup ? { cleanup: { failures: activation.cleanup.failures.map((item) => ({ ...item })) } } : {}),
+    };
+  }
+
+  private releaseActivation(activation: SchedulerActivation): void {
     activation.currentInstance = undefined;
     activation.leases.clear();
     activation.pendingEvent = undefined;
     activation.subscription = undefined;
     activation.admissionPending = false;
+    activation.slotWaiters = [];
+    activation.lifetimeTimer = undefined;
+    activation.lifetimeTask = undefined;
+    activation.lifetimeExpire = undefined;
     this.releaseSlot(activation);
-    return activation;
   }
 
   private finalizeOutcome(
@@ -632,19 +730,29 @@ export class ContainerScheduler {
 
   private async waitForSlot(activation: SchedulerActivation, signal: AbortSignal): Promise<void> {
     while (this.activeCount(activation) >= (activation.schedule.concurrency ?? 1)) {
-      if (activation.stopInstances || activation.lifetimeExpired || signal.aborted) return;
+      if (activation.stopInstances || activation.lifetimeExpired || activation.admissionStop.signal.aborted || signal.aborted) return;
       this.queueHighWater = Math.max(this.queueHighWater, activation.slotWaiters.length + 1);
       await new Promise<void>((resolve, reject) => {
         const onAbort = () => {
           reject(this.signalError(signal));
         };
+        const onStop = () => {
+          signal.removeEventListener("abort", onAbort);
+          resolve();
+        };
         if (signal.aborted) {
           reject(this.signalError(signal));
           return;
         }
+        if (activation.admissionStop.signal.aborted) {
+          resolve();
+          return;
+        }
         signal.addEventListener("abort", onAbort, { once: true });
+        activation.admissionStop.signal.addEventListener("abort", onStop, { once: true });
         activation.slotWaiters.push(() => {
           signal.removeEventListener("abort", onAbort);
+          activation.admissionStop.signal.removeEventListener("abort", onStop);
           resolve();
         });
       });
@@ -654,6 +762,14 @@ export class ContainerScheduler {
   private releaseSlot(activation: SchedulerActivation): void {
     const waiter = activation.slotWaiters.shift();
     waiter?.();
+  }
+
+  private stopAdmission(activation: SchedulerActivation): void {
+    if (!activation.admissionStop.signal.aborted) {
+      activation.admissionStop.abort(new AdmissionStopError());
+    }
+    const waiters = activation.slotWaiters.splice(0, activation.slotWaiters.length);
+    for (const waiter of waiters) waiter();
   }
 
   private cancelLeases(activation: SchedulerActivation): void {
@@ -723,6 +839,7 @@ export class ContainerScheduler {
   private async expireLifetimeOnce(activation: SchedulerActivation): Promise<void> {
     activation.lifetimeExpired = true;
     activation.stopInstances = true;
+    this.stopAdmission(activation);
     if (!activation.lifetimeStop.signal.aborted) {
       activation.lifetimeStop.abort(new CancelledError("Container lifetime expired"));
     }
@@ -849,10 +966,15 @@ export class ContainerScheduler {
       this.markDraining(activation);
       return true;
     }
+    if (this.isAdmissionStop(error, activation, waitSignal)) {
+      this.markDraining(activation);
+      return true;
+    }
     this.recordOutcome(
       activation.path,
       isCancelled(error) ? "cancelled" : "failed",
       isCancelled(error) ? "cancelled" : reason,
+      activation.executionId,
     );
     throw error;
   }
@@ -862,6 +984,14 @@ export class ContainerScheduler {
     if (!lifetime.aborted) return false;
     if (error === lifetime.reason) return true;
     if (waitSignal?.aborted && waitSignal.reason === lifetime.reason && isCancelled(error)) return true;
+    return false;
+  }
+
+  private isAdmissionStop(error: unknown, activation: SchedulerActivation, waitSignal?: AbortSignal): boolean {
+    const admission = activation.admissionStop.signal;
+    if (!admission.aborted) return false;
+    if (isAdmissionStop(error) || error === admission.reason) return true;
+    if (waitSignal?.aborted && isAdmissionStop(waitSignal.reason) && (isAdmissionStop(error) || isCancelled(error))) return true;
     return false;
   }
 

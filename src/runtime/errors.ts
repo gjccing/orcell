@@ -17,6 +17,14 @@ export class CancelledError extends ExecutorError {
   }
 }
 
+/** Admission stopped for this activation. Pending trigger waits end without cancelling the run. */
+export class AdmissionStopError extends Error {
+  constructor() {
+    super("Admission stopped");
+    this.name = "AdmissionStopError";
+  }
+}
+
 /** One attempt exceeded its deadline. It can be retried and does not commit context changes. */
 export class TimeoutError extends ExecutorError {
   constructor(message = "Step timed out") {
@@ -63,6 +71,10 @@ export function asError(error: unknown): Error {
 
 export function isCancelled(error: unknown): boolean {
   return error instanceof CancelledError || (error instanceof Error && error.name === "AbortError");
+}
+
+export function isAdmissionStop(error: unknown): boolean {
+  return error instanceof AdmissionStopError || (error instanceof Error && error.name === "AdmissionStopError");
 }
 
 export function isTimeout(error: unknown): boolean {
