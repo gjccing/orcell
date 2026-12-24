@@ -11,7 +11,7 @@ export const DEFAULT_MAX_QUEUE = 64;
 /** Consecutive start failures before the manager stops replacing a worker. */
 export const MAX_WORKER_START_FAILURES = 8;
 
-/** Recycle an idle worker after this many invocations so module state cannot accumulate without bound. */
+/** Recycle an idle worker after this many invocations so supervisor resources cannot accumulate without bound. */
 export const DEFAULT_MAX_WORKER_INVOCATIONS = 512;
 
 export type WorkerState = "created" | "starting" | "ready" | "busy" | "closing" | "closed" | "failed";
@@ -97,6 +97,7 @@ export interface Worker {
   start(): Promise<void>;
   invoke(request: WorkerRequest, signal?: AbortSignal): Promise<WorkerResponse>;
   close(): Promise<void>;
+  inspectExecution?(): ExecutionEnvironmentInspection;
 }
 
 export interface WorkerManagerOptions {
@@ -127,6 +128,10 @@ export interface WorkerPoolInspection {
   peakWorkers: number;
   queueHighWater: number;
   closed: boolean;
+  executionEnvironmentsCreated: number;
+  activeExecutionEnvironments: number;
+  drainingExecutionEnvironments: number;
+  peakExecutionEnvironments: number;
   workers: Array<{
     workerId: string;
     lifecycle: WorkerLifecycleState;
@@ -135,7 +140,18 @@ export interface WorkerPoolInspection {
     requestId?: string;
     environmentIdentity?: string;
     protocolVersion: string;
+    executionEnvironmentsCreated?: number;
+    activeExecutionEnvironments?: number;
+    drainingExecutionEnvironments?: number;
+    peakExecutionEnvironments?: number;
   }>;
+}
+
+export interface ExecutionEnvironmentInspection {
+  created: number;
+  active: number;
+  draining: number;
+  peak: number;
 }
 
 export interface WorkerOutput {

@@ -133,9 +133,11 @@ test('output can read input, state, and step return, including falsey values', a
 test('comment markers, CDATA, step schema output, and successful retry stay compatible', async () => {
   const { dir, file } = await writeWorkflow('compat-output.xml', `<workflow>
     <step name="n" executor="code" retry="1" output='{"type":"number"}'><![CDATA[export default () => {
-      globalThis.tries = (globalThis.tries ?? 0) + 1;
-      if (globalThis.tries < 2) throw new Error("again");
-      return globalThis.tries;
+      const fs = process.getBuiltinModule("fs");
+      const n = Number(fs.existsSync("tries") ? fs.readFileSync("tries", "utf8") : "0") + 1;
+      fs.writeFileSync("tries", String(n));
+      if (n < 2) throw new Error("again");
+      return n;
     }]]></step>
     <output><comment-start id="out"/><![CDATA[wf.getReturn("n")]]><comment-end id="out">not expression</comment-end></output>
   </workflow>`);

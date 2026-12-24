@@ -1,165 +1,42 @@
-import { AsyncLocalStorage } from "node:async_hooks";
-import { pathToFileURL } from "node:url";
-import { argumentAt, readInput } from "../runtime/context.js";
-import { readReturn, readReturns, readState, writableStateKey } from "../runtime/path.js";
-import { cloneJsonValue } from "../triggers/json.js";
-import { cloneContextSnapshot } from "../workers/snapshot.js";
-import type { ContextSnapshot, WorkerRequest, WorkerResponse } from "../workers/types.js";
+import { Worker } from "node:worker_threads";
+import { fileURLToPath } from "node:url";
+import type { WorkerRequest, WorkerResponse } from "../workers/types.js";
 import { WORKER_PROTOCOL_VERSION } from "../workers/types.js";
 
-interface CodeWf {
-  getState(path: string): unknown;
-  setState(path: string, value: unknown): void;
-  getReturn(path: string): unknown;
-  getReturns(path: string): unknown[];
-  env(key: string): string | undefined;
-  arg(index: number): string | undefined;
-  args(): string[];
-  input(name: string): unknown;
-  trigger(): unknown;
+interface ExecutionThread {
+  worker: Worker;
+  requestId: string;
+  settled: boolean;
 }
 
-const requests = new AsyncLocalStorage<{ requestId: string }>();
-
-function jsonClone<T>(value: T, label = "Worker value"): T {
-  if (value === undefined) return value;
-  if (value === null || typeof value === "boolean" || typeof value === "string" || typeof value === "number") {
-    return cloneJsonValue(value, label) as T;
-  }
-  if (Array.isArray(value)) {
-    return value.map((item, index) => jsonClone(item, `${label}[${index}]`)) as T;
-  }
-  if (typeof value === "object") {
-    const cloned: Record<string, unknown> = {};
-    for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
-      if (item === undefined) continue;
-      cloned[key] = jsonClone(item, `${label}.${key}`);
-    }
-    return cloned as T;
-  }
-  return cloneJsonValue(value, label) as T;
-}
+const threads = new Set<ExecutionThread>();
+let active: ExecutionThread | undefined;
+let created = 0;
+let peak = 0;
 
 function send(message: unknown): void {
   if (!process.send) throw new Error("Worker IPC channel is missing");
   process.send(message);
 }
 
-function chunkText(chunk: unknown, encoding?: unknown): string {
-  if (typeof chunk === "string") return chunk;
-  if (chunk instanceof Uint8Array) {
-    const label = typeof encoding === "string" ? encoding : "utf8";
-    return Buffer.from(chunk).toString(label as BufferEncoding);
-  }
-  return String(chunk);
+function invocationScript(): string {
+  return fileURLToPath(new URL("./invocation-worker.js", import.meta.url));
 }
 
-function hookStream(stream: "stdout" | "stderr"): void {
-  const target = process[stream];
-  const original = target.write.bind(target);
-  target.write = ((chunk: unknown, encoding?: unknown, callback?: unknown) => {
-    const text = chunkText(chunk, encoding);
-    const requestId = requests.getStore()?.requestId;
-    try {
-      send({ type: "output", stream, text, ...(requestId ? { requestId } : {}) });
-    } catch {
-      return original(chunk as string, encoding as BufferEncoding, callback as () => void);
-    }
-    const done = typeof encoding === "function" ? encoding : callback;
-    if (typeof done === "function") done();
-    return true;
-  }) as typeof target.write;
+function threadEnv(): NodeJS.ProcessEnv {
+  return { ...process.env };
 }
 
-function createCodeContext(snapshot: ContextSnapshot): {
-  wf: CodeWf;
-  changes: Record<string, unknown>;
-  operations: { method: string; key: string; value?: unknown }[];
-} {
-  const states = snapshot.states.map((scope) => ({ ...scope }));
-  const current = states.at(-1) ?? {};
-  const changes: Record<string, unknown> = {};
-  const operations: { method: string; key: string; value?: unknown }[] = [];
-  const wf: CodeWf = {
-    getState: (path) => {
-      const value = readState(states, snapshot.scopes, path);
-      operations.push({ method: "getState", key: path, value });
-      return value;
-    },
-    setState: (path, value) => {
-      const key = writableStateKey(path, snapshot.scopes);
-      current[key] = value;
-      changes[key] = value;
-      operations.push({ method: "setState", key: path, value });
-    },
-    getReturn: (path) => readReturn(snapshot.returns, snapshot.scopes, path),
-    getReturns: (path) => readReturns(snapshot.returns, snapshot.scopes, path),
-    env: (key) => process.env[key],
-    arg: (index) => argumentAt(snapshot.args ?? [], index),
-    args: () => [...(snapshot.args ?? [])],
-    input: (name) => readInput(snapshot.inputs ?? {}, name),
-    trigger: () => snapshot.trigger === undefined ? undefined : jsonClone(snapshot.trigger),
-  };
-  return { wf, changes, operations };
-}
-
-function createExpressionContext(snapshot: ContextSnapshot): {
-  wf: CodeWf;
-  operations: { method: string; key: string; value?: unknown }[];
-} {
-  const states = snapshot.states.map((scope) => ({ ...scope }));
-  const operations: { method: string; key: string; value?: unknown }[] = [];
-  const wf: CodeWf = {
-    getState: (path) => {
-      const value = readState(states, snapshot.scopes, path);
-      operations.push({ method: "getState", key: path, value });
-      return value;
-    },
-    setState: () => {
-      throw new Error("Expression cannot change workflow state");
-    },
-    getReturn: (path) => readReturn(snapshot.returns, snapshot.scopes, path),
-    getReturns: (path) => readReturns(snapshot.returns, snapshot.scopes, path),
-    env: (key) => process.env[key],
-    arg: (index) => argumentAt(snapshot.args ?? [], index),
-    args: () => [...(snapshot.args ?? [])],
-    input: (name) => readInput(snapshot.inputs ?? {}, name),
-    trigger: () => snapshot.trigger === undefined ? undefined : jsonClone(snapshot.trigger),
-  };
-  return { wf, operations };
-}
-
-async function execute(request: WorkerRequest): Promise<WorkerResponse> {
-  const snapshot = cloneContextSnapshot(request.snapshot);
-  const cwd = process.env.ORCELL_WORKER_CWD;
-  if (cwd) process.chdir(cwd);
-  const href = `${pathToFileURL(request.artifact.path).href}?invocation=${encodeURIComponent(request.requestId)}`;
-  const mod: unknown = await import(href);
-  const entry = (mod as { default?: unknown }).default;
-  if (typeof entry !== "function") {
-    throw new TypeError(request.kind === "code"
-      ? "Code cell must export default function(wf)"
-      : "Expression must export default function(wf)");
-  }
-  if (request.kind === "expression") {
-    const context = createExpressionContext(snapshot);
-    const value: unknown = await entry(context.wf);
-    return {
-      requestId: request.requestId,
-      ok: true,
-      result: value === undefined ? undefined : jsonClone(value),
-      operations: jsonClone(context.operations),
-    };
-  }
-  const context = createCodeContext(snapshot);
-  const value: unknown = await entry(context.wf);
-  return {
-    requestId: request.requestId,
-    ok: true,
-    result: value === undefined ? undefined : jsonClone(value),
-    changes: jsonClone(context.changes),
-    operations: jsonClone(context.operations),
-  };
+function report(): void {
+  const draining = [...threads].filter((item) => item.settled).length;
+  send({
+    type: "status",
+    created,
+    active: active && !active.settled ? 1 : 0,
+    draining,
+    peak,
+    live: threads.size,
+  });
 }
 
 function fail(requestId: string, error: unknown): WorkerResponse {
@@ -173,16 +50,102 @@ function fail(requestId: string, error: unknown): WorkerResponse {
   };
 }
 
+async function stopThreads(): Promise<void> {
+  const live = [...threads];
+  await Promise.all(live.map(async (item) => {
+    try {
+      await item.worker.terminate();
+    } catch {
+      /* The thread may already have exited. */
+    }
+  }));
+  threads.clear();
+  active = undefined;
+}
+
+function startInvocation(request: WorkerRequest): void {
+  if (active && !active.settled) {
+    send({ type: "result", ...fail(request.requestId, new Error("Worker is already handling an invocation")) });
+    return;
+  }
+  const worker = new Worker(invocationScript(), {
+    workerData: request,
+    env: threadEnv(),
+  });
+  const execution: ExecutionThread = { worker, requestId: request.requestId, settled: false };
+  threads.add(execution);
+  active = execution;
+  created += 1;
+  peak = Math.max(peak, threads.size);
+  report();
+
+  worker.on("message", (message: unknown) => {
+    if (!message || typeof message !== "object") return;
+    const payload = message as {
+      type?: string;
+      requestId?: string;
+      stream?: "stdout" | "stderr";
+      text?: string;
+    } & Partial<WorkerResponse>;
+    if (payload.type === "output") {
+      if ((payload.stream !== "stdout" && payload.stream !== "stderr") || typeof payload.text !== "string") return;
+      send({
+        type: "output",
+        stream: payload.stream,
+        text: payload.text,
+        requestId: payload.requestId ?? execution.requestId,
+      });
+      return;
+    }
+    if (payload.type !== "result" || payload.requestId !== execution.requestId || execution.settled) return;
+    execution.settled = true;
+    if (active === execution) active = undefined;
+    report();
+    send({
+      type: "result",
+      requestId: payload.requestId,
+      ok: payload.ok === true,
+      result: payload.result,
+      changes: payload.changes,
+      operations: payload.operations,
+      error: payload.error,
+    });
+  });
+
+  worker.on("error", (error) => {
+    if (execution.settled) return;
+    execution.settled = true;
+    if (active === execution) active = undefined;
+    report();
+    send({ type: "result", ...fail(execution.requestId, error) });
+  });
+
+  worker.on("exit", (code) => {
+    threads.delete(execution);
+    if (!execution.settled) {
+      execution.settled = true;
+      if (active === execution) active = undefined;
+      if (code !== 0) {
+        process.exit(code ?? 1);
+      }
+      report();
+      send({ type: "result", ...fail(execution.requestId, new Error("Worker exited unexpectedly")) });
+      return;
+    }
+    report();
+  });
+}
+
 if (!process.send) {
   console.error("Worker IPC channel is missing");
   process.exit(1);
 }
 
-hookStream("stdout");
-hookStream("stderr");
+const cwd = process.env.ORCELL_WORKER_CWD;
+if (cwd) process.chdir(cwd);
 
 process.on("disconnect", () => {
-  process.exit(0);
+  void stopThreads().finally(() => process.exit(0));
 });
 
 process.on("message", (message: unknown) => {
@@ -193,6 +156,7 @@ process.on("message", (message: unknown) => {
     }
     const payload = message as { type?: string } & Partial<WorkerRequest>;
     if (payload.type === "close") {
+      await stopThreads();
       process.exit(0);
     }
     if (payload.type !== "invoke" || typeof payload.requestId !== "string") {
@@ -204,14 +168,9 @@ process.on("message", (message: unknown) => {
       return;
     }
     try {
-      const response = await requests.run({ requestId: payload.requestId }, () => execute(payload as WorkerRequest));
-      send({ type: "result", ...response });
+      startInvocation(payload as WorkerRequest);
     } catch (error) {
-      try {
-        send({ type: "result", ...fail(payload.requestId, error) });
-      } catch (serializeError) {
-        send({ type: "result", ...fail(payload.requestId, serializeError) });
-      }
+      send({ type: "result", ...fail(payload.requestId, error) });
     }
   })();
 });

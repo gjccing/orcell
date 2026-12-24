@@ -136,15 +136,28 @@ export class WorkerManager {
       peakWorkers: this.peakWorkers,
       queueHighWater: this.queueHighWater,
       closed: this.closed,
-      workers: workers.map((item) => ({
-        workerId: item.workerId,
-        lifecycle: item.lifecycle,
-        pid: item.worker.pid,
-        assignmentId: item.assignmentId,
-        requestId: item.requestId,
-        environmentIdentity: item.environmentIdentity,
-        protocolVersion: item.protocolVersion,
-      })),
+      executionEnvironmentsCreated: workers.reduce((sum, item) => sum + (item.worker.inspectExecution?.().created ?? 0), 0),
+      activeExecutionEnvironments: workers.reduce((sum, item) => sum + (item.worker.inspectExecution?.().active ?? 0), 0),
+      drainingExecutionEnvironments: workers.reduce((sum, item) => sum + (item.worker.inspectExecution?.().draining ?? 0), 0),
+      peakExecutionEnvironments: workers.reduce((sum, item) => Math.max(sum, item.worker.inspectExecution?.().peak ?? 0), 0),
+      workers: workers.map((item) => {
+        const execution = item.worker.inspectExecution?.();
+        return {
+          workerId: item.workerId,
+          lifecycle: item.lifecycle,
+          pid: item.worker.pid,
+          assignmentId: item.assignmentId,
+          requestId: item.requestId,
+          environmentIdentity: item.environmentIdentity,
+          protocolVersion: item.protocolVersion,
+          ...(execution ? {
+            executionEnvironmentsCreated: execution.created,
+            activeExecutionEnvironments: execution.active,
+            drainingExecutionEnvironments: execution.draining,
+            peakExecutionEnvironments: execution.peak,
+          } : {}),
+        };
+      }),
     };
   }
 

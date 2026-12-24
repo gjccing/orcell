@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import type { PreparedEnvironment } from "../../resources/types.js";
 import { TimeoutError, abortError, requireTimeoutMs, throwIfAborted } from "../../runtime/errors.js";
 import type {
+  ExecutionEnvironmentInspection,
   InvocationIdentity,
   Worker,
   WorkerOutput,
@@ -37,6 +38,7 @@ export class NodeWorker implements Worker {
   } | undefined;
   private readonly identities = new Map<string, InvocationIdentity>();
   private closing: Promise<void> | undefined;
+  private execution: ExecutionEnvironmentInspection = { created: 0, active: 0, draining: 0, peak: 0 };
   private readonly onOutput: (output: WorkerOutput) => void;
 
   constructor(
@@ -117,6 +119,10 @@ export class NodeWorker implements Worker {
     });
   }
 
+  inspectExecution(): ExecutionEnvironmentInspection {
+    return { ...this.execution };
+  }
+
   async close(): Promise<void> {
     if (this.state === "closed") return;
     if (this.closing) {
@@ -157,6 +163,7 @@ export class NodeWorker implements Worker {
     this.detach(child);
     this.child = undefined;
     this.identities.clear();
+    this.execution = { ...this.execution, active: 0, draining: 0 };
     this.state = "closed";
   }
 
@@ -219,6 +226,21 @@ export class NodeWorker implements Worker {
       stream?: "stdout" | "stderr";
       text?: string;
     } & Partial<WorkerResponse>;
+    if (payload.type === "status") {
+      const status = payload as {
+        created?: number;
+        active?: number;
+        draining?: number;
+        peak?: number;
+      };
+      this.execution = {
+        created: typeof status.created === "number" ? status.created : this.execution.created,
+        active: typeof status.active === "number" ? status.active : this.execution.active,
+        draining: typeof status.draining === "number" ? status.draining : this.execution.draining,
+        peak: typeof status.peak === "number" ? status.peak : this.execution.peak,
+      };
+      return;
+    }
     if (payload.type === "output") {
       if ((payload.stream !== "stdout" && payload.stream !== "stderr") || typeof payload.text !== "string") {
         this.failAndClose(new Error("Invalid IPC message"));
