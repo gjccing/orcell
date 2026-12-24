@@ -25,6 +25,14 @@ export class TimeoutError extends ExecutorError {
   }
 }
 
+/** An illegal runtime API call. It does not change activation outcome or admission state. */
+export class LifecycleError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "LifecycleError";
+  }
+}
+
 export function asError(error: unknown): Error {
   return error instanceof Error ? error : new Error(String(error));
 }
@@ -35,6 +43,10 @@ export function isCancelled(error: unknown): boolean {
 
 export function isTimeout(error: unknown): boolean {
   return error instanceof TimeoutError || (error instanceof Error && error.name === "TimeoutError");
+}
+
+export function isLifecycleError(error: unknown): boolean {
+  return error instanceof LifecycleError || (error instanceof Error && error.name === "LifecycleError");
 }
 
 export function isTimeoutReason(reason: unknown): boolean {

@@ -14,7 +14,7 @@ import { ContainerScheduler } from '../dist/runtime/scheduler.js';
 import { createTestTriggerRegistry } from '../dist/triggers/defaults.js';
 import { cloneTriggerEvent } from '../dist/triggers/types.js';
 import { BaseTriggerSubscription } from '../dist/triggers/subscription.js';
-import { CancelledError, TimeoutError } from '../dist/runtime/errors.js';
+import { CancelledError, LifecycleError, TimeoutError } from '../dist/runtime/errors.js';
 
 async function writeWorkflow(name, xml) {
   const dir = await mkdtemp(join(tmpdir(), 'orcell-review-'));
@@ -1352,4 +1352,254 @@ test('deadline check and lifetime timer do not publish duplicate lifetime events
   await session.finishContainers('succeeded');
   await events.close();
 });
+
+function isAdmissionRejection(error) {
+  return error instanceof LifecycleError;
+}
+
+test('duplicate admission through Runtime.takeInstance preserves the original activation', async () => {
+  const { session, events } = runtime();
+  await session.openRoot();
+  await session.beginActivation('/', { path: '/', trigger: { type: 'cli', config: {} }, runs: 2, timeout: 5000 });
+  assert.equal(await session.takeInstance('/', false), true);
+  const activation = session.scheduler.get('/');
+  const lease = activation.currentInstance;
+  const timeout = lease.timeoutController;
+  const instanceId = session.lifecycle.current.currentInstance.instanceId;
+  const trigger = session.wf.trigger();
+  await assert.rejects(() => session.takeInstance('/', false), isAdmissionRejection);
+  assert.equal(session.scheduler.get('/')?.outcome, undefined);
+  assert.equal(session.scheduler.get('/')?.reason, undefined);
+  assert.equal(session.scheduler.get('/')?.stopInstances, false);
+  assert.equal(session.scheduler.get('/')?.runsUsed, 1);
+  assert.equal(session.scheduler.get('/')?.currentInstance, lease);
+  assert.equal(session.scheduler.get('/')?.currentInstance?.timeoutController, timeout);
+  assert.equal(session.lifecycle.current.currentInstance.instanceId, instanceId);
+  assert.equal(session.wf.trigger()?.id, trigger.id);
+  assert.equal(session.wf.triggerDepth(), 1);
+  assert.equal(await session.finishInstance('/'), true);
+  assert.equal(await session.takeInstance('/', false), true);
+  assert.equal(session.scheduler.get('/')?.runsUsed, 2);
+  assert.equal(await session.finishInstance('/'), false);
+  await session.finishContainers('succeeded');
+  assert.equal(session.scheduler.get('/')?.outcome, 'succeeded');
+  assert.equal(session.scheduler.get('/')?.reason, 'runs-exhausted');
+  assert.equal(session.lifecycle.outcome, 'succeeded');
+  await events.close();
+});
+
+test('concurrent admission through Runtime.takeInstance admits only one instance', async () => {
+  let pulls = 0;
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const registry = createTestTriggerRegistry();
+  registry.register({
+    type: 'slow-runtime',
+    continuous: true,
+    validateConfig() {},
+    async open() {
+      return {
+        async next() {
+          pulls += 1;
+          await gate;
+          return { id: `e${pulls}`, type: 'slow-runtime', timestamp: '2026-01-01T00:00:00.000Z', payload: pulls };
+        },
+        async stop() {},
+        async dispose() {},
+      };
+    },
+  });
+  const { session, events } = runtime({ triggers: registry });
+  await session.openRoot();
+  await session.beginActivation('/', { path: '/', trigger: { type: 'slow-runtime', config: {} }, runs: 2, timeout: 5000 });
+  const first = session.takeInstance('/', false);
+  await assert.rejects(() => session.takeInstance('/', false), isAdmissionRejection);
+  release();
+  assert.equal(await first, true);
+  assert.equal(pulls, 1);
+  assert.equal(session.scheduler.get('/')?.runsUsed, 1);
+  assert.equal(session.scheduler.get('/')?.outcome, undefined);
+  assert.equal(await session.finishInstance('/'), true);
+  await session.finishContainers('succeeded');
+  await events.close();
+});
+
+test('duplicate admission during pending Provider.next preserves the waiting activation', async () => {
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const registry = createTestTriggerRegistry();
+  registry.register({
+    type: 'pending-next',
+    continuous: true,
+    validateConfig() {},
+    async open() {
+      return {
+        async next() {
+          await gate;
+          return { id: 'e1', type: 'pending-next', timestamp: '2026-01-01T00:00:00.000Z', payload: 1 };
+        },
+        async stop() {},
+        async dispose() {},
+      };
+    },
+  });
+  const { session, events } = runtime({ triggers: registry });
+  await session.openRoot();
+  await session.beginActivation('/', { path: '/', trigger: { type: 'pending-next', config: {} }, runs: 1 });
+  const pending = session.takeInstance('/', false);
+  await assert.rejects(() => session.takeInstance('/', false), isAdmissionRejection);
+  await assert.rejects(() => session.startInstance(), isAdmissionRejection);
+  assert.equal(session.scheduler.get('/')?.runsUsed, 0);
+  assert.equal(session.lifecycle.current.currentInstance, undefined);
+  release();
+  assert.equal(await pending, true);
+  assert.equal(session.scheduler.get('/')?.runsUsed, 1);
+  assert.equal(await session.finishInstance('/'), false);
+  await session.finishContainers('succeeded');
+  assert.equal(session.lifecycle.outcome, 'succeeded');
+  await events.close();
+});
+
+test('real provider failure through Runtime.takeInstance remains failed', async () => {
+  const registry = createTestTriggerRegistry();
+  const { session, events } = runtime({ triggers: registry });
+  await session.openRoot();
+  await session.beginActivation('/', { path: '/', trigger: { type: 'failing', config: { when: 'next' } }, runs: 1 });
+  await assert.rejects(() => session.takeInstance('/', false), /waiting/);
+  assert.equal(session.scheduler.get('/')?.outcome, 'failed');
+  assert.equal(session.scheduler.get('/')?.reason, 'provider-next');
+  await session.finishContainers('failed');
+  assert.equal(session.lifecycle.outcome, 'failed');
+  await events.close();
+});
+
+test('scheduled containers reject manual startInstance without mutating lifecycle', async () => {
+  const registry = createTestTriggerRegistry();
+  const { session, events } = runtime({ triggers: registry });
+  const seen = [];
+  events.subscribe((event) => { seen.push(event); });
+  await session.openRoot();
+  await session.beginActivation('/', {
+    path: '/',
+    trigger: { type: 'finite', config: { events: [] } },
+    runs: 2,
+  });
+  await assert.rejects(() => session.startInstance(), isAdmissionRejection);
+  assert.equal(session.lifecycle.current.currentInstance, undefined);
+  assert.equal(session.scheduler.get('/')?.runsUsed, 0);
+  assert.equal(session.wf.triggerDepth(), 0);
+  assert.equal(seen.filter((event) => event.type === 'container-instance-start').length, 0);
+  assert.equal(session.scheduler.activeTimerCount(), 0);
+  assert.equal(await session.takeInstance('/', false), false);
+  await session.finishContainers('succeeded');
+  await events.close();
+
+  const nested = runtime({ triggers: registry });
+  await nested.session.openRoot();
+  await nested.session.beginActivation('/', { path: '/', trigger: { type: 'cli', config: {} }, runs: 1 });
+  assert.equal(await nested.session.takeInstance('/', false), true);
+  await nested.session.enterContainer('/box');
+  await nested.session.beginActivation('/box', { path: '/box', trigger: { type: 'immediate', config: {} }, runs: 1 });
+  await assert.rejects(() => nested.session.startInstance(), isAdmissionRejection);
+  assert.equal(nested.session.lifecycle.current.currentInstance, undefined);
+  assert.equal(nested.session.scheduler.get('/box')?.runsUsed, 0);
+  assert.equal(await nested.session.takeInstance('/box', false), true);
+  await nested.session.finishInstance('/box');
+  await nested.session.leaveContainer('/box');
+  await nested.session.finishInstance('/');
+  await nested.session.finishContainers('succeeded');
+  await nested.events.close();
+});
+
+test('scheduled activation rejects manual start while waiting, running, and draining', async () => {
+  let release;
+  let entered;
+  const started = new Promise((resolve) => { entered = resolve; });
+  const gate = { promise: new Promise((resolve) => { release = resolve; }) };
+  const initializingRegistry = createTestTriggerRegistry();
+  initializingRegistry.register(delayedProvider(gate, entered));
+  const initializing = runtime({ triggers: initializingRegistry });
+  await initializing.session.openRoot();
+  const beginning = initializing.session.beginActivation('/', {
+    path: '/',
+    trigger: { type: 'delayed', config: {} },
+    runs: 1,
+  });
+  await started;
+  assert.equal(initializing.session.scheduler.get('/')?.state, 'initializing');
+  await assert.rejects(() => initializing.session.startInstance(), isAdmissionRejection);
+  assert.equal(initializing.session.lifecycle.current.currentInstance, undefined);
+  assert.equal(initializing.session.scheduler.get('/')?.runsUsed, 0);
+  release();
+  await beginning;
+  assert.equal(await initializing.session.takeInstance('/', false), false);
+  await initializing.session.finishContainers('succeeded');
+  await initializing.events.close();
+
+  const clock = new FakeClock();
+  const waiting = runtime({ clock });
+  await waiting.session.openRoot();
+  await waiting.session.beginActivation('/', {
+    path: '/',
+    trigger: { type: 'controllable', config: {} },
+    runs: 'unlimited',
+    lifetime: 10,
+    timeout: 50,
+  });
+  await assert.rejects(() => waiting.session.startInstance(), isAdmissionRejection);
+  assert.equal(waiting.session.lifecycle.current.currentInstance, undefined);
+  const pending = waiting.session.takeInstance('/', false);
+  clock.advance(10);
+  assert.equal(await pending, false);
+  assert.equal(waiting.session.scheduler.get('/')?.state, 'draining');
+  await assert.rejects(() => waiting.session.startInstance(), isAdmissionRejection);
+  assert.equal(waiting.session.lifecycle.current.currentInstance, undefined);
+  assert.equal(waiting.session.scheduler.get('/')?.runsUsed, 0);
+  await waiting.session.finishContainers('succeeded');
+  await waiting.events.close();
+
+  const running = runtime();
+  await running.session.openRoot();
+  await running.session.beginActivation('/', { path: '/', trigger: { type: 'cli', config: {} }, runs: 1, timeout: 5000 });
+  assert.equal(await running.session.takeInstance('/', false), true);
+  const timeout = running.session.scheduler.get('/')?.currentInstance?.timeoutController;
+  await assert.rejects(() => running.session.startInstance(), isAdmissionRejection);
+  assert.equal(running.session.scheduler.get('/')?.currentInstance?.timeoutController, timeout);
+  assert.equal(running.session.scheduler.get('/')?.runsUsed, 1);
+  assert.equal(await running.session.finishInstance('/'), false);
+  await running.session.finishContainers('succeeded');
+  await running.events.close();
+});
+
+test('manual active instance rejects beginActivation and legal non-scheduled start still works', async () => {
+  const { session, events } = runtime();
+  const seen = [];
+  events.subscribe((event) => { seen.push(event); });
+  await session.openRoot();
+  await session.startInstance();
+  const instanceId = session.lifecycle.current.currentInstance.instanceId;
+  await assert.rejects(() => session.beginActivation('/', {
+    path: '/',
+    trigger: { type: 'cli', config: {} },
+    runs: 1,
+  }), isAdmissionRejection);
+  assert.equal(session.scheduler.hasActiveActivation('/'), false);
+  assert.equal(session.lifecycle.current.currentInstance.instanceId, instanceId);
+  assert.equal(session.wf.triggerDepth(), 0);
+  await session.enterContainer('/box');
+  await session.startInstance();
+  await session.completeContainer('/box');
+  await session.finishContainers('succeeded');
+  assert.equal(seen.filter((event) => event.type === 'container-instance-start' && event.payload.definitionPath === '/').length, 1);
+  await events.close();
+});
+
+test('generated program execution remains unchanged after admission guards', async () => {
+  const { dir, file } = await writeWorkflow('generated-admission.xml', `<workflow runs="2">
+    <step name="n" executor="code"><![CDATA[export default (wf) => { const n = (wf.getState("n") ?? 0) + 1; wf.setState("n", n); return n; }]]></step>
+    <output>wf.getReturn("n")</output>
+  </workflow>`);
+  assert.equal(await runLogged(dir, file), 2);
+});
+
 

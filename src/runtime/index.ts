@@ -12,7 +12,7 @@ export {
 export type { ResolvedState } from "./path.js";
 export { extractPromptExpressions, interpolatePrompt } from "./expressions.js";
 export { validateOutput, validateStepOutput } from "./output.js";
-export { CancelledError, ExecutorError, TimeoutError, isCancelled, isRetryable, isTimeout } from "./errors.js";
+export { CancelledError, ExecutorError, LifecycleError, TimeoutError, isCancelled, isLifecycleError, isRetryable, isTimeout } from "./errors.js";
 export { ExecutorRegistry } from "./registry.js";
 export { invokeStep } from "./invoke.js";
 export { Runtime } from "./session.js";

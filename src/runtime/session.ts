@@ -4,7 +4,7 @@ import type { EventListener } from "../events/types.js";
 import type { EventPublisher } from "../events/publisher.js";
 import { DEFAULT_LIVE_HISTORY_LIMIT, type RunStateProjector, type RunSnapshot } from "../events/projector.js";
 import type { WorkflowContext } from "./context.js";
-import { CancelledError, asError, isCancelled, isTimeout, throwIfAborted, TimeoutError } from "./errors.js";
+import { CancelledError, LifecycleError, asError, isCancelled, isLifecycleError, isTimeout, throwIfAborted, TimeoutError } from "./errors.js";
 import { ContainerScheduler, type CompletionReason, type ContainerSchedule } from "./scheduler.js";
 import type { Clock } from "./clock.js";
 import { systemClock } from "./clock.js";
@@ -115,7 +115,10 @@ export class Runtime {
   /** Explicit instance creation for non-scheduled callers. Scheduled containers admit instances through the scheduler. */
   async startInstance(): Promise<void> {
     const execution = this.lifecycle.current;
-    if (!execution) throw new Error("Cannot start an instance before a container execution is open");
+    if (!execution) throw new LifecycleError("Cannot start an instance before a container execution is open");
+    if (this.scheduler.hasActiveActivation(execution.definitionPath)) {
+      throw new LifecycleError(`Cannot start an instance of scheduled container '${execution.definitionPath}'`);
+    }
     if (execution.currentInstance && execution.currentInstance.state !== "closed") return;
     await execution.startInstance();
   }
@@ -258,6 +261,9 @@ export class Runtime {
     if (!execution || execution.definitionPath !== path) {
       throw new Error(`Cannot activate '${path}' because the current container is '${execution?.definitionPath ?? "none"}'`);
     }
+    if (execution.currentInstance && execution.currentInstance.state !== "closed") {
+      throw new LifecycleError(`Cannot activate scheduled container '${path}' while a manual instance is running`);
+    }
     const signal = execution.signal;
     await this.scheduler.begin({ ...schedule, path, executionId: execution.executionId }, { args: this.wf.args(), signal });
     execution.own({
@@ -273,11 +279,15 @@ export class Runtime {
     if (!execution || execution.definitionPath !== path) {
       throw new Error(`Cannot take an instance of '${path}'`);
     }
+    if (execution.currentInstance && execution.currentInstance.state !== "closed") {
+      throw new LifecycleError(`Container '${path}' already has an active instance admission`);
+    }
     const signal = execution.signal;
     let event;
     try {
       event = await this.scheduler.takeInstance(path, signal);
     } catch (error) {
+      if (isLifecycleError(error)) throw error;
       const outcome = outcomeFromError(error, signal);
       this.scheduler.recordOutcome(path, outcome, isTimeout(error) ? "timeout" : outcome === "cancelled" ? "cancelled" : "provider-next");
       throw error;

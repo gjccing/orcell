@@ -1,5 +1,5 @@
 import type { EventPublisher } from "../events/publisher.js";
-import { CancelledError, TimeoutError, isCancelled, isTimeout } from "./errors.js";
+import { CancelledError, LifecycleError, TimeoutError, isCancelled, isTimeout } from "./errors.js";
 import type { Clock, ClockTimer } from "./clock.js";
 import { systemClock } from "./clock.js";
 import type { TriggerDeclaration, TriggerEvent, TriggerSubscription } from "../triggers/types.js";
@@ -97,6 +97,10 @@ export class ContainerScheduler {
 
   get(path: string): SchedulerActivation | undefined {
     return this.activations.get(path) ?? this.retained.get(path);
+  }
+
+  hasActiveActivation(path: string): boolean {
+    return this.activations.has(path);
   }
 
   activationCount(): number {
@@ -230,7 +234,7 @@ export class ContainerScheduler {
   async takeInstance(path: string, signal: AbortSignal): Promise<TriggerEvent | undefined> {
     const activation = this.require(path);
     if (activation.admissionPending || activation.currentInstance) {
-      throw new Error(`Container '${path}' already has an active instance admission`);
+      throw new LifecycleError(`Container '${path}' already has an active instance admission`);
     }
     activation.admissionPending = true;
     try {
