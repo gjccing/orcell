@@ -20,6 +20,7 @@ export function commitInstanceContext(parent: WorkflowContext, commit: InstanceC
   }
   parent.applyWrites(commit.context.recordedWrites());
   parent.absorbReturns(commit.context);
+  parent.absorbReads(commit.context);
 }
 
 function displayAddress(address: string): string {

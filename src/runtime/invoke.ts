@@ -16,6 +16,7 @@ import type { Executor, InvocationContext } from "./executor.js";
 import type { ExecutorRegistry } from "./registry.js";
 import type { WorkflowContext } from "./context.js";
 import type { Step } from "../core/types.js";
+import { replayStateReads } from "./operations.js";
 import { loggedScope, newAttemptId, newVisitId, stableNodeId } from "../events/identity.js";
 import type { EventPublisher } from "../events/publisher.js";
 import type { TerminalStatus } from "../events/types.js";
@@ -197,9 +198,7 @@ export async function invokeStep(step: Step, host: InvocationHost): Promise<unkn
         }
       }
       host.wf.commit(changes, step.identity.scopes);
-      for (const operation of result.operations ?? []) {
-        if (operation.method === "getState") host.wf.getState(operation.key, step.identity.scopes);
-      }
+      replayStateReads(host.wf, result.operations, step.identity.scopes);
       await host.events.publish({
         type: "state-committed",
         nodeId,

@@ -103,10 +103,18 @@ function createCodeContext(snapshot: ContextSnapshot): {
   return { wf, changes, operations };
 }
 
-function createExpressionContext(snapshot: ContextSnapshot): CodeWf {
+function createExpressionContext(snapshot: ContextSnapshot): {
+  wf: CodeWf;
+  operations: { method: string; key: string; value?: unknown }[];
+} {
   const states = snapshot.states.map((scope) => ({ ...scope }));
-  return {
-    getState: (path) => readState(states, snapshot.scopes, path),
+  const operations: { method: string; key: string; value?: unknown }[] = [];
+  const wf: CodeWf = {
+    getState: (path) => {
+      const value = readState(states, snapshot.scopes, path);
+      operations.push({ method: "getState", key: path, value });
+      return value;
+    },
     setState: () => {
       throw new Error("Expression cannot change workflow state");
     },
@@ -118,6 +126,7 @@ function createExpressionContext(snapshot: ContextSnapshot): CodeWf {
     input: (name) => readInput(snapshot.inputs ?? {}, name),
     trigger: () => snapshot.trigger === undefined ? undefined : jsonClone(snapshot.trigger),
   };
+  return { wf, operations };
 }
 
 async function execute(request: WorkerRequest): Promise<WorkerResponse> {
@@ -133,11 +142,13 @@ async function execute(request: WorkerRequest): Promise<WorkerResponse> {
       : "Expression must export default function(wf)");
   }
   if (request.kind === "expression") {
-    const value: unknown = await entry(createExpressionContext(snapshot));
+    const context = createExpressionContext(snapshot);
+    const value: unknown = await entry(context.wf);
     return {
       requestId: request.requestId,
       ok: true,
       result: value === undefined ? undefined : jsonClone(value),
+      operations: jsonClone(context.operations),
     };
   }
   const context = createCodeContext(snapshot);

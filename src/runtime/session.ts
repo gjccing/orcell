@@ -854,6 +854,7 @@ export class Runtime {
     if (winner?.context) {
       parentWf.applyWrites(winner.context.recordedWrites());
       parentWf.absorbReturns(winner.context);
+      parentWf.absorbReads(winner.context);
       return { exitAll: false };
     }
     if (control) throw control;

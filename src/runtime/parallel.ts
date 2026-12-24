@@ -167,6 +167,7 @@ export function mergeWrites(
 ): void {
   for (const branch of branches) parent.applyWrites(branch.context.recordedWrites());
   for (const branch of branches) parent.absorbReturns(branch.context);
+  for (const branch of branches) parent.absorbReads(branch.context);
 }
 
 export function allRaceFailed(outcomes: readonly BranchOutcome[]): AggregateBranchError {

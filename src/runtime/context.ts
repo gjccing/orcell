@@ -127,7 +127,7 @@ export class WorkflowContext {
     const isolation = this.isolation;
     const states = nodes.map((node, index) => (index < isolation.length ? {} : node.state));
     const value = readState(states, scopes, path) as T | undefined;
-    if (this.trackReads) this.noteRead(path, scopes);
+    if (this.trackReads) this.noteRead(path, scopes, states);
     return value;
   }
 
@@ -147,10 +147,18 @@ export class WorkflowContext {
     return new Map(this.versions);
   }
 
-  private noteRead(path: string, scopes: readonly string[]): void {
+  private noteRead(path: string, scopes: readonly string[], states: readonly Record<string, unknown>[]): void {
     try {
       const resolved = resolveStatePath(path, scopes);
-      this.reads.add(writeAddress(resolved.scopes, resolved.key));
+      if (!resolved.walk) {
+        this.reads.add(writeAddress(resolved.scopes, resolved.key));
+        return;
+      }
+      for (let index = states.length - 1; index >= 0; index -= 1) {
+        const owner = scopes.slice(0, index);
+        this.reads.add(writeAddress(owner, resolved.key));
+        if (Object.prototype.hasOwnProperty.call(states[index], resolved.key)) return;
+      }
     } catch {
       /* Illegal reads fail later through the normal state contract. */
     }
@@ -289,7 +297,12 @@ export class WorkflowContext {
     cloned.importing = this.importing;
     for (const item of this.triggerEvents) cloned.triggerEvents.push({ token: item.token, event: cloneTriggerEvent(item.event) });
     for (const [address, version] of this.versions) cloned.versions.set(address, version);
+    cloned.trackReads = this.trackReads;
     return cloned;
+  }
+
+  absorbReads(source: WorkflowContext): void {
+    for (const address of source.recordedReads()) this.reads.add(address);
   }
 
   /** Commit this context's writes onto `parent` if versions still match `base`. */
@@ -303,6 +316,7 @@ export class WorkflowContext {
     }
     parent.applyWrites(this.writes);
     parent.absorbReturns(this);
+    parent.absorbReads(this);
   }
 
   recordedWrites(): ReadonlyMap<string, unknown> {
