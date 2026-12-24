@@ -22,5 +22,7 @@ These decisions are not fully recoverable from a single source file.
 - Generator version 13 and runtime ABI 12 reject older generated programs that do not emit parallel branch functions.
 - Phase 2.10 adds container `concurrency`. One activation may run multiple instances up to that bound. Mode still controls execution inside one instance. Runs still count admitted instances. Successful output is the highest committed instance index. A final instance failure cancels sibling instances. Goto cannot leave an activation whose concurrency is greater than 1.
 - Generator version 14 and runtime ABI 13 reject older generated programs that do not schedule concurrent instances.
-- Sandboxing and cross-run persistence are deferred.
+- Each worker invocation runs in a fresh execution environment. The Worker Manager still owns capacity, assignment, queue, cancellation, and recovery. A reusable worker process supervises one active invocation at a time and creates a new environment for that invocation, including retries. Invocation-local module state, globals, timers, and listeners do not carry into the next invocation. The host remains the only authority that commits workflow context.
+- Worker protocol 4 uses structured IPC so `undefined` and reserved JSON keys survive the host and worker boundary. Strict JSON rejects non-JSON values. Runtime results may keep `undefined` where the existing contract allows it. The host validates mutations before commit.
+- Sandboxing and cross-run persistence are deferred. Invocation isolation is not a sandbox for untrusted code.
 - A CLI `SIGKILL` can still leave a detached process group. That remains technical debt.
