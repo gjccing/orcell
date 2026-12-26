@@ -3,6 +3,5 @@ dist/
 .workflow/
 .env
 .env.*
-!.env.example
 .DS_Store
 *.tsbuildinfo
