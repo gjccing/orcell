@@ -164,10 +164,11 @@ export class WorkerManager {
   async invoke(
     request: Omit<WorkerRequest, "requestId" | "protocolVersion">,
     signal?: AbortSignal,
+    onCandidate?: (ok: boolean) => void,
   ): Promise<WorkerResponse> {
     const lease = await this.acquire(signal);
     try {
-      return await this.submit(lease, request, signal);
+      return await this.submit(lease, request, signal, onCandidate);
     } finally {
       await lease.release();
     }
@@ -219,6 +220,7 @@ export class WorkerManager {
     lease: WorkerLease,
     request: Omit<WorkerRequest, "requestId" | "protocolVersion">,
     signal?: AbortSignal,
+    onCandidate?: (ok: boolean) => void,
   ): Promise<WorkerResponse> {
     if (this.closed) throw new Error("Worker manager is closed");
     throwIfAborted(signal);
@@ -266,7 +268,7 @@ export class WorkerManager {
       },
     });
     try {
-      const response = await live.worker.invoke(payload, signal);
+      const response = await live.worker.invoke(payload, signal, onCandidate);
       if (pending.settled) throw new Error("Worker response was already settled");
       pending.settled = true;
       this.pending.delete(payload.requestId);

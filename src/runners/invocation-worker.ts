@@ -177,6 +177,7 @@ function finish(response: WorkerResponse): void {
   if (posted) return;
   posted = true;
   post({ type: "result", ...response });
+  process.exit(0);
 }
 
 process.on("unhandledRejection", (reason) => {

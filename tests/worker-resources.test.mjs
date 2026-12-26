@@ -50,6 +50,7 @@ test('completed invocations release listeners, leases, and execution environment
   assert.equal(inspection.queuedCount, 0);
   assert.equal(inspection.workerCount, 1);
   assert.equal(inspection.activeExecutionEnvironments, 0);
+  assert.equal(inspection.drainingExecutionEnvironments, 0);
   assert.equal(inspection.executionEnvironmentsCreated, 20);
   assert.equal(getEventListeners(controller.signal, 'abort').length, beforeAbort);
   const pid = inspection.workers[0]?.pid;
@@ -104,6 +105,7 @@ test('one hundred sequential invocations stay within worker capacity', async () 
   assert.equal(inspection.peakWorkers, 1);
   assert.equal(inspection.executionEnvironmentsCreated, 100);
   assert.equal(inspection.activeExecutionEnvironments, 0);
+  assert.equal(inspection.drainingExecutionEnvironments, 0);
   assert.equal(inspection.queuedCount, 0);
   await manager.close();
   assert.equal(manager.inspect().workerCount, 0);

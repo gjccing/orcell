@@ -95,7 +95,11 @@ export interface Worker {
   readonly state: WorkerState;
   readonly pid: number | undefined;
   start(): Promise<void>;
-  invoke(request: WorkerRequest, signal?: AbortSignal): Promise<WorkerResponse>;
+  invoke(
+    request: WorkerRequest,
+    signal?: AbortSignal,
+    onCandidate?: (ok: boolean) => void,
+  ): Promise<WorkerResponse>;
   close(): Promise<void>;
   inspectExecution?(): ExecutionEnvironmentInspection;
 }

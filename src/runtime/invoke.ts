@@ -30,6 +30,8 @@ export interface InvocationHost {
   signal?: AbortSignal;
   current?: ActiveVisit;
   branchId?: string;
+  beginInvocationWork?: () => void;
+  bindInvocationCandidate?: () => ((ok: boolean) => void) | undefined;
 }
 
 interface AttemptDeadline {
@@ -148,6 +150,9 @@ export async function invokeStep(step: Step, host: InvocationHost): Promise<unkn
       attemptId,
       ...(host.branchId ? { branchId: host.branchId } : {}),
     };
+    host.beginInvocationWork?.();
+    const onCandidate = host.bindInvocationCandidate?.();
+    if (onCandidate) context.onCandidate = onCandidate;
     await host.events.publish({
       type: "attempt-start",
       nodeId,

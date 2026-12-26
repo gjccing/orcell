@@ -10,6 +10,7 @@ export interface ExpressionCall {
   signal?: AbortSignal;
   timeoutMs?: number;
   branchId?: string;
+  onCandidate?: (ok: boolean) => void;
 }
 
 /** Language- and environment-neutral invocation data. Executors keep their own runtime. */
@@ -25,6 +26,7 @@ export interface InvocationContext {
   visitId?: string;
   attemptId?: string;
   branchId?: string;
+  onCandidate?: (ok: boolean) => void;
 }
 
 export interface ContextOperation {

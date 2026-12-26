@@ -3,16 +3,28 @@ import { fileURLToPath } from "node:url";
 import type { WorkerRequest, WorkerResponse } from "../workers/types.js";
 import { WORKER_PROTOCOL_VERSION } from "../workers/types.js";
 
+type ExecutionPhase = "running" | "received" | "terminating" | "terminated" | "finalized";
+
 interface ExecutionThread {
   worker: Worker;
   requestId: string;
-  settled: boolean;
+  phase: ExecutionPhase;
+  candidate?: WorkerResponse;
+  expectedExit: boolean;
+  exited: boolean;
+  published: boolean;
+  terminatePromise?: Promise<void>;
+  finalization?: Promise<void>;
+  exitWaiters: Array<() => void>;
 }
+
+const THREAD_TERMINATION_TIMEOUT_MS = 2_000;
 
 const threads = new Set<ExecutionThread>();
 let active: ExecutionThread | undefined;
 let created = 0;
 let peak = 0;
+let closing = false;
 
 function send(message: unknown): void {
   if (!process.send) throw new Error("Worker IPC channel is missing");
@@ -27,15 +39,21 @@ function threadEnv(): NodeJS.ProcessEnv {
   return { ...process.env };
 }
 
+function liveThreads(): ExecutionThread[] {
+  return [...threads].filter((item) => item.phase !== "finalized");
+}
+
 function report(): void {
-  const draining = [...threads].filter((item) => item.settled).length;
+  const live = liveThreads();
+  const draining = live.filter((item) => item.phase === "terminating" || item.phase === "terminated").length;
+  const running = live.filter((item) => item.phase === "running" || item.phase === "received").length;
   send({
     type: "status",
     created,
-    active: active && !active.settled ? 1 : 0,
+    active: running,
     draining,
     peak,
-    live: threads.size,
+    live: live.length,
   });
 }
 
@@ -50,33 +68,149 @@ function fail(requestId: string, error: unknown): WorkerResponse {
   };
 }
 
+function waitForExit(execution: ExecutionThread): Promise<void> {
+  if (execution.exited) return Promise.resolve();
+  return new Promise((resolve) => {
+    execution.exitWaiters.push(resolve);
+  });
+}
+
+function markExited(execution: ExecutionThread): void {
+  if (execution.exited) return;
+  execution.exited = true;
+  const waiters = execution.exitWaiters.splice(0);
+  for (const waiter of waiters) waiter();
+}
+
+async function terminateAndConfirm(execution: ExecutionThread): Promise<void> {
+  if (execution.exited || execution.worker.threadId === -1) {
+    markExited(execution);
+    return;
+  }
+  if (!execution.terminatePromise) {
+    execution.expectedExit = true;
+    execution.terminatePromise = execution.worker.terminate().then(() => undefined, () => undefined);
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timedOut = new Promise<"timeout">((resolve) => {
+    timer = setTimeout(() => resolve("timeout"), THREAD_TERMINATION_TIMEOUT_MS);
+  });
+  const outcome = await Promise.race([
+    Promise.all([execution.terminatePromise, waitForExit(execution)]).then(() => "exited" as const),
+    timedOut,
+  ]);
+  if (timer) clearTimeout(timer);
+  if (execution.exited) return;
+  if (outcome === "timeout") {
+    throw new Error("Invocation thread did not terminate");
+  }
+  await waitForExit(execution);
+}
+
+function publish(execution: ExecutionThread): void {
+  if (execution.published || closing) return;
+  execution.published = true;
+  const candidate = execution.candidate ?? fail(execution.requestId, new Error("Worker exited unexpectedly"));
+  send({
+    type: "result",
+    requestId: candidate.requestId,
+    ok: candidate.ok === true,
+    result: candidate.result,
+    changes: candidate.changes,
+    operations: candidate.operations,
+    error: candidate.error,
+  });
+}
+
+function releaseThread(execution: ExecutionThread): void {
+  threads.delete(execution);
+  if (active === execution) active = undefined;
+  execution.worker.removeAllListeners();
+}
+
+async function runFinalization(execution: ExecutionThread): Promise<void> {
+  execution.phase = "terminating";
+  report();
+  try {
+    await terminateAndConfirm(execution);
+  } catch {
+    if (execution.candidate && execution.candidate.ok !== true) {
+      releaseThread(execution);
+      report();
+      publish(execution);
+      execution.phase = "finalized";
+    }
+    process.exit(1);
+  }
+  execution.phase = "terminated";
+  releaseThread(execution);
+  report();
+  publish(execution);
+  execution.phase = "finalized";
+}
+
+function finalize(execution: ExecutionThread): Promise<void> {
+  if (!execution.finalization) execution.finalization = runFinalization(execution);
+  return execution.finalization;
+}
+
+function acceptCandidate(execution: ExecutionThread, candidate: WorkerResponse): void {
+  if (execution.phase !== "running") return;
+  execution.candidate = candidate;
+  execution.phase = "received";
+  report();
+  send({
+    type: "candidate",
+    requestId: candidate.requestId,
+    ok: candidate.ok === true,
+  });
+  void finalize(execution);
+}
+
 async function stopThreads(): Promise<void> {
+  closing = true;
   const live = [...threads];
   await Promise.all(live.map(async (item) => {
+    item.expectedExit = true;
     try {
-      await item.worker.terminate();
+      await terminateAndConfirm(item);
     } catch {
-      /* The thread may already have exited. */
+      /* The supervisor is shutting down. */
     }
+    item.phase = "finalized";
   }));
   threads.clear();
   active = undefined;
 }
 
 function startInvocation(request: WorkerRequest): void {
-  if (active && !active.settled) {
+  if (closing || threads.size > 0 || active) {
     send({ type: "result", ...fail(request.requestId, new Error("Worker is already handling an invocation")) });
     return;
   }
-  const worker = new Worker(invocationScript(), {
-    workerData: request,
-    env: threadEnv(),
-  });
-  const execution: ExecutionThread = { worker, requestId: request.requestId, settled: false };
+  let worker: Worker;
+  try {
+    worker = new Worker(invocationScript(), {
+      workerData: request,
+      env: threadEnv(),
+    });
+  } catch (error) {
+    send({ type: "result", ...fail(request.requestId, error) });
+    return;
+  }
+  const execution: ExecutionThread = {
+    worker,
+    requestId: request.requestId,
+    phase: "running",
+    expectedExit: false,
+    exited: false,
+    published: false,
+    exitWaiters: [],
+  };
   threads.add(execution);
   active = execution;
   created += 1;
-  peak = Math.max(peak, threads.size);
+  peak = Math.max(peak, liveThreads().length);
   report();
 
   worker.on("message", (message: unknown) => {
@@ -88,6 +222,7 @@ function startInvocation(request: WorkerRequest): void {
       text?: string;
     } & Partial<WorkerResponse>;
     if (payload.type === "output") {
+      if (execution.phase !== "running") return;
       if ((payload.stream !== "stdout" && payload.stream !== "stderr") || typeof payload.text !== "string") return;
       send({
         type: "output",
@@ -97,12 +232,8 @@ function startInvocation(request: WorkerRequest): void {
       });
       return;
     }
-    if (payload.type !== "result" || payload.requestId !== execution.requestId || execution.settled) return;
-    execution.settled = true;
-    if (active === execution) active = undefined;
-    report();
-    send({
-      type: "result",
+    if (payload.type !== "result" || payload.requestId !== execution.requestId) return;
+    acceptCandidate(execution, {
       requestId: payload.requestId,
       ok: payload.ok === true,
       result: payload.result,
@@ -113,26 +244,20 @@ function startInvocation(request: WorkerRequest): void {
   });
 
   worker.on("error", (error) => {
-    if (execution.settled) return;
-    execution.settled = true;
-    if (active === execution) active = undefined;
-    report();
-    send({ type: "result", ...fail(execution.requestId, error) });
+    if (execution.phase !== "running") return;
+    acceptCandidate(execution, fail(execution.requestId, error));
   });
 
   worker.on("exit", (code) => {
-    threads.delete(execution);
-    if (!execution.settled) {
-      execution.settled = true;
-      if (active === execution) active = undefined;
-      if (code !== 0) {
+    markExited(execution);
+    if (execution.phase !== "running") return;
+    queueMicrotask(() => {
+      if (execution.phase !== "running") return;
+      if (code !== 0 && !execution.expectedExit) {
         process.exit(code ?? 1);
       }
-      report();
-      send({ type: "result", ...fail(execution.requestId, new Error("Worker exited unexpectedly")) });
-      return;
-    }
-    report();
+      acceptCandidate(execution, fail(execution.requestId, new Error("Worker exited unexpectedly")));
+    });
   });
 }
 

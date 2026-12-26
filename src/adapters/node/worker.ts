@@ -35,6 +35,8 @@ export class NodeWorker implements Worker {
     timer: ReturnType<typeof setTimeout>;
     abort?: () => void;
     signal?: AbortSignal;
+    onCandidate?: (ok: boolean) => void;
+    candidateNoted: boolean;
   } | undefined;
   private readonly identities = new Map<string, InvocationIdentity>();
   private closing: Promise<void> | undefined;
@@ -88,7 +90,11 @@ export class NodeWorker implements Worker {
     }
   }
 
-  async invoke(request: WorkerRequest, signal?: AbortSignal): Promise<WorkerResponse> {
+  async invoke(
+    request: WorkerRequest,
+    signal?: AbortSignal,
+    onCandidate?: (ok: boolean) => void,
+  ): Promise<WorkerResponse> {
     if (this.state !== "ready" || !this.child) throw new Error(`Worker is not ready (${this.state})`);
     if (this.current) throw new Error("Worker is already handling an invocation");
     throwIfAborted(signal);
@@ -102,7 +108,7 @@ export class NodeWorker implements Worker {
       const abort = () => {
         void this.cancel(request);
       };
-      this.current = { request, resolve, reject, timer, abort, signal };
+      this.current = { request, resolve, reject, timer, abort, signal, onCandidate, candidateNoted: false };
       signal?.addEventListener("abort", abort, { once: true });
       try {
         if (!this.child?.connected) {
@@ -247,12 +253,19 @@ export class NodeWorker implements Worker {
         this.failAndClose(new Error("Invalid IPC message"));
         return;
       }
+      if (payload.requestId && payload.requestId !== this.current?.request.requestId) return;
       this.emitTagged(payload.stream, payload.text, payload.requestId);
       return;
     }
     const current = this.current;
     if (payload.type === "error") {
       this.failAndClose(new Error(payload.error?.message ?? "Invalid IPC message"));
+      return;
+    }
+    if (payload.type === "candidate") {
+      if (!current || payload.requestId !== current.request.requestId || current.candidateNoted) return;
+      current.candidateNoted = true;
+      current.onCandidate?.(payload.ok === true);
       return;
     }
     if (!current) return;
@@ -314,6 +327,7 @@ export class NodeWorker implements Worker {
     const current = this.current;
     if (!current) return;
     this.clearCurrent();
+    this.identities.delete(response.requestId);
     this.state = "ready";
     current.resolve(response);
   }
@@ -322,6 +336,7 @@ export class NodeWorker implements Worker {
     const current = this.current;
     if (!current) return;
     this.clearCurrent();
+    this.identities.delete(current.request.requestId);
     if (this.state === "busy") this.state = "failed";
     current.reject(error);
   }

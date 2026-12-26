@@ -42,7 +42,7 @@ export class NodeExpressionEvaluator implements ExpressionEvaluator {
         ...(call?.branchId ? { branchId: call.branchId } : {}),
       },
       timeoutMs: requireTimeoutMs(call?.timeoutMs ?? this.timeoutMs, "Expression timeout"),
-    }, call?.signal ?? this.signal);
+    }, call?.signal ?? this.signal, call?.onCandidate);
     if (!response.ok) throw new Error(response.error?.message ?? "Expression failed");
     replayStateReads(wf, response.operations, scopes, false);
     return cloneRuntimeValue(response.result, "Expression result");

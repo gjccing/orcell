@@ -90,6 +90,121 @@ type RuntimeFrame =
 
 const frameStore = new AsyncLocalStorage<RuntimeFrame>();
 
+interface RaceState {
+  index: number;
+  candidateSeq: number;
+  pending: boolean;
+  settled: boolean;
+  waiters: Array<() => void>;
+}
+
+interface RaceLease {
+  gate: RaceGate;
+  index: number;
+  parent?: RaceLease;
+}
+
+/** Preserve race winner order when invocation cleanup outlasts artifact completion. */
+class RaceGate {
+  private seq = 0;
+  private readonly states: RaceState[];
+
+  constructor(count: number) {
+    this.states = Array.from({ length: count }, (_, index) => ({
+      index,
+      candidateSeq: 0,
+      pending: false,
+      settled: false,
+      waiters: [],
+    }));
+  }
+
+  lease(index: number, parent?: RaceLease): RaceLease {
+    return { gate: this, index, parent };
+  }
+
+  beginWork(index: number): void {
+    const state = this.states[index];
+    if (!state || state.settled) return;
+    state.pending = false;
+    this.notify(state);
+  }
+
+  noteCandidate(index: number, ok: boolean): void {
+    const state = this.states[index];
+    if (!state || state.settled || !ok) return;
+    state.candidateSeq = ++this.seq;
+    state.pending = true;
+    this.notify(state);
+  }
+
+  settle(index: number): void {
+    const state = this.states[index];
+    if (!state || state.settled) return;
+    state.settled = true;
+    state.pending = false;
+    this.notify(state);
+  }
+
+  async waitForEarlier(index: number, signal: AbortSignal): Promise<void> {
+    const current = this.states[index];
+    if (!current || current.candidateSeq === 0) return;
+    while (true) {
+      if (signal.aborted) {
+        throw signal.reason instanceof Error ? signal.reason : new CancelledError();
+      }
+      const blocker = this.states.find((state) =>
+        state.index !== index
+        && !state.settled
+        && state.pending
+        && state.candidateSeq > 0
+        && (current.candidateSeq === 0 || state.candidateSeq < current.candidateSeq)
+      );
+      if (!blocker) return;
+      await this.wait(blocker, signal);
+    }
+  }
+
+  private wait(state: RaceState, signal: AbortSignal): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        cleanup();
+        reject(signal.reason instanceof Error ? signal.reason : new CancelledError());
+      };
+      const waiter = () => {
+        cleanup();
+        resolve();
+      };
+      const cleanup = () => {
+        signal.removeEventListener("abort", onAbort);
+        const index = state.waiters.indexOf(waiter);
+        if (index >= 0) state.waiters.splice(index, 1);
+      };
+      if (signal.aborted) {
+        reject(signal.reason instanceof Error ? signal.reason : new CancelledError());
+        return;
+      }
+      state.waiters.push(waiter);
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+
+  private notify(state: RaceState): void {
+    const waiters = state.waiters.splice(0);
+    for (const waiter of waiters) waiter();
+  }
+}
+
+const raceStore = new AsyncLocalStorage<RaceLease>();
+
+function walkRaceLease(visit: (lease: RaceLease) => void): void {
+  let lease = raceStore.getStore();
+  while (lease) {
+    visit(lease);
+    lease = lease.parent;
+  }
+}
+
 function innermostInstance(frame: RuntimeFrame | undefined): InstanceFrame | undefined {
   return frame?.kind === "instance" ? frame.instance : undefined;
 }
@@ -799,6 +914,8 @@ export class Runtime {
     }));
     const controllers = new Map<number, AbortController>();
     const running = new Map<number, Promise<void>>();
+    const parentRace = raceStore.getStore();
+    const race = join === "race" ? new RaceGate(branches.length) : undefined;
     let next = 0;
     let failFast: unknown;
     let winner: BranchOutcome | undefined;
@@ -811,9 +928,16 @@ export class Runtime {
       }
     };
 
+    const claimRaceWinner = (outcome: BranchOutcome) => {
+      if (join === "race" && outcome.ok && !winner) {
+        winner = outcome;
+        cancelLosers(outcome);
+      }
+    };
+
     const launch = (index: number) => {
       const spec = branches[index]!;
-      const task = this.executeBranch(path, spec, parentWf, parentSignal, execution, instance, outcomes[index]!, controllers, index)
+      const task = this.executeBranch(path, spec, parentWf, parentSignal, execution, instance, outcomes[index]!, controllers, index, race, parentRace, claimRaceWinner)
         .then(() => {
           const outcome = outcomes[index]!;
           if (outcome.exitAll) {
@@ -905,6 +1029,9 @@ export class Runtime {
     outcome: BranchOutcome,
     controllers: Map<number, AbortController>,
     index: number,
+    race?: RaceGate,
+    parentRace?: RaceLease,
+    claimRaceWinner?: (outcome: BranchOutcome) => void,
   ): Promise<void> {
     const branchId = createBranchIdentity();
     const controller = new AbortController();
@@ -938,14 +1065,18 @@ export class Runtime {
     try {
       await this.branchBudget.acquire(controller.signal);
       frame.budgetHeld = true;
-      await frameStore.run({ kind: "branch", branch: frame, parent: frameStore.getStore() }, () => runWithBranchLifecycle({ branchId, stack }, async () => {
+      const runBranch = () => frameStore.run({ kind: "branch", branch: frame, parent: frameStore.getStore() }, () => runWithBranchLifecycle({ branchId, stack }, async () => {
         const result = await spec.run(this);
+        if (race) await race.waitForEarlier(index, controller.signal);
         if (result?.exitAll) outcome.exitAll = true;
         else {
           outcome.ok = true;
           outcome.context = frame.wf;
+          claimRaceWinner?.(outcome);
         }
       }));
+      if (race) await raceStore.run(race.lease(index, parentRace), runBranch);
+      else await runBranch();
     } catch (error) {
       outcome.error = error;
       outcome.cancelled = isCancelled(error);
@@ -966,6 +1097,7 @@ export class Runtime {
         }
       }
       this.lifecycle.releaseBranchStack(stack);
+      race?.settle(index);
       if (frame.budgetHeld) {
         this.branchBudget.release();
         frame.budgetHeld = false;
@@ -1003,6 +1135,19 @@ export class Runtime {
     return this.runNodeInContainer(call, body);
   }
 
+  beginInvocationWork(): void {
+    walkRaceLease((lease) => lease.gate.beginWork(lease.index));
+  }
+
+  bindInvocationCandidate(): ((ok: boolean) => void) | undefined {
+    const leases: RaceLease[] = [];
+    walkRaceLease((lease) => leases.push(lease));
+    if (leases.length === 0) return undefined;
+    return (ok) => {
+      for (const lease of leases) lease.gate.noteCandidate(lease.index, ok);
+    };
+  }
+
   invokeStep(step: Step): Promise<unknown> {
     this.throwIfInstanceStopped();
     return invokeStep(step, this);
@@ -1010,11 +1155,14 @@ export class Runtime {
 
   evaluate(expression: string, scopes: readonly string[] = []): Promise<unknown> {
     this.throwIfInstanceStopped();
+    this.beginInvocationWork();
+    const onCandidate = this.bindInvocationCandidate();
     return this.expressions.evaluate(expression, this.wf, scopes, {
       nodeId: this.current?.nodeId,
       visitId: this.current?.visitId,
       signal: this.signal,
       ...(this.branchId ? { branchId: this.branchId } : {}),
+      ...(onCandidate ? { onCandidate } : {}),
     });
   }
 

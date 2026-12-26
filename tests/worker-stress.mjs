@@ -135,4 +135,11 @@ await manager.close();
 report.closedWorkerCount = manager.inspect().workerCount;
 report.residualWorker = pid ? alive(pid) : false;
 console.log(JSON.stringify(report));
-if (failures > 0 || report.closedWorkerCount !== 0 || report.residualWorker) process.exit(1);
+if (
+  failures > 0
+  || report.closedWorkerCount !== 0
+  || report.residualWorker
+  || report.activeExecutionEnvironments !== 0
+  || report.drainingExecutionEnvironments !== 0
+  || report.queuedCount !== 0
+) process.exit(1);

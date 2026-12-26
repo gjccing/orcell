@@ -153,6 +153,8 @@ export default (wf) => {
     const first = await manager.invoke(request(background, 'background'));
     assert.deepEqual(first.result, { seen: 0, interval: 0 });
     assert.equal(first.changes.late, undefined);
+    assert.equal(manager.inspect().activeExecutionEnvironments, 0);
+    assert.equal(manager.inspect().drainingExecutionEnvironments, 0);
     await new Promise((resolve) => setTimeout(resolve, 50));
     const second = await manager.invoke(request(read, 'clean', { state: {} }));
     assert.deepEqual(second.result, { late: 0, interval: 0, micro: 0, state: null });

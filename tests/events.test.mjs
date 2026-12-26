@@ -140,21 +140,21 @@ test('worker output keeps the original request identity', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'orcell-events-out-'));
   const file = join(dir, 'out.xml');
   await writeFile(file, `<workflow>
-    <step name="first" executor="code"><![CDATA[export default async () => { setTimeout(() => console.log("late-first"), 80); return 1; }]]></step>
-    <step name="second" executor="code"><![CDATA[export default async () => { await new Promise((resolve) => setTimeout(resolve, 160)); console.log("second"); return 2; }]]></step>
+    <step name="first" executor="code"><![CDATA[export default async () => { await new Promise((resolve) => setTimeout(() => { console.log("first"); resolve(); }, 80)); return 1; }]]></step>
+    <step name="second" executor="code"><![CDATA[export default async () => { await new Promise((resolve) => setTimeout(resolve, 40)); console.log("second"); return 2; }]]></step>
   </workflow>`);
   const run = spawnSync(process.execPath, [cli, 'exec', file], { encoding: 'utf8', cwd: dir, timeout: 20000 });
   assert.equal(run.status, 0, run.stderr);
-  assert.match(run.stdout, /late-first/);
+  assert.match(run.stdout, /first/);
   assert.match(run.stdout, /second/);
   const events = await logs(dir);
-  const late = events.find((event) => event.type === 'stdout' && event.payload.text.includes('late-first'));
+  const first = events.find((event) => event.type === 'stdout' && event.payload.text.includes('first') && !event.payload.text.includes('second'));
   const second = events.find((event) => event.type === 'stdout' && event.payload.text.includes('second'));
-  assert.equal(late.payload.cell, 'first');
+  assert.equal(first.payload.cell, 'first');
   assert.equal(second.payload.cell, 'second');
-  assert.ok(late.requestId);
+  assert.ok(first.requestId);
   assert.ok(second.requestId);
-  assert.notEqual(late.requestId, second.requestId);
+  assert.notEqual(first.requestId, second.requestId);
 });
 
 test('timeout and crash publish worker failure events and clean up before recovery', async () => {

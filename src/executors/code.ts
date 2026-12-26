@@ -54,7 +54,7 @@ export class CodeExecutor implements Executor {
         ...(context.branchId ? { branchId: context.branchId } : {}),
       },
       timeoutMs: requireTimeoutMs(context.timeoutMs ?? DEFAULT_STEP_TIMEOUT_MS, `Step '${step.name}' timeout`),
-    }, context.signal);
+    }, context.signal, context.onCandidate);
     if (!response.ok) {
       throw new Error(response.error?.message ?? `Cell '${step.name}' failed`);
     }
