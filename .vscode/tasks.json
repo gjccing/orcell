@@ -1,8 +1,0 @@
-{
-  "version": "2.0.0",
-  "tasks": [
-    { "label": "orcell: build", "type": "shell", "command": "pnpm run build", "group": "build" },
-    { "label": "orcell: test", "type": "shell", "command": "pnpm test", "group": "test" },
-    { "label": "orcell: run example", "type": "shell", "command": "pnpm run build && node dist/cli.js exec examples/hello.xml" }
-  ]
-}

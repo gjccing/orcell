@@ -1,5 +1,0 @@
-<?xml version="1.0" encoding="UTF-8"?>
-<workflow>
-  <description static="true">name and executor are the only required step attributes. Direct text is the executor content.</description>
-  <step name="hello" executor="code">export default () => "hello"</step>
-</workflow>

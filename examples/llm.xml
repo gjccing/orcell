@@ -1,9 +1,0 @@
-<?xml version="1.0" encoding="UTF-8"?>
-<workflow env="typescript">
-  <step name="fetch" executor="code"><![CDATA[
-export default function () {
-  return { job: { title: "Frontend Engineer", remote: "Worldwide" } };
-}
-  ]]></step>
-  <step name="judge" executor="llm" config='{"model":"openai/gpt-4.1-mini","key":"env:AI_GATEWAY_API_KEY","maxOutputTokens":256,"temperature":0.2}' output='{"type":"object","properties":{"decision":{"type":"string"},"reason":{"type":"string"}},"required":["decision","reason"],"additionalProperties":false}'>Return a JSON object with decision and reason. Job: {{ wf.getReturn("fetch").job }}</step>
-</workflow>

@@ -1,9 +1,0 @@
-<?xml version="1.0" encoding="UTF-8"?>
-<workflow>
-  <scope name="tasks" mode="parallel" join="all">
-    <step name="left" executor="code">export default () => 1</step>
-    <step name="right" executor="code">export default () => 2</step>
-    <output>wf.getReturn("left") + wf.getReturn("right")</output>
-  </scope>
-  <output>wf.getReturn("/tasks")</output>
-</workflow>
