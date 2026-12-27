@@ -507,6 +507,224 @@ test("stores special property names as own input and output properties", async (
   assert.equal(outputs.toString, "out-str");
 });
 
+function createDeferred() {
+  let resolve;
+  const promise = new Promise((next) => {
+    resolve = next;
+  });
+  return { promise, resolve };
+}
+
+test("does not evaluate earlier workflow inputs when a later required input is missing", async () => {
+  const context = createContext();
+  let evaluated = false;
+
+  await assert.rejects(() =>
+    bindWorkflowInputs(
+      context,
+      [
+        {
+          name: "first",
+          evaluate: () => {
+            evaluated = true;
+            return 1;
+          },
+        },
+        { name: "required" },
+      ],
+      {},
+    ),
+  );
+
+  assert.equal(evaluated, false);
+});
+
+test("does not evaluate earlier prepared inputs when a later required input is missing", async () => {
+  let evaluated = false;
+
+  await assert.rejects(() =>
+    prepareInputs(
+      createContext(),
+      [
+        {
+          name: "first",
+          evaluate: () => {
+            evaluated = true;
+            return 1;
+          },
+        },
+        { name: "required" },
+      ],
+      {},
+    ),
+  );
+
+  assert.equal(evaluated, false);
+});
+
+test("keeps workflow context unchanged when argument prevalidation fails", async () => {
+  const context = createContext();
+  context.setInput("keep", "original");
+
+  await assert.rejects(() =>
+    bindWorkflowInputs(
+      context,
+      [
+        { name: "first", evaluate: () => 1 },
+        { name: "required" },
+      ],
+      {},
+    ),
+  );
+
+  const snapshot = context.snapshot().input;
+  assert.equal(snapshot.keep, "original");
+  assert.equal(Object.hasOwn(snapshot, "first"), false);
+  assert.equal(Object.hasOwn(snapshot, "required"), false);
+});
+
+test("still accepts explicit undefined after required-input prevalidation", async () => {
+  const context = createContext();
+  let evaluated = false;
+
+  await bindWorkflowInputs(
+    context,
+    [
+      {
+        name: "value",
+        evaluate: () => {
+          evaluated = true;
+          return "fallback";
+        },
+      },
+      { name: "required" },
+    ],
+    { value: undefined, required: undefined },
+  );
+
+  assert.equal(evaluated, false);
+  assert.equal(Object.hasOwn(context.snapshot().input, "value"), true);
+  assert.equal(context.snapshot().input.value, undefined);
+  assert.equal(Object.hasOwn(context.snapshot().input, "required"), true);
+  assert.equal(context.snapshot().input.required, undefined);
+});
+
+test("keeps supplied nested values from binding entry during async evaluation", async () => {
+  const context = createContext();
+  const supplied = { later: { n: 1 } };
+  const gate = createDeferred();
+
+  const pending = bindWorkflowInputs(
+    context,
+    [
+      {
+        name: "first",
+        evaluate: async () => {
+          await gate.promise;
+          return 1;
+        },
+      },
+      { name: "later" },
+    ],
+    supplied,
+  );
+
+  supplied.later.n = 9;
+  gate.resolve();
+  await pending;
+
+  assert.equal(context.snapshot().input.later.n, 1);
+});
+
+test("keeps a supplied argument after it is deleted during async evaluation", async () => {
+  const context = createContext();
+  const supplied = { later: 4 };
+  const gate = createDeferred();
+
+  const pending = bindWorkflowInputs(
+    context,
+    [
+      {
+        name: "first",
+        evaluate: async () => {
+          await gate.promise;
+          return 1;
+        },
+      },
+      { name: "later" },
+    ],
+    supplied,
+  );
+
+  delete supplied.later;
+  gate.resolve();
+  await pending;
+
+  assert.equal(context.snapshot().input.later, 4);
+});
+
+test("ignores properties added to supplied arguments during async evaluation", async () => {
+  const context = createContext();
+  const supplied = {};
+  const gate = createDeferred();
+  let laterEvaluated = false;
+
+  const pending = bindWorkflowInputs(
+    context,
+    [
+      {
+        name: "first",
+        evaluate: async () => {
+          await gate.promise;
+          return 1;
+        },
+      },
+      {
+        name: "later",
+        evaluate: () => {
+          laterEvaluated = true;
+          return 2;
+        },
+      },
+    ],
+    supplied,
+  );
+
+  supplied.later = 9;
+  supplied.extra = 3;
+  gate.resolve();
+  await pending;
+
+  assert.equal(laterEvaluated, true);
+  assert.equal(context.snapshot().input.later, 2);
+  assert.equal(Object.hasOwn(context.snapshot().input, "extra"), false);
+});
+
+test("rejects non-cloneable supplied data before evaluating other inputs", async () => {
+  const context = createContext();
+  let evaluated = false;
+
+  await assert.rejects(() =>
+    bindWorkflowInputs(
+      context,
+      [
+        {
+          name: "first",
+          evaluate: () => {
+            evaluated = true;
+            return 1;
+          },
+        },
+        { name: "bad" },
+      ],
+      { bad: () => {} },
+    ),
+  );
+
+  assert.equal(evaluated, false);
+  assert.deepEqual(Object.keys(context.snapshot().input), []);
+});
+
 test("rejects shared memory and non-cloneable input or output data", async () => {
   const context = createContext();
   const shared = new SharedArrayBuffer(4);

@@ -25,10 +25,10 @@ export async function bindWorkflowInputs(
   bindings: readonly InputBinding[],
   supplied: InputValues,
 ): Promise<void> {
-  assertInputArguments(bindings, supplied);
+  const suppliedSnapshot = snapshotSuppliedInputs(bindings, supplied);
 
   for (const binding of bindings) {
-    const value = await resolveInputValue(context, binding, supplied);
+    const value = await resolveInputValue(context, binding, suppliedSnapshot);
     context.setInput(binding.name, value);
   }
 }
@@ -38,11 +38,11 @@ export async function prepareInputs(
   bindings: readonly InputBinding[],
   supplied: InputValues,
 ): Promise<InputValues> {
-  assertInputArguments(bindings, supplied);
+  const suppliedSnapshot = snapshotSuppliedInputs(bindings, supplied);
 
   const prepared = createDataObject();
   for (const binding of bindings) {
-    const value = await resolveInputValue(source, binding, supplied);
+    const value = await resolveInputValue(source, binding, suppliedSnapshot);
     defineDataProperty(prepared, binding.name, cloneIsolated(value));
   }
   return prepared;
@@ -115,6 +115,28 @@ function assertInputArguments(
       throw new Error(`Unknown input name: ${name}`);
     }
   }
+
+  for (const binding of bindings) {
+    if (
+      binding.evaluate === undefined &&
+      !Object.hasOwn(supplied, binding.name)
+    ) {
+      throw new Error(`Missing required input: ${binding.name}`);
+    }
+  }
+}
+
+function snapshotSuppliedInputs(
+  bindings: readonly InputBinding[],
+  supplied: InputValues,
+): InputValues {
+  assertInputArguments(bindings, supplied);
+
+  const snapshot = createDataObject();
+  for (const name of Object.getOwnPropertyNames(supplied)) {
+    defineDataProperty(snapshot, name, cloneIsolated(supplied[name]));
+  }
+  return snapshot;
 }
 
 function assertOutputBindings(bindings: readonly OutputBinding[]): void {
