@@ -10,6 +10,8 @@ import {
 import { createContext } from "../src/runtime/context.js";
 import { createNodeRegistry } from "../src/runtime/node-registry.js";
 import type { NodeRegistry } from "../src/runtime/node-registry.js";
+import { createTaskRegistry } from "../src/runtime/task-registry.js";
+import type { TaskRegistry } from "../src/runtime/task-registry.js";
 
 const workflow: WorkflowInstance = createWorkflowInstance("main.xml");
 const scope: ScopeInstance = createScopeInstance(workflow, "request");
@@ -23,10 +25,13 @@ const workflowWithoutParent: WorkflowInstance = {
   sourcePath: "main.xml",
   context: createContext(),
   registry: createNodeRegistry(),
+  tasks: createTaskRegistry("workflow-id", createNodeRegistry()),
 };
 
 const workflowRegistry: NodeRegistry = workflow.registry;
 const scopeRegistry: NodeRegistry = scope.registry;
+const workflowTasks: TaskRegistry = workflow.tasks;
+const scopeTasks: TaskRegistry = scope.tasks;
 
 function readContainer(instance: ContainerInstance): string {
   if (instance.kind === "workflow") {
@@ -75,11 +80,19 @@ workflow.registry = createNodeRegistry();
 // @ts-expect-error ScopeInstance.registry is readonly
 scope.registry = createNodeRegistry();
 
+// @ts-expect-error WorkflowInstance.tasks is readonly
+workflow.tasks = createTaskRegistry("workflow-id", createNodeRegistry());
+
+// @ts-expect-error ScopeInstance.tasks is readonly
+scope.tasks = createTaskRegistry("scope-id", createNodeRegistry());
+
 void nested;
 void containerFromWorkflow;
 void containerFromScope;
 void workflowWithoutParent;
 void workflowRegistry;
 void scopeRegistry;
+void workflowTasks;
+void scopeTasks;
 void readContainer;
 void scopeWithoutParent;

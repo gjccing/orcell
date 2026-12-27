@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { createContext, type Context } from "./context.js";
 import { createNodeRegistry, type NodeRegistry } from "./node-registry.js";
+import { createTaskRegistry, type TaskRegistry } from "./task-registry.js";
 
 export type WorkflowInstance = {
   readonly kind: "workflow";
@@ -8,6 +9,7 @@ export type WorkflowInstance = {
   readonly sourcePath: string;
   readonly context: Context;
   readonly registry: NodeRegistry;
+  readonly tasks: TaskRegistry;
 };
 
 export type ScopeInstance = {
@@ -17,17 +19,22 @@ export type ScopeInstance = {
   readonly parent: ContainerInstance;
   readonly context: Context;
   readonly registry: NodeRegistry;
+  readonly tasks: TaskRegistry;
 };
 
 export type ContainerInstance = WorkflowInstance | ScopeInstance;
 
 export function createWorkflowInstance(sourcePath: string): WorkflowInstance {
+  const instanceId = randomUUID();
+  const registry = createNodeRegistry();
+
   return {
     kind: "workflow",
-    instanceId: randomUUID(),
+    instanceId,
     sourcePath,
     context: createContext(),
-    registry: createNodeRegistry(),
+    registry,
+    tasks: createTaskRegistry(instanceId, registry),
   };
 }
 
@@ -35,22 +42,28 @@ export function createScopeInstance(
   parent: ContainerInstance,
   nodeId?: string,
 ): ScopeInstance {
+  const instanceId = randomUUID();
+  const registry = createNodeRegistry();
+  const tasks = createTaskRegistry(instanceId, registry);
+
   if (nodeId === undefined) {
     return {
       kind: "scope",
-      instanceId: randomUUID(),
+      instanceId,
       parent,
       context: createContext(),
-      registry: createNodeRegistry(),
+      registry,
+      tasks,
     };
   }
 
   return {
     kind: "scope",
-    instanceId: randomUUID(),
+    instanceId,
     nodeId,
     parent,
     context: createContext(),
-    registry: createNodeRegistry(),
+    registry,
+    tasks,
   };
 }
