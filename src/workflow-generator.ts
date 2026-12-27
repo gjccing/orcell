@@ -274,7 +274,7 @@ function renderEntryModule(
   state: GenerationState,
 ): string {
   const registrations = workflow.children
-    .map((_, index) => `    register_${identifier([index])}(instance);`)
+    .map((_, index) => `        register_${identifier([index])}(instance);`)
     .join("\n");
 
   return [
@@ -287,6 +287,7 @@ function renderEntryModule(
     "  loadStepFunction,",
     "  prepareInputs,",
     "  resolveOutputs,",
+    "  runWithoutRuntimeContext,",
     `} from ${JSON.stringify(state.options.runtimeModuleSpecifier)};`,
     "",
     "function throwIfAborted(signal) {",
@@ -301,16 +302,18 @@ function renderEntryModule(
     "  supplied = {},",
     "  { signal } = {},",
     ") {",
-    `  const instance = createWorkflowInstance(${JSON.stringify(workflow.sourcePath)});`,
-    "  return instance.lifecycle.run({",
-    "    signal,",
-    "    async initialize() {",
-    "      await bindWorkflowInputs(instance.context, inputs_workflow, supplied);",
+    "  return runWithoutRuntimeContext(async () => {",
+    `    const instance = createWorkflowInstance(${JSON.stringify(workflow.sourcePath)});`,
+    "    return instance.lifecycle.run({",
+    "      signal,",
+    "      async initialize() {",
+    "        await bindWorkflowInputs(instance.context, inputs_workflow, supplied);",
     registrations,
-    "    },",
-    "    resolveOutput() {",
-    "      return resolveOutputs(instance.context, outputs_workflow);",
-    "    },",
+    "      },",
+    "      resolveOutput() {",
+    "        return resolveOutputs(instance.context, outputs_workflow);",
+    "      },",
+    "    });",
     "  });",
     "}",
     "",

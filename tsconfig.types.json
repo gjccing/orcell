@@ -26,6 +26,7 @@
     "tests/function-module-generator.types.ts",
     "tests/expression-generator.types.ts",
     "tests/workflow-generator.types.ts",
-    "tests/workflow-artifact.types.ts"
+    "tests/workflow-artifact.types.ts",
+    "tests/host.types.ts"
   ]
 }

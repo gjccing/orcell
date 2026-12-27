@@ -1,0 +1,749 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, isAbsolute, join } from "node:path";
+import { pathToFileURL } from "node:url";
+import {
+  CancellationError,
+  WorkflowStructureError,
+  XmlParseError,
+  buildWorkflow,
+  runWorkflow,
+} from "orcell";
+
+function createDeferred() {
+  let resolve;
+  const promise = new Promise((next) => {
+    resolve = next;
+  });
+  return { promise, resolve };
+}
+
+async function withWorkspace(run) {
+  await mkdir(join(process.cwd(), ".workflow"), { recursive: true });
+  const sourceDirectory = await mkdtemp(
+    join(process.cwd(), ".workflow", "orcell-host-src-"),
+  );
+  const outputDirectory = await mkdtemp(join(tmpdir(), "orcell-host-out-"));
+  try {
+    await run({ sourceDirectory, outputDirectory });
+  } finally {
+    await rm(sourceDirectory, { recursive: true, force: true });
+    await rm(outputDirectory, { recursive: true, force: true });
+  }
+}
+
+async function writeXml(directory, name, contents) {
+  const file = join(directory, name);
+  await mkdir(dirname(file), { recursive: true });
+  await writeFile(file, contents);
+  return file;
+}
+
+async function writeModule(directory, name, contents) {
+  const file = join(directory, name);
+  await mkdir(dirname(file), { recursive: true });
+  await writeFile(file, contents);
+  return file;
+}
+
+async function listArtifacts(outputDirectory) {
+  const entries = await readdir(outputDirectory, { withFileTypes: true });
+  return entries
+    .filter((entry) => entry.isDirectory() && entry.name.startsWith("artifact-"))
+    .map((entry) => entry.name)
+    .sort();
+}
+
+test("imports the public host API from the package root", async () => {
+  const api = await import("orcell");
+  assert.equal(typeof api.buildWorkflow, "function");
+  assert.equal(typeof api.runWorkflow, "function");
+  assert.equal(typeof api.XmlParseError, "function");
+  assert.equal(typeof api.CancellationError, "function");
+  assert.equal(typeof api.WorkflowStructureError, "function");
+});
+
+test("builds a real XML file into an artifact and runs it to output", async () => {
+  await withWorkspace(async ({ sourceDirectory, outputDirectory }) => {
+    const sourcePath = await writeXml(
+      sourceDirectory,
+      "calculate.xml",
+      `<workflow>
+        <input name="number"><![CDATA[10]]></input>
+        <step id="prepare">
+          <input name="number"><![CDATA[input.number]]></input>
+          <![CDATA[
+            export default function (input) {
+              return input.number * 2;
+            }
+          ]]>
+        </step>
+        <output><![CDATA[nodes.prepare]]></output>
+      </workflow>`,
+    );
+
+    const artifact = await buildWorkflow(sourcePath, outputDirectory);
+    assert.equal(isAbsolute(artifact.sourcePath), true);
+    assert.equal(isAbsolute(artifact.directory), true);
+    assert.equal(isAbsolute(artifact.entryPath), true);
+    assert.equal(artifact.entryPath, join(artifact.directory, "workflow.gen.mjs"));
+    assert.equal(await runWorkflow(artifact.entryPath), 20);
+    assert.equal(await runWorkflow(artifact.entryPath, { number: 4 }), 8);
+  });
+});
+
+test("does not execute user code during build", async () => {
+  await withWorkspace(async ({ sourceDirectory, outputDirectory }) => {
+    const marker = join(sourceDirectory, "executed.txt");
+    const sourcePath = await writeXml(
+      sourceDirectory,
+      "no-exec.xml",
+      `<workflow>
+        <step id="prepare">
+          <![CDATA[
+            import { writeFileSync } from "node:fs";
+            writeFileSync(${JSON.stringify(marker)}, "executed");
+            throw new Error("user code executed during build");
+            export default function () { return 1; }
+          ]]>
+        </step>
+      </workflow>`,
+    );
+
+    const artifact = await buildWorkflow(sourcePath, outputDirectory);
+    assert.equal((await stat(artifact.entryPath)).isFile(), true);
+    await assert.rejects(() => stat(marker), { code: "ENOENT" });
+  });
+});
+
+test("does not rebuild the workflow during run", async () => {
+  await withWorkspace(async ({ sourceDirectory, outputDirectory }) => {
+    const sourcePath = await writeXml(
+      sourceDirectory,
+      "no-rebuild.xml",
+      `<workflow>
+        <step id="prepare">
+          <![CDATA[export default function () { return 3; }]]>
+        </step>
+        <output><![CDATA[nodes.prepare]]></output>
+      </workflow>`,
+    );
+
+    const artifact = await buildWorkflow(sourcePath, outputDirectory);
+    const before = await listArtifacts(outputDirectory);
+    assert.equal(await runWorkflow(artifact.entryPath), 3);
+    assert.deepEqual(await listArtifacts(outputDirectory), before);
+  });
+});
+
+test("runs an artifact without reading the original XML again", async () => {
+  await withWorkspace(async ({ sourceDirectory, outputDirectory }) => {
+    const sourcePath = await writeXml(
+      sourceDirectory,
+      "no-xml.xml",
+      `<workflow>
+        <step id="prepare">
+          <![CDATA[export default function () { return 5; }]]>
+        </step>
+        <output><![CDATA[nodes.prepare]]></output>
+      </workflow>`,
+    );
+
+    const artifact = await buildWorkflow(sourcePath, outputDirectory);
+    await rm(sourcePath);
+    assert.equal(await runWorkflow(artifact.entryPath), 5);
+  });
+});
+
+test("applies workflow input defaults, overrides, and required inputs", async () => {
+  await withWorkspace(async ({ sourceDirectory, outputDirectory }) => {
+    const defaultsPath = await writeXml(
+      sourceDirectory,
+      "defaults.xml",
+      `<workflow>
+        <input name="number"><![CDATA[10]]></input>
+        <output><![CDATA[input.number]]></output>
+      </workflow>`,
+    );
+    const requiredPath = await writeXml(
+      sourceDirectory,
+      "required.xml",
+      `<workflow>
+        <input name="number"></input>
+        <output><![CDATA[input.number]]></output>
+      </workflow>`,
+    );
+
+    const defaults = await buildWorkflow(defaultsPath, outputDirectory);
+    assert.equal(await runWorkflow(defaults.entryPath), 10);
+    assert.equal(await runWorkflow(defaults.entryPath, { number: 3 }), 3);
+
+    const required = await buildWorkflow(requiredPath, outputDirectory);
+    await assert.rejects(
+      () => runWorkflow(required.entryPath),
+      /Missing required input: number/,
+    );
+    assert.equal(await runWorkflow(required.entryPath, { number: 7 }), 7);
+  });
+});
+
+test("isolates supplied input at the public API entry", async () => {
+  await withWorkspace(async ({ sourceDirectory, outputDirectory }) => {
+    const sourcePath = await writeXml(
+      sourceDirectory,
+      "isolate-input.xml",
+      `<workflow>
+        <input name="payload"></input>
+        <output><![CDATA[input.payload.value]]></output>
+      </workflow>`,
+    );
+
+    const artifact = await buildWorkflow(sourcePath, outputDirectory);
+    const supplied = { payload: { value: 1 } };
+    const running = runWorkflow(artifact.entryPath, supplied);
+    supplied.payload.value = 2;
+    assert.equal(await running, 1);
+  });
+});
+
+test("returns named and anonymous workflow outputs", async () => {
+  await withWorkspace(async ({ sourceDirectory, outputDirectory }) => {
+    const namedPath = await writeXml(
+      sourceDirectory,
+      "named.xml",
+      `<workflow>
+        <step id="prepare">
+          <![CDATA[export default function () { return 8; }]]>
+        </step>
+        <output name="result"><![CDATA[nodes.prepare]]></output>
+      </workflow>`,
+    );
+    const anonymousPath = await writeXml(
+      sourceDirectory,
+      "anonymous.xml",
+      `<workflow>
+        <step id="prepare">
+          <![CDATA[export default function () { return 9; }]]>
+        </step>
+        <output><![CDATA[nodes.prepare]]></output>
+      </workflow>`,
+    );
+
+    const named = await buildWorkflow(namedPath, outputDirectory);
+    assert.equal((await runWorkflow(named.entryPath)).result, 8);
+    const anonymous = await buildWorkflow(anonymousPath, outputDirectory);
+    assert.equal(await runWorkflow(anonymous.entryPath), 9);
+  });
+});
+
+test("runs nested scopes from XML", async () => {
+  await withWorkspace(async ({ sourceDirectory, outputDirectory }) => {
+    const sourcePath = await writeXml(
+      sourceDirectory,
+      "nested.xml",
+      `<workflow>
+        <input name="number"><![CDATA[10]]></input>
+        <step id="prepare">
+          <input name="number"><![CDATA[input.number]]></input>
+          <![CDATA[
+            export default function (input) {
+              return input.number * 2;
+            }
+          ]]>
+        </step>
+        <scope id="process">
+          <input name="number"><![CDATA[nodes.prepare]]></input>
+          <step id="calculate">
+            <input name="number"><![CDATA[input.number]]></input>
+            <![CDATA[
+              export default function (input) {
+                return input.number + 5;
+              }
+            ]]>
+          </step>
+          <output><![CDATA[nodes.calculate]]></output>
+        </scope>
+        <output><![CDATA[nodes.process]]></output>
+      </workflow>`,
+    );
+
+    const artifact = await buildWorkflow(sourcePath, outputDirectory);
+    assert.equal(await runWorkflow(artifact.entryPath), 25);
+  });
+});
+
+test("runs inline and external steps from XML", async () => {
+  await withWorkspace(async ({ sourceDirectory, outputDirectory }) => {
+    await writeModule(
+      sourceDirectory,
+      "load.mjs",
+      "export default function () { return 23; }\n",
+    );
+    const sourcePath = await writeXml(
+      sourceDirectory,
+      "steps.xml",
+      `<workflow>
+        <step id="inline">
+          <![CDATA[export default function () { return 4; }]]>
+        </step>
+        <step id="external" src="./load.mjs"></step>
+        <output><![CDATA[nodes.inline + nodes.external]]></output>
+      </workflow>`,
+    );
+
+    const artifact = await buildWorkflow(sourcePath, outputDirectory);
+    assert.equal(await runWorkflow(artifact.entryPath), 27);
+  });
+});
+
+test("resolves XML-relative module imports from generated steps", async () => {
+  await withWorkspace(async ({ sourceDirectory, outputDirectory }) => {
+    await writeModule(
+      sourceDirectory,
+      "value.mjs",
+      "export const value = 21;\n",
+    );
+    const sourcePath = await writeXml(
+      sourceDirectory,
+      "xml-relative.xml",
+      `<workflow>
+        <step id="prepare">
+          <![CDATA[
+            import { value } from "./value.mjs";
+            export default function () { return value; }
+          ]]>
+        </step>
+        <output><![CDATA[nodes.prepare]]></output>
+      </workflow>`,
+    );
+
+    const artifact = await buildWorkflow(sourcePath, outputDirectory);
+    assert.equal(await runWorkflow(artifact.entryPath), 21);
+  });
+});
+
+test("supports public runtime flow control from a step", async () => {
+  await withWorkspace(async ({ sourceDirectory, outputDirectory }) => {
+    const sourcePath = await writeXml(
+      sourceDirectory,
+      "control.xml",
+      `<workflow>
+        <step id="start">
+          <![CDATA[
+            import { invoke, unschedule, wait } from "orcell/runtime";
+            export default async function () {
+              unschedule("later");
+              const taskId = invoke("later");
+              return wait(taskId);
+            }
+          ]]>
+        </step>
+        <step id="later">
+          <![CDATA[export default function () { return 17; }]]>
+        </step>
+        <output><![CDATA[nodes.start]]></output>
+      </workflow>`,
+    );
+
+    const artifact = await buildWorkflow(sourcePath, outputDirectory);
+    assert.equal(await runWorkflow(artifact.entryPath), 17);
+  });
+});
+
+test("retains and cleans up workflow resources", async () => {
+  await withWorkspace(async ({ sourceDirectory, outputDirectory }) => {
+    globalThis.__orcellHostResourceCleaned = false;
+    const sourcePath = await writeXml(
+      sourceDirectory,
+      "retain.xml",
+      `<workflow>
+        <step id="prepare">
+          <![CDATA[
+            import { retain } from "orcell/runtime";
+            export default function () {
+              const release = retain(() => {
+                globalThis.__orcellHostResourceCleaned = true;
+              });
+              setTimeout(() => {
+                release();
+              }, 20);
+              return 1;
+            }
+          ]]>
+        </step>
+        <output><![CDATA[nodes.prepare]]></output>
+      </workflow>`,
+    );
+
+    try {
+      const artifact = await buildWorkflow(sourcePath, outputDirectory);
+      assert.equal(await runWorkflow(artifact.entryPath), 1);
+      assert.equal(globalThis.__orcellHostResourceCleaned, true);
+    } finally {
+      delete globalThis.__orcellHostResourceCleaned;
+    }
+  });
+});
+
+test("propagates workflow and child failures", async () => {
+  await withWorkspace(async ({ sourceDirectory, outputDirectory }) => {
+    const stepPath = await writeXml(
+      sourceDirectory,
+      "step-failure.xml",
+      `<workflow>
+        <step id="prepare">
+          <![CDATA[
+            export default function () {
+              throw new Error("step failed");
+            }
+          ]]>
+        </step>
+      </workflow>`,
+    );
+    const childPath = await writeXml(
+      sourceDirectory,
+      "child-failure.xml",
+      `<workflow>
+        <scope id="process">
+          <step id="calculate">
+            <![CDATA[
+              export default function () {
+                throw new Error("scope failed");
+              }
+            ]]>
+          </step>
+        </scope>
+      </workflow>`,
+    );
+
+    const stepArtifact = await buildWorkflow(stepPath, outputDirectory);
+    await assert.rejects(() => runWorkflow(stepArtifact.entryPath), /step failed/);
+    const childArtifact = await buildWorkflow(childPath, outputDirectory);
+    await assert.rejects(
+      () => runWorkflow(childArtifact.entryPath),
+      /scope failed/,
+    );
+  });
+});
+
+test("fails the workflow when a background task fails", async () => {
+  await withWorkspace(async ({ sourceDirectory, outputDirectory }) => {
+    const sourcePath = await writeXml(
+      sourceDirectory,
+      "background-failure.xml",
+      `<workflow>
+        <step id="start">
+          <![CDATA[
+            import { invoke } from "orcell/runtime";
+            export default function () {
+              invoke("later");
+              return 1;
+            }
+          ]]>
+        </step>
+        <step id="later">
+          <![CDATA[
+            export default async function () {
+              await Promise.resolve();
+              throw new Error("background failed");
+            }
+          ]]>
+        </step>
+        <output><![CDATA[nodes.start]]></output>
+      </workflow>`,
+    );
+
+    const artifact = await buildWorkflow(sourcePath, outputDirectory);
+    await assert.rejects(
+      () => runWorkflow(artifact.entryPath),
+      /background failed/,
+    );
+  });
+});
+
+test("cancels a running workflow and rejects a pre-aborted signal", async () => {
+  await withWorkspace(async ({ sourceDirectory, outputDirectory }) => {
+    const started = createDeferred();
+    globalThis.__orcellHostStarted = started;
+    const sourcePath = await writeXml(
+      sourceDirectory,
+      "cancel.xml",
+      `<workflow>
+        <step id="prepare">
+          <![CDATA[
+            import { getSignal } from "orcell/runtime";
+            export default async function () {
+              const signal = getSignal();
+              globalThis.__orcellHostStarted.resolve();
+              await new Promise((_, reject) => {
+                signal.addEventListener("abort", () => {
+                  reject(signal.reason);
+                });
+              });
+            }
+          ]]>
+        </step>
+      </workflow>`,
+    );
+
+    try {
+      const artifact = await buildWorkflow(sourcePath, outputDirectory);
+      const controller = new AbortController();
+      const running = runWorkflow(artifact.entryPath, {}, { signal: controller.signal });
+      await started.promise;
+      controller.abort("stop");
+      await assert.rejects(running, (error) => error instanceof CancellationError);
+
+      const aborted = AbortSignal.abort("already");
+      await assert.rejects(
+        () => runWorkflow(artifact.entryPath, {}, { signal: aborted }),
+        (error) => error instanceof CancellationError,
+      );
+    } finally {
+      delete globalThis.__orcellHostStarted;
+    }
+  });
+});
+
+test("repeats and concurrently runs the same artifact", async () => {
+  await withWorkspace(async ({ sourceDirectory, outputDirectory }) => {
+    const sourcePath = await writeXml(
+      sourceDirectory,
+      "repeat.xml",
+      `<workflow>
+        <input name="number"></input>
+        <step id="prepare">
+          <input name="number"><![CDATA[input.number]]></input>
+          <![CDATA[
+            export default async function (input) {
+              await Promise.resolve();
+              return input.number;
+            }
+          ]]>
+        </step>
+        <output><![CDATA[nodes.prepare]]></output>
+      </workflow>`,
+    );
+
+    const artifact = await buildWorkflow(sourcePath, outputDirectory);
+    assert.equal(await runWorkflow(artifact.entryPath, { number: 1 }), 1);
+    assert.equal(await runWorkflow(artifact.entryPath, { number: 2 }), 2);
+    const [first, second] = await Promise.all([
+      runWorkflow(artifact.entryPath, { number: 3 }),
+      runWorkflow(artifact.entryPath, { number: 4 }),
+    ]);
+    assert.equal(first, 3);
+    assert.equal(second, 4);
+  });
+});
+
+test("isolates context across different workflows", async () => {
+  await withWorkspace(async ({ sourceDirectory, outputDirectory }) => {
+    const firstPath = await writeXml(
+      sourceDirectory,
+      "first.xml",
+      `<workflow>
+        <input name="value"></input>
+        <output><![CDATA[input.value]]></output>
+      </workflow>`,
+    );
+    const secondPath = await writeXml(
+      sourceDirectory,
+      "second.xml",
+      `<workflow>
+        <input name="value"></input>
+        <output><![CDATA[input.value]]></output>
+      </workflow>`,
+    );
+
+    const first = await buildWorkflow(firstPath, outputDirectory);
+    const second = await buildWorkflow(secondPath, outputDirectory);
+    const [firstResult, secondResult] = await Promise.all([
+      runWorkflow(first.entryPath, { value: 11 }),
+      runWorkflow(second.entryPath, { value: 22 }),
+    ]);
+    assert.equal(firstResult, 11);
+    assert.equal(secondResult, 22);
+  });
+});
+
+test("does not inherit the caller runtime binding for a root workflow", async () => {
+  await withWorkspace(async ({ sourceDirectory, outputDirectory }) => {
+    const childPath = await writeXml(
+      sourceDirectory,
+      "child.xml",
+      `<workflow>
+        <step id="probe">
+          <![CDATA[
+            import { invoke } from "orcell/runtime";
+            export default function () {
+              try {
+                invoke("secret");
+                return "leaked";
+              } catch {
+                return "isolated";
+              }
+            }
+          ]]>
+        </step>
+        <output><![CDATA[nodes.probe]]></output>
+      </workflow>`,
+    );
+    const childArtifact = await buildWorkflow(childPath, outputDirectory);
+
+    const parentPath = await writeXml(
+      sourceDirectory,
+      "parent.xml",
+      `<workflow>
+        <step id="secret">
+          <![CDATA[export default function () { return "secret"; }]]>
+        </step>
+        <step id="via-api">
+          <![CDATA[
+            import { runWorkflow } from "orcell";
+            export default async function () {
+              return runWorkflow(${JSON.stringify(childArtifact.entryPath)});
+            }
+          ]]>
+        </step>
+        <step id="via-entry">
+          <![CDATA[
+            export default async function () {
+              const loaded = await import(${JSON.stringify(childArtifact.entryUrl)});
+              return loaded.default();
+            }
+          ]]>
+        </step>
+        <output name="api"><![CDATA[nodes["via-api"]]]></output>
+        <output name="entry"><![CDATA[nodes["via-entry"]]]></output>
+      </workflow>`,
+    );
+
+    const parent = await buildWorkflow(parentPath, outputDirectory);
+    const output = await runWorkflow(parent.entryPath);
+    assert.equal(output.api, "isolated");
+    assert.equal(output.entry, "isolated");
+  });
+});
+
+test("preserves XML parse errors", async () => {
+  await withWorkspace(async ({ sourceDirectory, outputDirectory }) => {
+    const sourcePath = await writeXml(
+      sourceDirectory,
+      "broken.xml",
+      "<workflow><step></workflow>",
+    );
+    await assert.rejects(
+      () => buildWorkflow(sourcePath, outputDirectory),
+      (error) => error instanceof XmlParseError,
+    );
+  });
+});
+
+test("preserves original structure validation diagnostics", async () => {
+  await withWorkspace(async ({ sourceDirectory, outputDirectory }) => {
+    const sourcePath = await writeXml(
+      sourceDirectory,
+      "invalid-structure.xml",
+      "<flow></flow>",
+    );
+    await assert.rejects(
+      () => buildWorkflow(sourcePath, outputDirectory),
+      (error) => {
+        assert.equal(error instanceof WorkflowStructureError, true);
+        assert.equal(error.sourcePath, sourcePath);
+        assert.equal(error.issues.length > 0, true);
+        assert.equal(error.issues[0].code, "root-not-workflow");
+        return true;
+      },
+    );
+  });
+});
+
+test("rejects an invalid expression during build", async () => {
+  await withWorkspace(async ({ sourceDirectory, outputDirectory }) => {
+    const sourcePath = await writeXml(
+      sourceDirectory,
+      "invalid-expression.xml",
+      `<workflow>
+        <output><![CDATA[const value = 1]]></output>
+      </workflow>`,
+    );
+    await assert.rejects(
+      () => buildWorkflow(sourcePath, outputDirectory),
+      /Invalid expression/,
+    );
+  });
+});
+
+test("rejects a missing artifact or an illegal default export", async () => {
+  await withWorkspace(async ({ sourceDirectory, outputDirectory }) => {
+    await assert.rejects(() =>
+      runWorkflow(join(outputDirectory, "missing.mjs")),
+    );
+
+    const illegal = await writeModule(
+      sourceDirectory,
+      "illegal.mjs",
+      "export default 1;\n",
+    );
+    await assert.rejects(
+      () => runWorkflow(illegal),
+      /default export must be a function/,
+    );
+  });
+});
+
+test("builds and runs a source path with special characters", async () => {
+  await withWorkspace(async ({ sourceDirectory, outputDirectory }) => {
+    const sourcePath = await writeXml(
+      sourceDirectory,
+      "flow #1 (copy)+&.xml",
+      `<workflow>
+        <step id="prepare">
+          <![CDATA[export default function () { return 81; }]]>
+        </step>
+        <output><![CDATA[nodes.prepare]]></output>
+      </workflow>`,
+    );
+
+    const artifact = await buildWorkflow(sourcePath, outputDirectory);
+    assert.equal(artifact.sourcePath, sourcePath);
+    assert.equal(await runWorkflow(artifact.entryPath), 81);
+  });
+});
+
+test("keeps the package public export boundary", async () => {
+  const api = await import("orcell");
+  assert.deepEqual(Object.keys(api).sort(), [
+    "CancellationError",
+    "WorkflowStructureError",
+    "XmlParseError",
+    "buildWorkflow",
+    "runWorkflow",
+  ]);
+
+  const runtime = await import("orcell/runtime");
+  assert.deepEqual(Object.keys(runtime).sort(), [
+    "bindCallback",
+    "cancel",
+    "getSignal",
+    "invoke",
+    "retain",
+    "unschedule",
+    "wait",
+  ]);
+
+  await assert.rejects(() => import("orcell/compiler"));
+  await assert.rejects(() => import("orcell/artifact"));
+  await assert.rejects(() => import("orcell/dist/workflow-artifact.js"));
+});

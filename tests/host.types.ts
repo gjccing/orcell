@@ -1,0 +1,60 @@
+import {
+  buildWorkflow,
+  runWorkflow,
+  WorkflowStructureError,
+  XmlParseError,
+  CancellationError,
+  type InputValues,
+  type WorkflowArtifact,
+  type WorkflowRunOptions,
+} from "../src/index.js";
+
+const pendingBuild: Promise<WorkflowArtifact> = buildWorkflow(
+  "calculate.xml",
+  "./artifacts",
+);
+void pendingBuild;
+
+const supplied: InputValues = { number: 4 };
+const options: WorkflowRunOptions = {};
+const pendingRun: Promise<unknown> = runWorkflow(
+  "./artifacts/workflow.gen.mjs",
+  supplied,
+  options,
+);
+void pendingRun;
+
+declare const artifact: WorkflowArtifact;
+const sourcePath: string = artifact.sourcePath;
+const directory: string = artifact.directory;
+const entryPath: string = artifact.entryPath;
+const entryUrl: string = artifact.entryUrl;
+void sourcePath;
+void directory;
+void entryPath;
+void entryUrl;
+
+declare const parseError: XmlParseError;
+declare const cancellation: CancellationError;
+declare const structureError: WorkflowStructureError;
+const parseName: string = parseError.name;
+const cancellationReason: unknown = cancellation.reason;
+const issues = structureError.issues;
+const structureSourcePath: string = structureError.sourcePath;
+void parseName;
+void cancellationReason;
+void issues;
+void structureSourcePath;
+
+// @ts-expect-error buildWorkflow requires a source path
+buildWorkflow();
+
+// @ts-expect-error buildWorkflow requires an output directory
+buildWorkflow("calculate.xml");
+
+// @ts-expect-error runWorkflow requires an entry path
+runWorkflow();
+
+// @ts-expect-error WorkflowRunOptions.signal must be an AbortSignal
+const invalidOptions: WorkflowRunOptions = { signal: "stop" };
+void invalidOptions;
