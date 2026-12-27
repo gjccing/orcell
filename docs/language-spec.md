@@ -44,8 +44,11 @@ The supported reference namespaces are `input.name` and `nodes.id` (including su
 - Workflow input is resolved in its own root container at entry, using the external caller's arguments.
 - Scope input is evaluated in the parent container immediately before each invocation; its resolved arguments are transferred to a new child context.
 - Step input is evaluated in the current container immediately before each execution and passed as an ordinary input object to its function.
-- An explicitly supplied invocation argument takes precedence over the corresponding declared expression (review default). A named input with no expression requires the caller to supply it.
-- Data crossing these boundaries is copied using structured-clone-compatible semantics. Live resources, functions, and other non-cloneable values are not transferable input or output data. Runtime resources remain with their owners.
+- Input declarations are processed in declaration order. Workflow inputs are written into the workflow context as each one completes, so a later workflow input expression may read an earlier bound input. A later input is not available until it has been bound.
+- Scope and step input expressions are evaluated in declaration order against the source container context. Newly prepared values are not written back to that source context and are not an implicit data source for sibling input expressions.
+- An explicitly supplied invocation argument takes precedence over the corresponding declared expression. When an own property is supplied for that name, the declared expression is not evaluated. A supplied `undefined` own property still counts as provided data. Presence is not determined by truthiness, and prototype-inherited properties are not treated as supplied arguments.
+- A named input with no expression requires the caller to supply it. A supplied name that was not declared is rejected. Duplicate declared input names are rejected. These argument checks occur before any input expression is evaluated.
+- Data crossing these boundaries is copied using structured-clone-compatible semantics. Live resources, functions, shared memory, and other non-cloneable values are not transferable input or output data. Runtime resources remain with their owners.
 - Inputs are evaluated before the executable body regardless of their physical XML position.
 
 ### Output timing and shape
@@ -130,4 +133,4 @@ Only the five specified elements and three attribute names are core syntax. Trig
 
 ## Deferred interface details
 
-Before the relevant phase, confirm input dependency/evaluation order between sibling input expressions, validation of unknown invocation argument names, exact ID lexical rules beyond the empty and whitespace-only restriction, and the syntax diagnostics for invalid expressions. These details must not silently create new language features. Package exports and Runtime API signatures are not specified by this document.
+Before the relevant phase, confirm exact ID lexical rules beyond the empty and whitespace-only restriction, and the syntax diagnostics for invalid expressions. These details must not silently create new language features. Package exports and Runtime API signatures are not specified by this document.

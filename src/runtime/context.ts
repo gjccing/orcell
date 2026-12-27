@@ -37,7 +37,7 @@ function snapshotNamespace(source: Map<string, unknown>): Record<string, unknown
   return snapshot;
 }
 
-function cloneIsolated(value: unknown): unknown {
+export function cloneIsolated(value: unknown): unknown {
   const cloned = structuredClone(value);
 
   if (containsSharedMemory(cloned)) {
