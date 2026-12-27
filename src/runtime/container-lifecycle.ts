@@ -183,13 +183,18 @@ export function createContainerLifecycle(
             if (options.initialize !== undefined) {
               await options.initialize();
             }
-            if (cancellation === undefined) {
-              await scheduler.run();
-            }
           } catch (error) {
             if (
               !isRecordedCancellationFailure(error, signal, cancellation)
             ) {
+              primaryFailure = { reason: error };
+            }
+          }
+
+          if (primaryFailure === undefined && cancellation === undefined) {
+            try {
+              await scheduler.run();
+            } catch (error) {
               primaryFailure = { reason: error };
             }
           }

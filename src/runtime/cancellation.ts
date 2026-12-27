@@ -43,35 +43,7 @@ export function isCancellationFailure(
     return false;
   }
 
-  let isError = false;
-  try {
-    isError = error instanceof Error;
-  } catch {
-    return false;
-  }
-  if (!isError) {
-    return false;
-  }
-
-  const failure = error as Error;
-  let name: unknown;
-  let cause: unknown;
-  try {
-    name = failure.name;
-  } catch {
-    return false;
-  }
-  try {
-    cause = failure.cause;
-  } catch {
-    return false;
-  }
-
-  try {
-    return name === "AbortError" && cause === signalReason;
-  } catch {
-    return false;
-  }
+  return isAbortErrorWithCause(error, signalReason);
 }
 
 export function isRecordedCancellationFailure(
@@ -84,7 +56,7 @@ export function isRecordedCancellationFailure(
   }
 
   try {
-    if (error === cancellation || error === cancellation.reason) {
+    if (error === cancellation) {
       return true;
     }
   } catch {
@@ -95,6 +67,10 @@ export function isRecordedCancellationFailure(
     return true;
   }
 
+  return isAbortErrorWithCause(error, cancellation);
+}
+
+function isAbortErrorWithCause(error: unknown, cause: unknown): boolean {
   let isError = false;
   try {
     isError = error instanceof Error;
@@ -105,25 +81,8 @@ export function isRecordedCancellationFailure(
     return false;
   }
 
-  const failure = error as Error;
-  let name: unknown;
-  let cause: unknown;
   try {
-    name = failure.name;
-  } catch {
-    return false;
-  }
-  try {
-    cause = failure.cause;
-  } catch {
-    return false;
-  }
-
-  try {
-    return (
-      name === "AbortError" &&
-      (cause === cancellation || cause === cancellation.reason)
-    );
+    return (error as Error).name === "AbortError" && (error as Error).cause === cause;
   } catch {
     return false;
   }
