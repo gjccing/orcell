@@ -24,6 +24,7 @@
     "tests/runtime-control.types.ts",
     "tests/runtime-resource.types.ts",
     "tests/function-module-generator.types.ts",
-    "tests/expression-generator.types.ts"
+    "tests/expression-generator.types.ts",
+    "tests/workflow-generator.types.ts"
   ]
 }

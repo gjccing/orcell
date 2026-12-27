@@ -1,0 +1,328 @@
+import type {
+  ExecutableNode,
+  InputDefinition,
+  OutputDefinition,
+  ScopeNode,
+  StepNode,
+  WorkflowNode,
+} from "./core-model.js";
+import {
+  generateInputBindings,
+  generateOutputBindings,
+} from "./expression-generator.js";
+import {
+  generateFunctionModules,
+  type FunctionModule,
+  type FunctionModulePath,
+  type FunctionModulePlan,
+} from "./function-module-generator.js";
+
+export type ExternalStepModuleReference = {
+  readonly src: string;
+  readonly sourcePath: string;
+  readonly path: FunctionModulePath;
+};
+
+export type WorkflowGeneratorOptions = {
+  readonly runtimeModuleSpecifier: string;
+  readonly resolveExternalStepModule: (
+    reference: ExternalStepModuleReference,
+  ) => string | URL;
+};
+
+export type GeneratedWorkflow = {
+  readonly sourcePath: string;
+  readonly entrySource: string;
+  readonly modules: FunctionModulePlan;
+};
+
+type GenerationState = {
+  readonly modulesByPath: Map<string, FunctionModule>;
+  readonly options: WorkflowGeneratorOptions;
+  readonly declarations: string[];
+};
+
+export function generateWorkflow(
+  workflow: WorkflowNode,
+  options: WorkflowGeneratorOptions,
+): GeneratedWorkflow {
+  assertOptions(options);
+
+  const modules = generateFunctionModules(workflow);
+  const state: GenerationState = {
+    modulesByPath: indexModules(modules),
+    options,
+    declarations: [],
+  };
+
+  emitContainerBindings(
+    state,
+    "workflow",
+    workflow.inputs,
+    workflow.outputs,
+  );
+  emitExecutableDeclarations(state, workflow.children, []);
+
+  return {
+    sourcePath: workflow.sourcePath,
+    entrySource: renderEntryModule(workflow, state),
+    modules,
+  };
+}
+
+function assertOptions(options: WorkflowGeneratorOptions): void {
+  if (
+    typeof options.runtimeModuleSpecifier !== "string" ||
+    options.runtimeModuleSpecifier.trim() === ""
+  ) {
+    throw new Error("Shared runtime module specifier is required");
+  }
+
+  if (typeof options.resolveExternalStepModule !== "function") {
+    throw new Error("External step module resolver is required");
+  }
+}
+
+function indexModules(
+  plan: FunctionModulePlan,
+): Map<string, FunctionModule> {
+  const modulesByPath = new Map<string, FunctionModule>();
+  for (const module of plan.modules) {
+    modulesByPath.set(pathKey(module.path), module);
+  }
+  return modulesByPath;
+}
+
+function emitExecutableDeclarations(
+  state: GenerationState,
+  children: readonly ExecutableNode[],
+  parentPath: readonly number[],
+): void {
+  for (const [index, child] of children.entries()) {
+    const path = [...parentPath, index];
+    if (child.kind === "scope") {
+      emitScopeDeclarations(state, child, path);
+      continue;
+    }
+    emitStepDeclarations(state, child, path);
+  }
+}
+
+function emitScopeDeclarations(
+  state: GenerationState,
+  scope: ScopeNode,
+  path: readonly number[],
+): void {
+  const id = identifier(path);
+  emitContainerBindings(state, id, scope.inputs, scope.outputs);
+  emitExecutableDeclarations(state, scope.children, path);
+  state.declarations.push(renderScopeRegistration(scope, path));
+}
+
+function emitStepDeclarations(
+  state: GenerationState,
+  step: StepNode,
+  path: readonly number[],
+): void {
+  const id = identifier(path);
+  state.declarations.push(
+    `const inputs_${id} = ${generateInputBindings(step.inputs)};`,
+  );
+  state.declarations.push(renderStepModuleUrl(state, step, path));
+  state.declarations.push(renderStepRegistration(step, path));
+}
+
+function emitContainerBindings(
+  state: GenerationState,
+  id: string,
+  inputs: readonly InputDefinition[],
+  outputs: readonly OutputDefinition[],
+): void {
+  state.declarations.push(
+    `const inputs_${id} = ${generateInputBindings(inputs)};`,
+  );
+  state.declarations.push(
+    `const outputs_${id} = ${generateOutputBindings(outputs)};`,
+  );
+}
+
+function renderStepModuleUrl(
+  state: GenerationState,
+  step: StepNode,
+  path: readonly number[],
+): string {
+  const module = state.modulesByPath.get(pathKey(path));
+  if (module === undefined) {
+    throw new Error(`Missing function module for step path ${pathKey(path)}`);
+  }
+
+  const id = identifier(path);
+  if (module.kind === "inline") {
+    return `const module_${id} = new URL(${JSON.stringify(`./${module.filePath}`)}, import.meta.url);`;
+  }
+
+  const resolved = state.options.resolveExternalStepModule({
+    src: module.src,
+    sourcePath: module.sourcePath,
+    path: module.path,
+  });
+  return `const module_${id} = new URL(${JSON.stringify(moduleHref(resolved))});`;
+}
+
+function moduleHref(resolved: string | URL): string {
+  if (typeof resolved === "string") {
+    if (resolved.trim() === "") {
+      throw new Error("External step module URL is required");
+    }
+    return resolved;
+  }
+
+  return resolved.href;
+}
+
+function renderStepRegistration(step: StepNode, path: readonly number[]): string {
+  const id = identifier(path);
+  const node = renderRegisteredNode({
+    key: pathKey(path),
+    id: step.id,
+    kind: "step",
+    execute: [
+      "async execute(supplied, signal) {",
+      "      throwIfAborted(signal);",
+      `      const input = await prepareInputs(owner.context, inputs_${id}, supplied);`,
+      "      throwIfAborted(signal);",
+      `      const stepFunction = await loadStepFunction(module_${id});`,
+      "      throwIfAborted(signal);",
+      "      return executeStep(stepFunction, input);",
+      "    }",
+    ].join("\n"),
+  });
+
+  return [
+    `function register_${id}(owner) {`,
+    `  owner.registry.register(${node});`,
+    "}",
+  ].join("\n");
+}
+
+function renderScopeRegistration(
+  scope: ScopeNode,
+  path: readonly number[],
+): string {
+  const id = identifier(path);
+  const childRegistrations = scope.children
+    .map((_, index) => `        register_${identifier([...path, index])}(child);`)
+    .join("\n");
+  const createChild =
+    scope.id === undefined
+      ? "const child = createScopeInstance(owner);"
+      : `const child = createScopeInstance(owner, ${JSON.stringify(scope.id)});`;
+
+  const node = renderRegisteredNode({
+    key: pathKey(path),
+    id: scope.id,
+    kind: "scope",
+    execute: [
+      "async execute(supplied, signal) {",
+      `      const prepared = await prepareInputs(owner.context, inputs_${id}, supplied);`,
+      "      throwIfAborted(signal);",
+      `      ${createChild}`,
+      "      bindPreparedInputs(child.context, prepared);",
+      "      return child.lifecycle.run({",
+      "        signal,",
+      "        initialize() {",
+      childRegistrations,
+      "        },",
+      "        resolveOutput() {",
+      `          return resolveOutputs(child.context, outputs_${id});`,
+      "        },",
+      "      });",
+      "    }",
+    ]
+      .filter((line) => line !== "")
+      .join("\n"),
+  });
+
+  return [
+    `function register_${id}(owner) {`,
+    `  owner.registry.register(${node});`,
+    "}",
+  ].join("\n");
+}
+
+function renderRegisteredNode(node: {
+  key: string;
+  id?: string;
+  kind: "step" | "scope";
+  execute: string;
+}): string {
+  const lines = [
+    "{",
+    `    key: ${JSON.stringify(node.key)},`,
+  ];
+  if (node.id !== undefined) {
+    lines.push(`    id: ${JSON.stringify(node.id)},`);
+  }
+  lines.push(`    kind: ${JSON.stringify(node.kind)},`);
+  lines.push(`    ${node.execute},`);
+  lines.push("  }");
+  return lines.join("\n");
+}
+
+function renderEntryModule(
+  workflow: WorkflowNode,
+  state: GenerationState,
+): string {
+  const registrations = workflow.children
+    .map((_, index) => `    register_${identifier([index])}(instance);`)
+    .join("\n");
+
+  return [
+    "import {",
+    "  bindPreparedInputs,",
+    "  bindWorkflowInputs,",
+    "  createScopeInstance,",
+    "  createWorkflowInstance,",
+    "  executeStep,",
+    "  loadStepFunction,",
+    "  prepareInputs,",
+    "  resolveOutputs,",
+    `} from ${JSON.stringify(state.options.runtimeModuleSpecifier)};`,
+    "",
+    "function throwIfAborted(signal) {",
+    "  if (signal.aborted) {",
+    "    throw signal.reason;",
+    "  }",
+    "}",
+    "",
+    state.declarations.join("\n\n"),
+    "",
+    "export default async function runWorkflow(",
+    "  supplied = {},",
+    "  { signal } = {},",
+    ") {",
+    `  const instance = createWorkflowInstance(${JSON.stringify(workflow.sourcePath)});`,
+    "  return instance.lifecycle.run({",
+    "    signal,",
+    "    async initialize() {",
+    "      await bindWorkflowInputs(instance.context, inputs_workflow, supplied);",
+    registrations,
+    "    },",
+    "    resolveOutput() {",
+    "      return resolveOutputs(instance.context, outputs_workflow);",
+    "    },",
+    "  });",
+    "}",
+    "",
+  ]
+    .filter((line, index, lines) => !(line === "" && lines[index - 1] === ""))
+    .join("\n");
+}
+
+function identifier(path: readonly number[]): string {
+  return path.length === 0 ? "workflow" : path.join("_");
+}
+
+function pathKey(path: FunctionModulePath): string {
+  return JSON.stringify(path);
+}
