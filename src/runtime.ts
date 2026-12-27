@@ -1,6 +1,7 @@
+import type { InputValues } from "./runtime/input-output.js";
 import { requireRuntimeContext } from "./runtime/runtime-binding.js";
 
-export type InputValues = Record<string, unknown>;
+export type { InputValues };
 
 function requireRunningBinding() {
   const binding = requireRuntimeContext();

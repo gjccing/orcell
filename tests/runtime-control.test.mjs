@@ -615,24 +615,54 @@ test("closing owners still allow wait and cancel of existing tasks", async () =>
 test("terminal owners reject control operations", async () => {
   const instance = createWorkflowInstance("main.xml");
   let callback;
+  let completedTaskId;
+  let callbackTaskId;
 
   registerNode(instance, {
     key: "step-1",
     id: "prepare",
     execute: () => {
+      callbackTaskId = instance.tasks.list()[0].taskId;
       callback = bindRuntimeCallback(async () => {
         assert.throws(() => invoke("prepare"));
         assert.throws(() => unschedule("prepare"));
-        await assert.rejects(() => wait("missing"));
-        await assert.rejects(() => cancel("missing"));
+        await assert.rejects(
+          () => wait(completedTaskId),
+          (reason) =>
+            reason instanceof Error &&
+            reason.message ===
+              "Cannot wait for or cancel a task unless the owner is running or closing",
+        );
+        await assert.rejects(
+          () => cancel(completedTaskId),
+          (reason) =>
+            reason instanceof Error &&
+            reason.message ===
+              "Cannot wait for or cancel a task unless the owner is running or closing",
+        );
         assert.equal(getSignal() instanceof AbortSignal, true);
       });
       return 1;
     },
   });
+  registerNode(instance, {
+    key: "step-2",
+    id: "later",
+    execute: () => {
+      completedTaskId = instance.tasks
+        .list()
+        .find((task) => task.snapshot().nodeKey === "step-2").taskId;
+      return 2;
+    },
+  });
 
   await instance.lifecycle.run();
   assert.equal(instance.lifecycle.getStatus(), "completed");
+  assert.equal(
+    instance.tasks.list().find((task) => task.taskId === completedTaskId).getStatus(),
+    "completed",
+  );
+  assert.notEqual(completedTaskId, callbackTaskId);
   await callback();
 });
 
