@@ -9,6 +9,7 @@
     "tests/core-model.types.ts",
     "tests/container-instance.types.ts",
     "tests/context.types.ts",
-    "tests/input-output.types.ts"
+    "tests/input-output.types.ts",
+    "tests/function-loader.types.ts"
   ]
 }
