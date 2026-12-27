@@ -23,6 +23,26 @@ function registerNode(instance, { key, id, kind = "step", execute }) {
   instance.registry.register(node);
 }
 
+function snapshotsFor(instance, nodeKey) {
+  return instance.tasks
+    .list()
+    .map((task) => task.snapshot())
+    .filter((snapshot) => snapshot.nodeKey === nodeKey);
+}
+
+function assertOnlyExplicitTasks(instance, nodeKey) {
+  const snapshots = snapshotsFor(instance, nodeKey);
+  assert.equal(snapshots.length > 0, true);
+  assert.equal(
+    snapshots.every((snapshot) => snapshot.mode === "explicit"),
+    true,
+  );
+  assert.equal(
+    snapshots.some((snapshot) => snapshot.mode === "default"),
+    false,
+  );
+}
+
 test("starts in the created state", () => {
   const instance = createWorkflowInstance("main.xml");
   assert.equal(instance.lifecycle.getStatus(), "created");
@@ -157,13 +177,17 @@ test("waits for the default schedule to finish", async () => {
 
 test("waits for a background task that was not explicitly awaited", async () => {
   const instance = createWorkflowInstance("main.xml");
-  const gate = createDeferred();
+  const backgroundGate = createDeferred();
+  const backgroundStarted = createDeferred();
+  const defaultScheduleDone = createDeferred();
   let backgroundFinished = false;
+  let outputStarted = false;
 
   registerNode(instance, {
     key: "step-1",
     id: "prepare",
     execute: () => {
+      assert.equal(instance.scheduler.unschedule("later"), true);
       instance.scheduler.invoke("later", {});
       return 1;
     },
@@ -172,71 +196,18 @@ test("waits for a background task that was not explicitly awaited", async () => 
     key: "step-2",
     id: "later",
     execute: async () => {
-      await gate.promise;
+      backgroundStarted.resolve();
+      await backgroundGate.promise;
       backgroundFinished = true;
       return 2;
     },
   });
-
-  const running = instance.lifecycle.run();
-  await Promise.resolve();
-  await Promise.resolve();
-  assert.equal(backgroundFinished, false);
-  gate.resolve();
-  await running;
-  assert.equal(backgroundFinished, true);
-});
-
-test("keeps waiting when a task creates another task during drain", async () => {
-  const instance = createWorkflowInstance("main.xml");
-  const firstGate = createDeferred();
-  const secondGate = createDeferred();
-  let secondFinished = false;
-
   registerNode(instance, {
-    key: "step-1",
-    id: "first",
-    execute: async () => {
-      await firstGate.promise;
-      instance.scheduler.invoke("second", {});
-      return 1;
-    },
-  });
-  registerNode(instance, {
-    key: "step-2",
-    id: "second",
-    execute: async () => {
-      await secondGate.promise;
-      secondFinished = true;
-      return 2;
-    },
-  });
-
-  const running = instance.lifecycle.run();
-  await Promise.resolve();
-  firstGate.resolve();
-  await Promise.resolve();
-  await Promise.resolve();
-  assert.equal(secondFinished, false);
-  assert.equal(instance.lifecycle.getStatus(), "running");
-
-  secondGate.resolve();
-  await running;
-  assert.equal(secondFinished, true);
-  assert.equal(instance.lifecycle.getStatus(), "completed");
-});
-
-test("evaluates output only after all tasks complete", async () => {
-  const instance = createWorkflowInstance("main.xml");
-  const gate = createDeferred();
-  let outputStarted = false;
-
-  registerNode(instance, {
-    key: "step-1",
-    id: "prepare",
-    execute: async () => {
-      await gate.promise;
-      return 1;
+    key: "step-3",
+    id: "finish",
+    execute: () => {
+      defaultScheduleDone.resolve();
+      return 3;
     },
   });
 
@@ -246,9 +217,151 @@ test("evaluates output only after all tasks complete", async () => {
       return "out";
     },
   });
-  await Promise.resolve();
+
+  await defaultScheduleDone.promise;
+  await backgroundStarted.promise;
+  assert.equal(backgroundFinished, false);
+  assert.equal(instance.lifecycle.getStatus(), "running");
   assert.equal(outputStarted, false);
-  gate.resolve();
+  assert.equal(snapshotsFor(instance, "step-1")[0].status, "completed");
+  assert.equal(snapshotsFor(instance, "step-1")[0].mode, "default");
+  assert.equal(snapshotsFor(instance, "step-3")[0].status, "completed");
+  assertOnlyExplicitTasks(instance, "step-2");
+
+  backgroundGate.resolve();
+  assert.equal(await running, "out");
+  assert.equal(backgroundFinished, true);
+  assert.equal(outputStarted, true);
+  assert.equal(instance.lifecycle.getStatus(), "completed");
+  assertOnlyExplicitTasks(instance, "step-2");
+});
+
+test("keeps waiting when a task creates another task during drain", async () => {
+  const instance = createWorkflowInstance("main.xml");
+  const firstGate = createDeferred();
+  const secondGate = createDeferred();
+  const firstStarted = createDeferred();
+  const secondStarted = createDeferred();
+  const defaultScheduleDone = createDeferred();
+  let secondFinished = false;
+  let outputStarted = false;
+
+  registerNode(instance, {
+    key: "step-0",
+    id: "prepare",
+    execute: () => {
+      assert.equal(instance.scheduler.unschedule("first"), true);
+      assert.equal(instance.scheduler.unschedule("second"), true);
+      instance.scheduler.invoke("first", {});
+      return 0;
+    },
+  });
+  registerNode(instance, {
+    key: "step-1",
+    id: "first",
+    execute: async () => {
+      firstStarted.resolve();
+      await firstGate.promise;
+      instance.scheduler.invoke("second", {});
+      return 1;
+    },
+  });
+  registerNode(instance, {
+    key: "step-2",
+    id: "second",
+    execute: async () => {
+      secondStarted.resolve();
+      await secondGate.promise;
+      secondFinished = true;
+      return 2;
+    },
+  });
+  registerNode(instance, {
+    key: "step-3",
+    id: "finish",
+    execute: () => {
+      defaultScheduleDone.resolve();
+      return 3;
+    },
+  });
+
+  const running = instance.lifecycle.run({
+    resolveOutput() {
+      outputStarted = true;
+      return "out";
+    },
+  });
+
+  await defaultScheduleDone.promise;
+  await firstStarted.promise;
+  assert.equal(instance.lifecycle.getStatus(), "running");
+  assert.equal(outputStarted, false);
+  assertOnlyExplicitTasks(instance, "step-1");
+  assert.equal(snapshotsFor(instance, "step-2").length, 0);
+
+  firstGate.resolve();
+  await secondStarted.promise;
+  assert.equal(secondFinished, false);
+  assert.equal(instance.lifecycle.getStatus(), "running");
+  assert.equal(outputStarted, false);
+  assertOnlyExplicitTasks(instance, "step-1");
+  assertOnlyExplicitTasks(instance, "step-2");
+
+  secondGate.resolve();
+  assert.equal(await running, "out");
+  assert.equal(secondFinished, true);
+  assert.equal(outputStarted, true);
+  assert.equal(instance.lifecycle.getStatus(), "completed");
+});
+
+test("evaluates output only after all tasks complete", async () => {
+  const instance = createWorkflowInstance("main.xml");
+  const backgroundGate = createDeferred();
+  const backgroundStarted = createDeferred();
+  const defaultScheduleDone = createDeferred();
+  let outputStarted = false;
+
+  registerNode(instance, {
+    key: "step-1",
+    id: "prepare",
+    execute: () => {
+      assert.equal(instance.scheduler.unschedule("later"), true);
+      instance.scheduler.invoke("later", {});
+      return 1;
+    },
+  });
+  registerNode(instance, {
+    key: "step-2",
+    id: "later",
+    execute: async () => {
+      backgroundStarted.resolve();
+      await backgroundGate.promise;
+      return 2;
+    },
+  });
+  registerNode(instance, {
+    key: "step-3",
+    id: "finish",
+    execute: () => {
+      defaultScheduleDone.resolve();
+      return 3;
+    },
+  });
+
+  const running = instance.lifecycle.run({
+    resolveOutput() {
+      outputStarted = true;
+      return "out";
+    },
+  });
+
+  await defaultScheduleDone.promise;
+  await backgroundStarted.promise;
+  assert.equal(outputStarted, false);
+  assert.equal(instance.lifecycle.getStatus(), "running");
+  assertOnlyExplicitTasks(instance, "step-2");
+
+  backgroundGate.resolve();
   assert.equal(await running, "out");
   assert.equal(outputStarted, true);
 });
@@ -428,11 +541,13 @@ test("fails when the default schedule fails", async () => {
 test("fails when a background task fails", async () => {
   const instance = createWorkflowInstance("main.xml");
   const error = new Error("background-failed");
+  let outputCalled = false;
 
   registerNode(instance, {
     key: "step-1",
     id: "prepare",
     execute: () => {
+      assert.equal(instance.scheduler.unschedule("later"), true);
       instance.scheduler.invoke("later", {});
       return 1;
     },
@@ -444,9 +559,30 @@ test("fails when a background task fails", async () => {
       throw error;
     },
   });
+  registerNode(instance, {
+    key: "step-3",
+    id: "finish",
+    execute: () => 3,
+  });
 
-  await assert.rejects(() => instance.lifecycle.run(), (reason) => reason === error);
+  await assert.rejects(
+    () =>
+      instance.lifecycle.run({
+        resolveOutput() {
+          outputCalled = true;
+          return 1;
+        },
+      }),
+    (reason) => reason === error,
+  );
   assert.equal(instance.lifecycle.getStatus(), "failed");
+  assert.equal(outputCalled, false);
+  assert.equal(snapshotsFor(instance, "step-1")[0].status, "completed");
+  assert.equal(snapshotsFor(instance, "step-1")[0].mode, "default");
+  assert.equal(snapshotsFor(instance, "step-3")[0].status, "completed");
+  assert.equal(snapshotsFor(instance, "step-3")[0].mode, "default");
+  assertOnlyExplicitTasks(instance, "step-2");
+  assert.equal(snapshotsFor(instance, "step-2")[0].status, "failed");
 });
 
 test("fails the container when a background failure has no waiter", async () => {
@@ -457,6 +593,7 @@ test("fails the container when a background failure has no waiter", async () => 
     key: "step-1",
     id: "prepare",
     execute: () => {
+      assert.equal(instance.scheduler.unschedule("later"), true);
       instance.scheduler.invoke("later", {});
       return 1;
     },
@@ -466,9 +603,18 @@ test("fails the container when a background failure has no waiter", async () => 
     id: "later",
     execute: () => Promise.reject(error),
   });
+  registerNode(instance, {
+    key: "step-3",
+    id: "finish",
+    execute: () => 3,
+  });
 
   await assert.rejects(() => instance.lifecycle.run(), (reason) => reason === error);
   assert.equal(instance.lifecycle.getStatus(), "failed");
+  assert.equal(snapshotsFor(instance, "step-1")[0].status, "completed");
+  assert.equal(snapshotsFor(instance, "step-3")[0].status, "completed");
+  assertOnlyExplicitTasks(instance, "step-2");
+  assert.equal(snapshotsFor(instance, "step-2")[0].error, error);
 });
 
 test("waits for existing tasks to finish after a failure", async () => {
@@ -572,6 +718,7 @@ test("preserves original failure reasons including undefined", async () => {
     key: "step-1",
     id: "prepare",
     execute: () => {
+      assert.equal(taskInstance.scheduler.unschedule("later"), true);
       taskInstance.scheduler.invoke("later", {});
       return 1;
     },
@@ -583,12 +730,22 @@ test("preserves original failure reasons including undefined", async () => {
       throw undefined;
     },
   });
+  registerNode(taskInstance, {
+    key: "step-3",
+    id: "finish",
+    execute: () => 3,
+  });
 
   await assert.rejects(
     () => taskInstance.lifecycle.run(),
     (reason) => reason === undefined,
   );
   assert.equal(taskInstance.lifecycle.getStatus(), "failed");
+  assert.equal(snapshotsFor(taskInstance, "step-1")[0].status, "completed");
+  assert.equal(snapshotsFor(taskInstance, "step-3")[0].status, "completed");
+  assertOnlyExplicitTasks(taskInstance, "step-2");
+  assert.equal(snapshotsFor(taskInstance, "step-2")[0].status, "failed");
+  assert.equal(snapshotsFor(taskInstance, "step-2")[0].error, undefined);
 });
 
 test("does not change a terminal lifecycle state", async () => {
