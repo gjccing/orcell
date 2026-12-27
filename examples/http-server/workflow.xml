@@ -3,10 +3,8 @@
   <input name="failOnPath"><![CDATA[""]]></input>
 
   <step id="serve">
-    <input name="readyPath"><![CDATA[input.readyPath]]></input>
     <input name="failOnPath"><![CDATA[input.failOnPath]]></input>
     <![CDATA[
-      import { writeFile } from "node:fs/promises";
       import { createServer } from "node:http";
       import {
         bindCallback,
@@ -70,11 +68,25 @@
           throw new Error("HTTP server did not bind a TCP port");
         }
 
-        await writeFile(
-          input.readyPath,
-          JSON.stringify({ host: "127.0.0.1", port: address.port }),
-        );
         return address.port;
+      }
+    ]]>
+  </step>
+
+  <step id="ready">
+    <input name="readyPath"><![CDATA[input.readyPath]]></input>
+    <input name="port"><![CDATA[nodes.serve]]></input>
+    <![CDATA[
+      import { rename, writeFile } from "node:fs/promises";
+
+      export default async function (input) {
+        const temporaryPath = `${input.readyPath}.tmp`;
+        await writeFile(
+          temporaryPath,
+          JSON.stringify({ host: "127.0.0.1", port: input.port }),
+        );
+        await rename(temporaryPath, input.readyPath);
+        return input.port;
       }
     ]]>
   </step>

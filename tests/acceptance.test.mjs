@@ -23,34 +23,89 @@ const httpXml = join(repositoryRoot, "examples/http-server/workflow.xml");
 async function withOutputDirectory(run) {
   const outputDirectory = await mkdtemp(join(tmpdir(), "orcell-accept-out-"));
   const readyDirectory = await mkdtemp(join(tmpdir(), "orcell-accept-ready-"));
+  const sessions = [];
   try {
-    await run({ outputDirectory, readyDirectory });
+    await run({ outputDirectory, readyDirectory, sessions });
   } finally {
+    for (const session of sessions) {
+      if (!session.isSettled()) {
+        await stopHttpWorkflow(session);
+      }
+    }
     await rm(outputDirectory, { recursive: true, force: true });
     await rm(readyDirectory, { recursive: true, force: true });
   }
 }
 
-async function waitForFile(path) {
+async function waitForReady(path, workflow) {
+  const fileWait = createFileWait(path);
+  try {
+    await Promise.race([
+      fileWait.promise,
+      workflow.then(
+        () => {
+          throw new Error("Workflow ended before readiness");
+        },
+        (error) => {
+          throw error;
+        },
+      ),
+    ]);
+  } finally {
+    fileWait.close();
+  }
+}
+
+function createFileWait(path) {
+  let watcher;
+  let closed = false;
+
+  const close = () => {
+    if (!closed && watcher !== undefined) {
+      closed = true;
+      watcher.close();
+    }
+  };
+
+  const promise = (async () => {
+    if (await fileExists(path)) {
+      return;
+    }
+
+    await new Promise((resolve, reject) => {
+      const check = async () => {
+        try {
+          if (await fileExists(path)) {
+            close();
+            resolve();
+          }
+        } catch (error) {
+          close();
+          reject(error);
+        }
+      };
+
+      watcher = watch(dirname(path), () => {
+        void check();
+      });
+      watcher.once("error", (error) => {
+        close();
+        reject(error);
+      });
+      void check();
+    });
+  })();
+
+  return { promise, close };
+}
+
+async function fileExists(path) {
   try {
     await access(path);
-    return;
+    return true;
   } catch {
-    // Wait for the readiness file to appear.
+    return false;
   }
-
-  await new Promise((resolve, reject) => {
-    const watcher = watch(dirname(path), async () => {
-      try {
-        await access(path);
-        watcher.close();
-        resolve();
-      } catch {
-        // The directory changed before the readiness file existed.
-      }
-    });
-    watcher.once("error", reject);
-  });
 }
 
 function runNodeEval(source) {
@@ -84,7 +139,12 @@ function runNodeEval(source) {
   });
 }
 
-async function startHttpWorkflow(outputDirectory, readyDirectory, options = {}) {
+async function startHttpWorkflow(
+  outputDirectory,
+  readyDirectory,
+  options = {},
+  sessions = [],
+) {
   const readyPath = join(readyDirectory, "ready.json");
   const artifact = await buildWorkflow(httpXml, outputDirectory);
   const controller = new AbortController();
@@ -100,17 +160,25 @@ async function startHttpWorkflow(outputDirectory, readyDirectory, options = {}) 
     settled = true;
   });
 
-  await waitForFile(readyPath);
-  const ready = JSON.parse(await readFile(readyPath, "utf8"));
-  return {
-    artifact,
-    controller,
-    ready,
-    running,
-    isSettled() {
-      return settled;
-    },
-  };
+  try {
+    await waitForReady(readyPath, running);
+    const ready = JSON.parse(await readFile(readyPath, "utf8"));
+    const session = {
+      artifact,
+      controller,
+      ready,
+      running,
+      isSettled() {
+        return settled;
+      },
+    };
+    sessions.push(session);
+    return session;
+  } catch (error) {
+    controller.abort("acceptance readiness failed");
+    await running.catch(() => {});
+    throw error;
+  }
 }
 
 async function stopHttpWorkflow(session) {
@@ -151,8 +219,13 @@ test("runs the parallel example with isolated concurrent scopes", async () => {
 });
 
 test("serves a real HTTP request from the HTTP example", async () => {
-  await withOutputDirectory(async ({ outputDirectory, readyDirectory }) => {
-    const session = await startHttpWorkflow(outputDirectory, readyDirectory);
+  await withOutputDirectory(async ({ outputDirectory, readyDirectory, sessions }) => {
+    const session = await startHttpWorkflow(
+      outputDirectory,
+      readyDirectory,
+      {},
+      sessions,
+    );
     try {
       const response = await fetch(
         `http://127.0.0.1:${session.ready.port}/hello`,
@@ -171,8 +244,13 @@ test("serves a real HTTP request from the HTTP example", async () => {
 });
 
 test("keeps concurrent HTTP handler results isolated", async () => {
-  await withOutputDirectory(async ({ outputDirectory, readyDirectory }) => {
-    const session = await startHttpWorkflow(outputDirectory, readyDirectory);
+  await withOutputDirectory(async ({ outputDirectory, readyDirectory, sessions }) => {
+    const session = await startHttpWorkflow(
+      outputDirectory,
+      readyDirectory,
+      {},
+      sessions,
+    );
     try {
       const [first, second] = await Promise.all([
         fetch(`http://127.0.0.1:${session.ready.port}/first`, {
@@ -201,8 +279,13 @@ test("keeps concurrent HTTP handler results isolated", async () => {
 });
 
 test("keeps the HTTP workflow alive after the setup step finishes", async () => {
-  await withOutputDirectory(async ({ outputDirectory, readyDirectory }) => {
-    const session = await startHttpWorkflow(outputDirectory, readyDirectory);
+  await withOutputDirectory(async ({ outputDirectory, readyDirectory, sessions }) => {
+    const session = await startHttpWorkflow(
+      outputDirectory,
+      readyDirectory,
+      {},
+      sessions,
+    );
     try {
       assert.equal(session.isSettled(), false);
       const response = await fetch(
@@ -217,8 +300,13 @@ test("keeps the HTTP workflow alive after the setup step finishes", async () => 
 });
 
 test("stops the HTTP server through external cancellation", async () => {
-  await withOutputDirectory(async ({ outputDirectory, readyDirectory }) => {
-    const session = await startHttpWorkflow(outputDirectory, readyDirectory);
+  await withOutputDirectory(async ({ outputDirectory, readyDirectory, sessions }) => {
+    const session = await startHttpWorkflow(
+      outputDirectory,
+      readyDirectory,
+      {},
+      sessions,
+    );
     session.controller.abort("stop server");
     await assert.rejects(session.running, (error) => {
       return error instanceof CancellationError;
@@ -230,10 +318,13 @@ test("stops the HTTP server through external cancellation", async () => {
 });
 
 test("shuts down the HTTP workflow when a handler fails", async () => {
-  await withOutputDirectory(async ({ outputDirectory, readyDirectory }) => {
-    const session = await startHttpWorkflow(outputDirectory, readyDirectory, {
-      failOnPath: "/fail",
-    });
+  await withOutputDirectory(async ({ outputDirectory, readyDirectory, sessions }) => {
+    const session = await startHttpWorkflow(
+      outputDirectory,
+      readyDirectory,
+      { failOnPath: "/fail" },
+      sessions,
+    );
     try {
       const response = await fetch(
         `http://127.0.0.1:${session.ready.port}/fail`,
@@ -252,8 +343,13 @@ test("shuts down the HTTP workflow when a handler fails", async () => {
 });
 
 test("finishes HTTP cleanup before the workflow ends", async () => {
-  await withOutputDirectory(async ({ outputDirectory, readyDirectory }) => {
-    const session = await startHttpWorkflow(outputDirectory, readyDirectory);
+  await withOutputDirectory(async ({ outputDirectory, readyDirectory, sessions }) => {
+    const session = await startHttpWorkflow(
+      outputDirectory,
+      readyDirectory,
+      {},
+      sessions,
+    );
     session.controller.abort("cleanup");
     await assert.rejects(session.running, (error) => {
       return error instanceof CancellationError;
