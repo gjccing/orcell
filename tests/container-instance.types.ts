@@ -12,6 +12,8 @@ import { createNodeRegistry } from "../src/runtime/node-registry.js";
 import type { NodeRegistry } from "../src/runtime/node-registry.js";
 import { createTaskRegistry } from "../src/runtime/task-registry.js";
 import type { TaskRegistry } from "../src/runtime/task-registry.js";
+import { createSequentialScheduler } from "../src/runtime/sequential-scheduler.js";
+import type { SequentialScheduler } from "../src/runtime/sequential-scheduler.js";
 
 const workflow: WorkflowInstance = createWorkflowInstance("main.xml");
 const scope: ScopeInstance = createScopeInstance(workflow, "request");
@@ -26,12 +28,19 @@ const workflowWithoutParent: WorkflowInstance = {
   context: createContext(),
   registry: createNodeRegistry(),
   tasks: createTaskRegistry("workflow-id", createNodeRegistry()),
+  scheduler: createSequentialScheduler(
+    createContext(),
+    createNodeRegistry(),
+    createTaskRegistry("workflow-id", createNodeRegistry()),
+  ),
 };
 
 const workflowRegistry: NodeRegistry = workflow.registry;
 const scopeRegistry: NodeRegistry = scope.registry;
 const workflowTasks: TaskRegistry = workflow.tasks;
 const scopeTasks: TaskRegistry = scope.tasks;
+const workflowScheduler: SequentialScheduler = workflow.scheduler;
+const scopeScheduler: SequentialScheduler = scope.scheduler;
 
 function readContainer(instance: ContainerInstance): string {
   if (instance.kind === "workflow") {
@@ -86,6 +95,20 @@ workflow.tasks = createTaskRegistry("workflow-id", createNodeRegistry());
 // @ts-expect-error ScopeInstance.tasks is readonly
 scope.tasks = createTaskRegistry("scope-id", createNodeRegistry());
 
+// @ts-expect-error WorkflowInstance.scheduler is readonly
+workflow.scheduler = createSequentialScheduler(
+  createContext(),
+  createNodeRegistry(),
+  createTaskRegistry("workflow-id", createNodeRegistry()),
+);
+
+// @ts-expect-error ScopeInstance.scheduler is readonly
+scope.scheduler = createSequentialScheduler(
+  createContext(),
+  createNodeRegistry(),
+  createTaskRegistry("scope-id", createNodeRegistry()),
+);
+
 void nested;
 void containerFromWorkflow;
 void containerFromScope;
@@ -94,5 +117,7 @@ void workflowRegistry;
 void scopeRegistry;
 void workflowTasks;
 void scopeTasks;
+void workflowScheduler;
+void scopeScheduler;
 void readContainer;
 void scopeWithoutParent;

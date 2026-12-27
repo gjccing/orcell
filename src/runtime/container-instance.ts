@@ -1,6 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { createContext, type Context } from "./context.js";
 import { createNodeRegistry, type NodeRegistry } from "./node-registry.js";
+import {
+  createSequentialScheduler,
+  type SequentialScheduler,
+} from "./sequential-scheduler.js";
 import { createTaskRegistry, type TaskRegistry } from "./task-registry.js";
 
 export type WorkflowInstance = {
@@ -10,6 +14,7 @@ export type WorkflowInstance = {
   readonly context: Context;
   readonly registry: NodeRegistry;
   readonly tasks: TaskRegistry;
+  readonly scheduler: SequentialScheduler;
 };
 
 export type ScopeInstance = {
@@ -20,6 +25,7 @@ export type ScopeInstance = {
   readonly context: Context;
   readonly registry: NodeRegistry;
   readonly tasks: TaskRegistry;
+  readonly scheduler: SequentialScheduler;
 };
 
 export type ContainerInstance = WorkflowInstance | ScopeInstance;
@@ -27,14 +33,17 @@ export type ContainerInstance = WorkflowInstance | ScopeInstance;
 export function createWorkflowInstance(sourcePath: string): WorkflowInstance {
   const instanceId = randomUUID();
   const registry = createNodeRegistry();
+  const context = createContext();
+  const tasks = createTaskRegistry(instanceId, registry);
 
   return {
     kind: "workflow",
     instanceId,
     sourcePath,
-    context: createContext(),
+    context,
     registry,
-    tasks: createTaskRegistry(instanceId, registry),
+    tasks,
+    scheduler: createSequentialScheduler(context, registry, tasks),
   };
 }
 
@@ -44,16 +53,19 @@ export function createScopeInstance(
 ): ScopeInstance {
   const instanceId = randomUUID();
   const registry = createNodeRegistry();
+  const context = createContext();
   const tasks = createTaskRegistry(instanceId, registry);
+  const scheduler = createSequentialScheduler(context, registry, tasks);
 
   if (nodeId === undefined) {
     return {
       kind: "scope",
       instanceId,
       parent,
-      context: createContext(),
+      context,
       registry,
       tasks,
+      scheduler,
     };
   }
 
@@ -62,8 +74,9 @@ export function createScopeInstance(
     instanceId,
     nodeId,
     parent,
-    context: createContext(),
+    context,
     registry,
     tasks,
+    scheduler,
   };
 }

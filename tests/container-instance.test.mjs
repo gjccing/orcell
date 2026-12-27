@@ -98,6 +98,7 @@ test("does not modify the parent when creating a child instance", () => {
     context: root.context,
     registry: root.registry,
     tasks: root.tasks,
+    scheduler: root.scheduler,
     snapshot: root.context.snapshot(),
   };
   createScopeInstance(root, "request");
@@ -107,6 +108,7 @@ test("does not modify the parent when creating a child instance", () => {
   assert.equal(root.context, before.context);
   assert.equal(root.registry, before.registry);
   assert.equal(root.tasks, before.tasks);
+  assert.equal(root.scheduler, before.scheduler);
   assert.deepEqual(root.context.snapshot(), before.snapshot);
 });
 
@@ -134,6 +136,17 @@ test("gives each container instance its own task registry", () => {
   assert.notEqual(child.tasks, sibling.tasks);
   assert.deepEqual(root.tasks.list(), []);
   assert.deepEqual(child.tasks.list(), []);
+});
+
+test("gives each container instance its own scheduler", () => {
+  const root = createWorkflowInstance("main.xml");
+  const child = createScopeInstance(root, "process");
+  const sibling = createScopeInstance(root, "process");
+
+  assert.equal(typeof root.scheduler.run, "function");
+  assert.equal(typeof child.scheduler.run, "function");
+  assert.notEqual(root.scheduler, child.scheduler);
+  assert.notEqual(child.scheduler, sibling.scheduler);
 });
 
 test("creates instances without a core model node", () => {
