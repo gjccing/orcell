@@ -421,11 +421,30 @@ test("shortens overly long filename components", () => {
 
   for (const module of plan.modules) {
     const component = module.filePath.slice("nodes/".length);
-    assert.equal(component.length <= 255, true);
+    assert.equal(utf8ByteLength(component) <= 255, true);
     assertSafeRelativePath(module.filePath);
   }
   assert.notEqual(plan.modules[0].filePath, plan.modules[1].filePath);
 });
+
+function utf8ByteLength(value) {
+  return new TextEncoder().encode(value).length;
+}
+
+function pathComponents(filePath) {
+  return filePath.split("/");
+}
+
+function assertComponentByteLimits(filePath) {
+  for (const component of pathComponents(filePath)) {
+    assert.equal(utf8ByteLength(component) <= 255, true);
+  }
+}
+
+function assertWellFormedUnicode(value) {
+  assert.equal(value.includes("\uFFFD"), false);
+  encodeURIComponent(value);
+}
 
 test("generates an empty plan for a workflow with no steps", () => {
   const plan = generateFunctionModules(
@@ -434,6 +453,175 @@ test("generates an empty plan for a workflow with no steps", () => {
 
   assert.equal(plan.sourcePath, "empty.xml");
   assert.deepEqual(plan.modules, []);
+});
+
+test("shortens overly long Chinese ids by UTF-8 bytes", async () => {
+  const longId = "步".repeat(120);
+  const plan = generateFunctionModules(
+    workflowNode("calculate.xml", [
+      inlineStep(longId, "export default function () { return 11; }\n"),
+      inlineStep(`${longId}二`, "export default function () { return 12; }\n"),
+    ]),
+  );
+
+  assert.equal(plan.modules[0].id, longId);
+  assert.equal(plan.modules[1].id, `${longId}二`);
+  assert.notEqual(plan.modules[0].filePath, plan.modules[1].filePath);
+  for (const module of plan.modules) {
+    assertSafeRelativePath(module.filePath);
+    assertComponentByteLimits(module.filePath);
+    assertWellFormedUnicode(module.filePath);
+  }
+
+  await withGeneratedModules(plan, async (directory) => {
+    const first = await loadStepFunction(
+      pathToFileURL(join(directory, ...plan.modules[0].filePath.split("/"))),
+    );
+    const second = await loadStepFunction(
+      pathToFileURL(join(directory, ...plan.modules[1].filePath.split("/"))),
+    );
+    assert.equal(await first({}), 11);
+    assert.equal(await second({}), 12);
+  });
+});
+
+test("shortens overly long emoji ids without breaking code points", async () => {
+  const longId = "😀".repeat(80);
+  const plan = generateFunctionModules(
+    workflowNode("calculate.xml", [
+      inlineStep(longId, "export default function () { return 21; }\n"),
+      inlineStep(`${longId}😃`, "export default function () { return 22; }\n"),
+    ]),
+  );
+
+  assert.equal(plan.modules[0].id, longId);
+  assert.notEqual(plan.modules[0].filePath, plan.modules[1].filePath);
+  for (const module of plan.modules) {
+    assertSafeRelativePath(module.filePath);
+    assertComponentByteLimits(module.filePath);
+    assertWellFormedUnicode(module.filePath);
+  }
+
+  await withGeneratedModules(plan, async (directory) => {
+    const first = await loadStepFunction(
+      pathToFileURL(join(directory, ...plan.modules[0].filePath.split("/"))),
+    );
+    assert.equal(await first({}), 21);
+  });
+});
+
+test("disambiguates NFC and NFD equivalent names", async () => {
+  const nfc = "café";
+  const nfd = "cafe\u0301";
+  assert.notEqual(nfc, nfd);
+  assert.equal(nfc.normalize("NFC"), nfd.normalize("NFC"));
+
+  const plan = generateFunctionModules(
+    workflowNode("calculate.xml", [
+      inlineStep(nfc, "export default function () { return 31; }\n"),
+      inlineStep(nfd, "export default function () { return 32; }\n"),
+    ]),
+  );
+
+  assert.equal(plan.modules[0].id, nfc);
+  assert.equal(plan.modules[1].id, nfd);
+  assert.notEqual(
+    plan.modules[0].filePath.normalize("NFC").toLowerCase(),
+    plan.modules[1].filePath.normalize("NFC").toLowerCase(),
+  );
+
+  await withGeneratedModules(plan, async (directory) => {
+    const first = await loadStepFunction(
+      pathToFileURL(join(directory, ...plan.modules[0].filePath.split("/"))),
+    );
+    const second = await loadStepFunction(
+      pathToFileURL(join(directory, ...plan.modules[1].filePath.split("/"))),
+    );
+    assert.equal(await first({}), 31);
+    assert.equal(await second({}), 32);
+  });
+});
+
+test("disambiguates Unicode case-insensitive filename collisions", async () => {
+  const plan = generateFunctionModules(
+    workflowNode("calculate.xml", [
+      inlineStep("Äpfel", "export default function () { return 41; }\n"),
+      inlineStep("äpfel", "export default function () { return 42; }\n"),
+    ]),
+  );
+
+  assert.equal(plan.modules[0].id, "Äpfel");
+  assert.equal(plan.modules[1].id, "äpfel");
+  assert.notEqual(
+    plan.modules[0].filePath.normalize("NFC").toLowerCase(),
+    plan.modules[1].filePath.normalize("NFC").toLowerCase(),
+  );
+
+  await withGeneratedModules(plan, async (directory) => {
+    const first = await loadStepFunction(
+      pathToFileURL(join(directory, ...plan.modules[0].filePath.split("/"))),
+    );
+    const second = await loadStepFunction(
+      pathToFileURL(join(directory, ...plan.modules[1].filePath.split("/"))),
+    );
+    assert.equal(await first({}), 41);
+    assert.equal(await second({}), 42);
+  });
+});
+
+test("disambiguates names that collide after Unicode truncation", async () => {
+  const prefix = "漢".repeat(90);
+  const plan = generateFunctionModules(
+    workflowNode("calculate.xml", [
+      inlineStep(`${prefix}甲`, "export default function () { return 51; }\n"),
+      inlineStep(`${prefix}乙`, "export default function () { return 52; }\n"),
+    ]),
+  );
+
+  assert.notEqual(plan.modules[0].filePath, plan.modules[1].filePath);
+  for (const module of plan.modules) {
+    assertComponentByteLimits(module.filePath);
+    assertWellFormedUnicode(module.filePath);
+  }
+
+  await withGeneratedModules(plan, async (directory) => {
+    const first = await loadStepFunction(
+      pathToFileURL(join(directory, ...plan.modules[0].filePath.split("/"))),
+    );
+    const second = await loadStepFunction(
+      pathToFileURL(join(directory, ...plan.modules[1].filePath.split("/"))),
+    );
+    assert.equal(await first({}), 51);
+    assert.equal(await second({}), 52);
+  });
+});
+
+test("sanitizes Windows superscript reserved filenames", async () => {
+  const reserved = ["COM¹", "COM²", "COM³", "LPT¹", "LPT²", "LPT³"];
+  const plan = generateFunctionModules(
+    workflowNode(
+      "calculate.xml",
+      reserved.map((id, index) =>
+        inlineStep(id, `export default function () { return ${60 + index}; }\n`),
+      ),
+    ),
+  );
+
+  for (const [index, module] of plan.modules.entries()) {
+    const stem = module.filePath.slice("nodes/".length, -".mjs".length);
+    assert.equal(/^(com[¹²³]|lpt[¹²³])(\.|$)/i.test(stem), false);
+    assert.equal(module.id, reserved[index]);
+    assertSafeRelativePath(module.filePath);
+  }
+
+  await withGeneratedModules(plan, async (directory) => {
+    for (const [index, module] of plan.modules.entries()) {
+      const step = await loadStepFunction(
+        pathToFileURL(join(directory, ...module.filePath.split("/"))),
+      );
+      assert.equal(await step({}), 60 + index);
+    }
+  });
 });
 
 test("does not load or execute user source during generation", () => {

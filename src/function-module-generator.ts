@@ -35,10 +35,11 @@ type DirectoryAllocation = {
   readonly usedDirectories: Set<string>;
 };
 
-const MAX_PATH_COMPONENT_LENGTH = 255;
+const MAX_PATH_COMPONENT_BYTES = 255;
 const MODULE_EXTENSION = ".mjs";
 const WINDOWS_RESERVED_NAME =
-  /^(con|prn|aux|nul|com[0-9]|lpt[0-9]|conin\$|conout\$|clock\$)(\.|$)/i;
+  /^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]|conin\$|conout\$|clock\$)(\.|$)/i;
+const utf8Encoder = new TextEncoder();
 
 export function generateFunctionModules(
   workflow: WorkflowNode,
@@ -171,15 +172,16 @@ function allocateFileStem(
   preferred: string,
   allocation: DirectoryAllocation,
 ): string {
-  const maxStemLength = MAX_PATH_COMPONENT_LENGTH - MODULE_EXTENSION.length;
-  return allocateUniqueName(preferred, maxStemLength, (candidate) => {
+  const maxStemBytes =
+    MAX_PATH_COMPONENT_BYTES - utf8ByteLength(MODULE_EXTENSION);
+  return allocateUniqueName(preferred, maxStemBytes, (candidate) => {
     const fileName = `${candidate}${MODULE_EXTENSION}`;
     return (
-      allocation.usedFiles.has(caseKey(fileName)) ||
-      allocation.usedDirectories.has(caseKey(fileName))
+      allocation.usedFiles.has(collisionKey(fileName)) ||
+      allocation.usedDirectories.has(collisionKey(fileName))
     );
   }, (candidate) => {
-    allocation.usedFiles.add(caseKey(`${candidate}${MODULE_EXTENSION}`));
+    allocation.usedFiles.add(collisionKey(`${candidate}${MODULE_EXTENSION}`));
   });
 }
 
@@ -187,36 +189,37 @@ function allocateDirectoryName(
   preferred: string,
   allocation: DirectoryAllocation,
 ): string {
-  return allocateUniqueName(preferred, MAX_PATH_COMPONENT_LENGTH, (candidate) => {
+  return allocateUniqueName(preferred, MAX_PATH_COMPONENT_BYTES, (candidate) => {
     return (
-      allocation.usedDirectories.has(caseKey(candidate)) ||
-      allocation.usedFiles.has(caseKey(candidate))
+      allocation.usedDirectories.has(collisionKey(candidate)) ||
+      allocation.usedFiles.has(collisionKey(candidate))
     );
   }, (candidate) => {
-    allocation.usedDirectories.add(caseKey(candidate));
+    allocation.usedDirectories.add(collisionKey(candidate));
   });
 }
 
 function allocateUniqueName(
   preferred: string,
-  maxLength: number,
+  maxBytes: number,
   conflicts: (candidate: string) => boolean,
   remember: (candidate: string) => void,
 ): string {
-  const sanitized = sanitizePathSegment(preferred, maxLength);
+  const sanitized = sanitizePathSegment(preferred, maxBytes);
   let candidate = sanitized;
   let suffix = 2;
-  while (conflicts(candidate)) {
+  while (conflicts(candidate) || utf8ByteLength(candidate) > maxBytes) {
     const ending = `~${suffix}`;
-    candidate = `${trimToLength(sanitized, maxLength - ending.length)}${ending}`;
+    candidate = `${trimToBytes(sanitized, maxBytes - utf8ByteLength(ending))}${ending}`;
     suffix += 1;
   }
   remember(candidate);
   return candidate;
 }
 
-function sanitizePathSegment(raw: string, maxLength: number): string {
-  let value = raw.replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_");
+function sanitizePathSegment(raw: string, maxBytes: number): string {
+  let value = raw.normalize("NFC");
+  value = value.replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_");
   value = value.replace(/\s+/g, "_");
   value = value.replace(/[. ]+$/g, "");
   if (value === "" || value === "." || value === "..") {
@@ -225,17 +228,39 @@ function sanitizePathSegment(raw: string, maxLength: number): string {
   if (WINDOWS_RESERVED_NAME.test(value)) {
     value = `_${value}`;
   }
-  if (value.length > maxLength) {
+  if (utf8ByteLength(value) > maxBytes) {
     const hash = shortHash(raw);
     const ending = `~${hash}`;
-    value = `${trimToLength(value, maxLength - ending.length)}${ending}`;
+    value = `${trimToBytes(value, maxBytes - utf8ByteLength(ending))}${ending}`;
   }
   return value;
 }
 
-function trimToLength(value: string, maxLength: number): string {
-  const trimmed = value.slice(0, Math.max(1, maxLength)).replace(/[. ]+$/g, "");
+function trimToBytes(value: string, maxBytes: number): string {
+  const trimmed = truncateUtf8(value, Math.max(1, maxBytes)).replace(/[. ]+$/g, "");
   return trimmed === "" ? "_" : trimmed;
+}
+
+function truncateUtf8(value: string, maxBytes: number): string {
+  if (utf8ByteLength(value) <= maxBytes) {
+    return value;
+  }
+
+  let truncated = "";
+  let used = 0;
+  for (const codePoint of value) {
+    const size = utf8ByteLength(codePoint);
+    if (used + size > maxBytes) {
+      break;
+    }
+    truncated += codePoint;
+    used += size;
+  }
+  return truncated;
+}
+
+function utf8ByteLength(value: string): number {
+  return utf8Encoder.encode(value).length;
 }
 
 function toRelativeModulePath(
@@ -252,8 +277,8 @@ function createDirectoryAllocation(): DirectoryAllocation {
   };
 }
 
-function caseKey(value: string): string {
-  return value.toLowerCase();
+function collisionKey(value: string): string {
+  return value.normalize("NFC").toLowerCase().normalize("NFC");
 }
 
 function shortHash(value: string): string {
