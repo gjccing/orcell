@@ -55,6 +55,14 @@ export function bindPreparedInputs(
   }
 }
 
+export function snapshotInputValues(supplied: InputValues): InputValues {
+  const snapshot = createDataObject();
+  for (const name of Object.getOwnPropertyNames(supplied)) {
+    defineDataProperty(snapshot, name, cloneIsolated(supplied[name]));
+  }
+  return snapshot;
+}
+
 export async function resolveOutputs(
   context: Context,
   bindings: readonly OutputBinding[],
@@ -127,12 +135,7 @@ function snapshotSuppliedInputs(
   supplied: InputValues,
 ): InputValues {
   assertInputArguments(bindings, supplied);
-
-  const snapshot = createDataObject();
-  for (const name of Object.getOwnPropertyNames(supplied)) {
-    defineDataProperty(snapshot, name, cloneIsolated(supplied[name]));
-  }
-  return snapshot;
+  return snapshotInputValues(supplied);
 }
 
 function assertOutputBindings(bindings: readonly OutputBinding[]): void {

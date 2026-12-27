@@ -8,6 +8,7 @@ import { createContext } from "../dist/runtime/context.js";
 import { createNodeRegistry } from "../dist/runtime/node-registry.js";
 import { createSequentialScheduler } from "../dist/runtime/sequential-scheduler.js";
 import { createTaskRegistry } from "../dist/runtime/task-registry.js";
+import { prepareInputs } from "../dist/runtime/input-output.js";
 
 function createDeferred() {
   let resolve;
@@ -1230,4 +1231,144 @@ test("rejects unschedule for an unknown id or anonymous key", () => {
 
   assert.throws(() => scheduler.unschedule("missing"));
   assert.throws(() => scheduler.unschedule("anon-1"));
+});
+
+test("preserves a non-enumerable own supplied property", async () => {
+  const { nodes, scheduler } = createHarness();
+  const supplied = {};
+  Object.defineProperty(supplied, "hidden", {
+    value: { n: 1 },
+    enumerable: false,
+  });
+  let received;
+
+  registerNode(nodes, {
+    key: "step-1",
+    id: "prepare",
+    execute: (args) => {
+      received = args;
+      return args.hidden.n;
+    },
+  });
+
+  const taskId = scheduler.invoke("prepare", supplied);
+  supplied.hidden.n = 9;
+
+  assert.equal(await scheduler.wait(taskId), 1);
+  assert.equal(Object.hasOwn(received, "hidden"), true);
+  assert.equal(received.hidden.n, 1);
+});
+
+test("preserves a non-enumerable explicit undefined supplied property", async () => {
+  const { nodes, scheduler } = createHarness();
+  const supplied = {};
+  Object.defineProperty(supplied, "hidden", {
+    value: undefined,
+    enumerable: false,
+  });
+  let received;
+
+  registerNode(nodes, {
+    key: "step-1",
+    id: "prepare",
+    execute: (args) => {
+      received = args;
+      return Object.hasOwn(args, "hidden") && args.hidden === undefined;
+    },
+  });
+
+  const taskId = scheduler.invoke("prepare", supplied);
+  assert.equal(await scheduler.wait(taskId), true);
+  assert.equal(Object.hasOwn(received, "hidden"), true);
+  assert.equal(received.hidden, undefined);
+});
+
+test("rejects an uncloneable non-enumerable supplied property without creating a task", () => {
+  const { nodes, tasks, scheduler } = createHarness();
+  const supplied = {};
+  let called = false;
+  Object.defineProperty(supplied, "hidden", {
+    value: () => {},
+    enumerable: false,
+  });
+
+  registerNode(nodes, {
+    key: "step-1",
+    id: "prepare",
+    execute: () => {
+      called = true;
+      return 1;
+    },
+  });
+
+  assert.throws(() => scheduler.invoke("prepare", supplied));
+  assert.equal(tasks.list().length, 0);
+  assert.equal(called, false);
+});
+
+test("does not pass inherited supplied properties to an invoked node", async () => {
+  const { nodes, scheduler } = createHarness();
+  const supplied = Object.create({ inherited: 99 });
+  supplied.own = 1;
+  let received;
+
+  registerNode(nodes, {
+    key: "step-1",
+    id: "prepare",
+    execute: (args) => {
+      received = args;
+      return args.own;
+    },
+  });
+
+  const taskId = scheduler.invoke("prepare", supplied);
+  assert.equal(await scheduler.wait(taskId), 1);
+  assert.equal(Object.hasOwn(received, "own"), true);
+  assert.equal(Object.hasOwn(received, "inherited"), false);
+  assert.equal(received.inherited, undefined);
+});
+
+test("preserves special supplied property names", async () => {
+  const { nodes, scheduler } = createHarness();
+  const supplied = {};
+  Object.defineProperty(supplied, "__proto__", {
+    value: "proto",
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+  supplied.constructor = "ctor";
+  supplied.toString = "str";
+  let received;
+
+  registerNode(nodes, {
+    key: "step-1",
+    id: "prepare",
+    execute: (args) => {
+      received = args;
+      return args.__proto__;
+    },
+  });
+
+  const taskId = scheduler.invoke("prepare", supplied);
+  assert.equal(await scheduler.wait(taskId), "proto");
+  assert.equal(Object.hasOwn(received, "__proto__"), true);
+  assert.equal(received.__proto__, "proto");
+  assert.equal(received.constructor, "ctor");
+  assert.equal(received.toString, "str");
+});
+
+test("lets prepareInputs reject unknown inputs after invoke snapshots them", async () => {
+  const { context, nodes, tasks, scheduler } = createHarness();
+
+  registerNode(nodes, {
+    key: "step-1",
+    id: "prepare",
+    execute: (supplied) =>
+      prepareInputs(context, [{ name: "number", evaluate: () => 1 }], supplied),
+  });
+
+  const taskId = scheduler.invoke("prepare", { number: 2, extra: 3 });
+  await assert.rejects(() => scheduler.wait(taskId));
+  assert.equal(tasks.get(taskId).snapshot().status, "failed");
 });

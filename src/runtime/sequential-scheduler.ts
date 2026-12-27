@@ -1,5 +1,8 @@
 import { cloneIsolated, type Context } from "./context.js";
-import type { InputValues } from "./input-output.js";
+import {
+  snapshotInputValues,
+  type InputValues,
+} from "./input-output.js";
 import type { NodeRegistry, RegisteredNode } from "./node-registry.js";
 import type { Task } from "./task.js";
 import type { TaskRegistry } from "./task-registry.js";
@@ -46,7 +49,7 @@ export function createSequentialScheduler(
     },
     invoke(id, supplied) {
       const node = requireNamedNode(nodes, id);
-      const isolatedSupplied = isolateSupplied(supplied);
+      const isolatedSupplied = snapshotInputValues(supplied);
       const task = tasks.create(node.key, "explicit");
       startManagedExecution(context, task, node, isolatedSupplied);
       return task.taskId;
@@ -83,10 +86,6 @@ function requireNamedNode(nodes: NodeRegistry, id: string): RegisteredNode {
     throw new Error(`Unknown node id: ${id}`);
   }
   return node;
-}
-
-function isolateSupplied(supplied: InputValues): InputValues {
-  return cloneIsolated(supplied) as InputValues;
 }
 
 function startManagedExecution(
