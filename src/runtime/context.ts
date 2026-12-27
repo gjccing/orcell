@@ -38,11 +38,13 @@ function snapshotNamespace(source: Map<string, unknown>): Record<string, unknown
 }
 
 function cloneIsolated(value: unknown): unknown {
-  if (containsSharedMemory(value)) {
+  const cloned = structuredClone(value);
+
+  if (containsSharedMemory(cloned)) {
     throw new Error("Context data cannot contain shared memory");
   }
 
-  return structuredClone(value);
+  return cloned;
 }
 
 function containsSharedMemory(
@@ -58,15 +60,15 @@ function containsSharedMemory(
   }
   seen.add(value);
 
-  if (value instanceof SharedArrayBuffer) {
+  if (isSharedArrayBuffer(value) || isWebAssemblyMemory(value)) {
     return true;
   }
 
-  if (ArrayBuffer.isView(value) && value.buffer instanceof SharedArrayBuffer) {
+  if (ArrayBuffer.isView(value) && isSharedArrayBuffer(value.buffer)) {
     return true;
   }
 
-  if (value instanceof Map) {
+  if (isMap(value)) {
     for (const [key, entry] of value) {
       if (containsSharedMemory(key, seen) || containsSharedMemory(entry, seen)) {
         return true;
@@ -75,7 +77,7 @@ function containsSharedMemory(
     return false;
   }
 
-  if (value instanceof Set) {
+  if (isSet(value)) {
     for (const entry of value) {
       if (containsSharedMemory(entry, seen)) {
         return true;
@@ -94,4 +96,29 @@ function containsSharedMemory(
   }
 
   return false;
+}
+
+function isSharedArrayBuffer(value: object): boolean {
+  return (
+    value instanceof SharedArrayBuffer ||
+    Object.prototype.toString.call(value) === "[object SharedArrayBuffer]"
+  );
+}
+
+function isWebAssemblyMemory(value: object): boolean {
+  return Object.prototype.toString.call(value) === "[object WebAssembly.Memory]";
+}
+
+function isMap(value: object): value is Map<unknown, unknown> {
+  return (
+    value instanceof Map ||
+    Object.prototype.toString.call(value) === "[object Map]"
+  );
+}
+
+function isSet(value: object): value is Set<unknown> {
+  return (
+    value instanceof Set ||
+    Object.prototype.toString.call(value) === "[object Set]"
+  );
 }

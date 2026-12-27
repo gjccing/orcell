@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import vm from "node:vm";
 import { createContext } from "../dist/runtime/context.js";
 import {
   createScopeInstance,
@@ -212,4 +213,100 @@ test("isolates workflow instance contexts", () => {
   assert.notEqual(first.context, second.context);
   first.context.setInput("value", 1);
   assert.equal(Object.hasOwn(second.context.snapshot().input, "value"), false);
+});
+
+function assertWriteRejectedWithoutCorrupting(write) {
+  const context = createContext();
+  context.setInput("value", "previous");
+  context.setNodeResult("node", "previous-node");
+
+  assert.throws(() => write(context));
+  assert.equal(context.snapshot().input.value, "previous");
+  assert.equal(context.snapshot().nodes.node, "previous-node");
+}
+
+test("rejects getters that return SharedArrayBuffer", () => {
+  const shared = new SharedArrayBuffer(4);
+  assertWriteRejectedWithoutCorrupting((context) => {
+    context.setInput("value", {
+      get buffer() {
+        return shared;
+      },
+    });
+  });
+});
+
+test("rejects getters that return SharedArrayBuffer-backed views", () => {
+  const shared = new SharedArrayBuffer(4);
+  assertWriteRejectedWithoutCorrupting((context) => {
+    context.setNodeResult("node", {
+      get view() {
+        return new Uint8Array(shared);
+      },
+    });
+  });
+});
+
+test("rejects cross-realm SharedArrayBuffer", () => {
+  const shared = vm.runInNewContext("new SharedArrayBuffer(4)");
+  assertWriteRejectedWithoutCorrupting((context) => {
+    context.setInput("value", shared);
+  });
+});
+
+test("rejects cross-realm maps that contain SharedArrayBuffer", () => {
+  const data = vm.runInNewContext(
+    'new Map([["value", new SharedArrayBuffer(4)]])',
+  );
+  assertWriteRejectedWithoutCorrupting((context) => {
+    context.setNodeResult("node", data);
+  });
+});
+
+test("rejects shared WebAssembly.Memory", () => {
+  const memory = new WebAssembly.Memory({
+    initial: 1,
+    maximum: 1,
+    shared: true,
+  });
+  assertWriteRejectedWithoutCorrupting((context) => {
+    context.setInput("value", memory);
+  });
+});
+
+test("rejects nested shared WebAssembly.Memory", () => {
+  const memory = new WebAssembly.Memory({
+    initial: 1,
+    maximum: 1,
+    shared: true,
+  });
+  assertWriteRejectedWithoutCorrupting((context) => {
+    context.setNodeResult("node", { memory });
+  });
+});
+
+test("rejects SharedArrayBuffer-backed DataView", () => {
+  const view = new DataView(new SharedArrayBuffer(4));
+  assertWriteRejectedWithoutCorrupting((context) => {
+    context.setInput("value", view);
+  });
+});
+
+test("accepts getters that return ordinary cloneable data", () => {
+  const context = createContext();
+  context.setInput("value", {
+    get payload() {
+      return { n: 1 };
+    },
+  });
+  assert.deepEqual(context.snapshot().input.value, { payload: { n: 1 } });
+});
+
+test("still preserves circular references after isolation checks", () => {
+  const context = createContext();
+  const data = { name: "cycle" };
+  data.self = data;
+  context.setNodeResult("node", data);
+  const snapshot = context.snapshot().nodes.node;
+  assert.equal(snapshot.self, snapshot);
 });
