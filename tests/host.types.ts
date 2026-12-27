@@ -1,5 +1,6 @@
 import {
   buildWorkflow,
+  validateWorkflow,
   runWorkflow,
   startWorkflow,
   type RunHandle,
@@ -12,6 +13,9 @@ import {
   type WorkflowEvent,
   type WorkflowRunOptions,
 } from "../src/index.js";
+
+const validation: Promise<void> = validateWorkflow("calculate.xml");
+void validation;
 
 const pendingBuild: Promise<WorkflowArtifact> = buildWorkflow(
   "calculate.xml",

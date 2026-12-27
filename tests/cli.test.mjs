@@ -1,0 +1,158 @@
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+const cli = fileURLToPath(new URL("../bin/orcell.mjs", import.meta.url));
+const file = "test #1.xml";
+
+async function workspace(t, body = "") {
+  const cwd = await mkdtemp(join(tmpdir(), "orcell cli-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  await writeFile(join(cwd, file), `<workflow>${body}</workflow>`);
+  function run(...args) {
+    const result = spawnSync(process.execPath, [cli, ...args], {
+      cwd, encoding: "utf8", timeout: 10000,
+    });
+    assert.ifError(result.error);
+    assert.equal(result.signal, null, result.stderr);
+    return result;
+  }
+  return { cwd, run };
+}
+
+function logPath(stderr) {
+  const line = stderr.match(/^Log: (.+)$/m);
+  assert.ok(line, stderr);
+  return line[1];
+}
+
+test("validate and build do not evaluate steps, expressions or external imports", async t => {
+  const { cwd, run } = await workspace(t, `
+    <step><![CDATA[
+      import { writeFileSync } from "node:fs";
+      writeFileSync("unexpected", "");
+      export default () => 42;
+    ]]></step>
+    <step src="./missing.mjs"/>
+    <output>Promise.reject(new Error("ran"))</output>`);
+  const valid = run("validate", file);
+  assert.equal(valid.status, 0, valid.stderr);
+  assert.deepEqual(await readdir(cwd), [file]);
+  const build = run("build", file);
+  assert.equal(build.status, 0, build.stderr);
+  const path = build.stdout.trim();
+  assert.equal(dirname(dirname(path)), join(cwd, ".workflow"));
+  assert.match(await readFile(path, "utf8"), /export default async function/);
+  assert.deepEqual((await readdir(cwd)).sort(), [".workflow", file]);
+});
+
+test("validate reports malformed XML, structural, expression and inline syntax errors", async t => {
+  const { cwd, run } = await workspace(t);
+  for (const [source, expected] of [
+    ["<workflow>", /./],
+    ["<workflow><step/></workflow>", /:1:\d+.*step/],
+    ["<workflow><output>1 +</output></workflow>", /Invalid expression/],
+    ['<workflow><step id="bad">export default (</step></workflow>', /Step bad/],
+  ]) {
+    await writeFile(join(cwd, file), source);
+    const result = run("validate", file);
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, "");
+    assert.match(result.stderr, expected);
+  }
+  assert.deepEqual(await readdir(cwd), [file]);
+});
+
+test("exec maps positional strings by declaration order and status replays the saved run", async t => {
+  const { run } = await workspace(t, `
+    <input name="first"/><input name="second">"fallback"</input>
+    <output>[input.first, input.second]</output>`);
+  const result = run("exec", file, "42");
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout), ["42", "fallback"]);
+  const path = logPath(result.stderr);
+  const status = run("status", path);
+  assert.equal(status.status, 0, status.stderr);
+  const snapshot = JSON.parse(status.stdout);
+  assert.equal(snapshot.status, "completed");
+  assert.ok(!("output" in snapshot.terminal));
+  assert.deepEqual(JSON.parse(run("status", path, "--run-id", snapshot.runId).stdout), snapshot);
+  assert.equal(run("status", path, "--run-id", "missing").status, 1);
+  const literal = run("exec", file, "--", "--input", "-4");
+  assert.deepEqual(JSON.parse(literal.stdout), ["--input", "-4"]);
+});
+
+test("exec preserves JSON types and only records values on request", async t => {
+  const { run } = await workspace(t, `
+    <input name="__proto__"/><input name="v"/>
+    <output>[input.__proto__, input.v]</output>`);
+  const result = run("exec", file, "--include-values", "--input",
+    '{"__proto__":false,"v":[4,null,{"a":1}]}');
+  assert.equal(result.status, 0, result.stderr);
+  const value = [false, [4, null, { a: 1 }]];
+  assert.deepEqual(JSON.parse(result.stdout), value);
+  const snapshot = JSON.parse(run("status", logPath(result.stderr)).stdout);
+  assert.deepEqual(snapshot.terminal.output, value);
+});
+
+test("usage errors return 2, including unsupported alias and run", async t => {
+  const { run, cwd } = await workspace(t);
+  assert.equal(run("--help").status, 0);
+  for (const args of [
+    [], ["alias", "a", file], ["run", "a"], ["validate", file, "extra"],
+    ["exec", file, "extra"], ["exec", file, "--bad"], ["exec", file, "--input", "{"],
+    ["exec", file, "--input", "[]"], ["exec", file, "a", "--input", "{}"],
+  ]) {
+    const result = run(...args);
+    assert.equal(result.status, 2, result.stderr);
+    assert.match(result.stderr, /Usage: orcell/);
+  }
+  assert.deepEqual(await readdir(cwd), [file]);
+});
+
+test("exec failure exits 1 and leaves a replayable failed run", async t => {
+  const { run } = await workspace(t, `<step>export default () => { throw new Error("broken"); }</step>`);
+  const result = run("exec", file);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /broken/);
+  const snapshot = JSON.parse(run("status", logPath(result.stderr)).stdout);
+  assert.equal(snapshot.status, "failed");
+  assert.equal(snapshot.nodes[0].firstError, "broken");
+});
+
+test("SIGINT waits for cleanup, records cancellation and exits 130", {
+  skip: process.platform === "win32",
+}, async t => {
+  const { cwd, run } = await workspace(t, `<step><![CDATA[
+    import { retain } from "orcell/runtime";
+    import { writeFile } from "node:fs/promises";
+    export default () => {
+      const timer = setInterval(() => {}, 1000);
+      retain(async () => {
+        clearInterval(timer);
+        await writeFile("closed", "ok");
+      });
+      console.log("ready");
+    }
+  ]]></step>`);
+  const child = spawn(process.execPath, [cli, "exec", file], {
+    cwd, timeout: 10000, killSignal: "SIGKILL",
+  });
+  let stderr = "";
+  child.stderr.on("data", chunk => { stderr += chunk; });
+  child.stdout.once("data", () => child.kill("SIGINT"));
+  const code = await new Promise((resolve, reject) => {
+    child.once("error", reject);
+    child.once("close", resolve);
+  });
+  assert.equal(code, 130, stderr);
+  assert.equal(await readFile(join(cwd, "closed"), "utf8"), "ok");
+  const snapshot = JSON.parse(run("status", logPath(stderr)).stdout);
+  assert.equal(snapshot.status, "cancelled");
+  assert.equal(snapshot.console[0].text, "ready");
+  assert.equal(snapshot.resources.at(-1).type, "resource.released");
+});

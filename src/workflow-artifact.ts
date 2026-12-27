@@ -18,15 +18,19 @@ const GENERATED_RUNTIME_URL = new URL("./generated-runtime.js", import.meta.url)
 const MODULE_RESOLUTION_URL = new URL("./module-resolution.js", import.meta.url)
   .href;
 
+export function generateArtifact(workflow: WorkflowNode) {
+  return generateWorkflow(workflow, {
+    runtimeModuleSpecifier: GENERATED_RUNTIME_URL,
+    resolveExternalStepModule,
+  });
+}
+
 export async function buildWorkflowArtifact(
   workflow: WorkflowNode,
   outputDirectory: string,
 ): Promise<WorkflowArtifact> {
   const sourceUrl = toWorkflowSourceUrl(workflow.sourcePath);
-  const generated = generateWorkflow(workflow, {
-    runtimeModuleSpecifier: GENERATED_RUNTIME_URL,
-    resolveExternalStepModule,
-  });
+  const generated = generateArtifact(workflow);
 
   const parentDirectory = resolve(outputDirectory);
   await mkdir(parentDirectory, { recursive: true });

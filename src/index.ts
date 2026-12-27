@@ -1,13 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { RunStateProjector, type RunSnapshot } from "./events.js";
-import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { transformWorkflow } from "./model-transform.js";
-import type { StructureIssue } from "./structure-validate.js";
+import { loadWorkflow } from "./workflow-source.js";
 import { snapshotInputValues, type InputValues } from "./runtime/input-output.js";
 import { runWithoutRuntimeContext } from "./runtime/runtime-binding.js";
-import { parseXml, XmlParseError } from "./xml-parse.js";
+import { XmlParseError } from "./xml-parse.js";
 import {
   buildWorkflowArtifact,
   type WorkflowArtifact,
@@ -20,6 +18,7 @@ import {
   type RunMonitor,
 } from "./runtime/observability.js";
 
+export { validateWorkflow, WorkflowStructureError } from "./workflow-source.js";
 export type { WorkflowEvent } from "./runtime/observability.js";
 export type { InputValues };
 export type { WorkflowArtifact };
@@ -29,31 +28,11 @@ export type WorkflowRunOptions = ObservationOptions & {
   signal?: AbortSignal;
 };
 
-export class WorkflowStructureError extends Error {
-  readonly sourcePath: string;
-  readonly issues: readonly StructureIssue[];
-
-  constructor(sourcePath: string, issues: readonly StructureIssue[]) {
-    super(`Workflow structure validation failed: ${sourcePath}`);
-    this.name = "WorkflowStructureError";
-    this.sourcePath = sourcePath;
-    this.issues = issues;
-  }
-}
-
 export async function buildWorkflow(
   sourcePath: string,
   outputDirectory: string,
 ): Promise<WorkflowArtifact> {
-  const absoluteSourcePath = resolve(sourcePath);
-  const xml = await readFile(absoluteSourcePath, "utf8");
-  const document = parseXml(xml);
-  const transformed = transformWorkflow(document, absoluteSourcePath);
-  if (!transformed.ok) {
-    throw new WorkflowStructureError(absoluteSourcePath, transformed.issues);
-  }
-
-  return buildWorkflowArtifact(transformed.model, outputDirectory);
+  return buildWorkflowArtifact(await loadWorkflow(sourcePath), outputDirectory);
 }
 
 export type RunHandle = {

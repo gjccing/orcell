@@ -1,0 +1,118 @@
+import { resolve } from "node:path";
+import { parseArgs } from "node:util";
+import { replayRunEvents } from "./events.js";
+import {
+  buildWorkflow,
+  CancellationError,
+  startWorkflow,
+  validateWorkflow,
+  WorkflowStructureError,
+  XmlParseError,
+  type InputValues,
+} from "./index.js";
+import { buildWorkflowArtifact } from "./workflow-artifact.js";
+import { loadWorkflow } from "./workflow-source.js";
+
+const usage = `Usage: orcell validate <workflow.xml>
+       orcell build <workflow.xml>
+       orcell exec <workflow.xml> [--include-values] [--input <json-object> | args...]
+       orcell status <log-file> [--run-id <id>]`;
+
+class UsageError extends Error {}
+
+function print(value: unknown): void {
+  if (value === undefined) return;
+  const text = typeof value === "string" ? value : JSON.stringify(value, null, 2);
+  process.stdout.write(text + "\n");
+}
+
+function parseInputs(json: string | undefined, args: string[], names: string[]): InputValues {
+  if (json === undefined) {
+    if (args.length > names.length) throw new UsageError("Too many positional inputs");
+    return Object.fromEntries(args.map((value, i) => [names[i], value]));
+  }
+  if (args.length) throw new UsageError("Cannot combine --input and positional inputs");
+  let value: unknown;
+  try {
+    value = JSON.parse(json);
+  } catch {
+    throw new UsageError("--input expects valid JSON");
+  }
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new UsageError("--input expects a JSON object");
+  }
+  return value as InputValues;
+}
+
+async function exec(path: string, args: string[]): Promise<void> {
+  const { values, positionals } = parseArgs({
+    args, allowPositionals: true,
+    options: {
+      input: { type: "string", multiple: true },
+      "include-values": { type: "boolean" },
+    },
+  });
+  if (values.input && values.input.length > 1) throw new UsageError("Repeated --input");
+  const workflow = await loadWorkflow(path);
+  const input = parseInputs(values.input?.[0], positionals, workflow.inputs.map(i => i.name));
+  const artifact = await buildWorkflowArtifact(workflow, ".workflow");
+  const handle = startWorkflow(artifact.entryPath, input, {
+    captureConsole: true,
+    includeValues: values["include-values"],
+  });
+  const cancel = (signal: NodeJS.Signals) => handle.abort(signal);
+  process.once("SIGINT", cancel);
+  process.once("SIGTERM", cancel);
+  try {
+    console.error(`Log: ${handle.logPath}`);
+    print(await handle.result);
+  } finally {
+    process.off("SIGINT", cancel);
+    process.off("SIGTERM", cancel);
+  }
+}
+
+async function main([command, file, ...args]: string[]) {
+  if (command === "--help" || command === "-h") return print(usage);
+  if (!file) throw new UsageError();
+  switch (command) {
+    case "validate":
+      if (args.length) throw new UsageError();
+      await validateWorkflow(file);
+      return print(`Valid workflow: ${resolve(file)}`);
+    case "build":
+      if (args.length) throw new UsageError();
+      return print((await buildWorkflow(file, ".workflow")).entryPath);
+    case "exec":
+      return exec(file, args);
+    case "status": {
+      const { values } = parseArgs({ args, options: { "run-id": { type: "string" } } });
+      return print(await replayRunEvents(file, { runId: values["run-id"] }));
+    }
+    default:
+      throw new UsageError(`Unknown command: ${command}`);
+  }
+}
+
+try {
+  await main(process.argv.slice(2));
+} catch (error) {
+  if (error instanceof UsageError ||
+      (error instanceof TypeError && "code" in error && String(error.code).startsWith("ERR_PARSE_ARGS_"))) {
+    if (error.message) console.error(error.message);
+    console.error(usage);
+    process.exitCode = 2;
+  } else {
+    if (error instanceof WorkflowStructureError) {
+      for (const { message, location } of error.issues) {
+        const at = location ? `:${location.line}:${location.column}` : "";
+        console.error(`${error.sourcePath}${at}: ${message}`);
+      }
+    } else if (error instanceof XmlParseError && error.location) {
+      console.error(`${process.argv[3]}:${error.location.line}:${error.location.column}: ${error.message}`);
+    } else {
+      console.error(error instanceof Error ? error.message : String(error));
+    }
+    process.exitCode = error instanceof CancellationError ? 130 : 1;
+  }
+}

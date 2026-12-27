@@ -1,13 +1,13 @@
 # Orcell
 
-Orcell compiles a core XML workflow into executable JavaScript and runs it on a shared runtime. The MVP is a local Node.js library for building and executing workflows.
+Orcell compiles a core XML workflow into executable JavaScript and runs it on a shared runtime. Use the CLI or import the Node.js library.
 
 ## Requirements
 
 - Node.js 22.15.0+
 - pnpm
 
-## Commands
+## Local setup
 
 ```bash
 pnpm install
@@ -15,6 +15,31 @@ pnpm run typecheck
 pnpm run build
 pnpm test
 ```
+
+## CLI
+
+After building, run `npm link` once from the repository root to use `orcell` on your PATH. Alternatively, use `pnpm orcell` from this repository without a global link. Rebuild after pulling source changes.
+
+```bash
+orcell validate examples/sequential/workflow.xml
+orcell build examples/sequential/workflow.xml
+orcell exec examples/sequential/workflow.xml --input '{"number":4}'
+# Inspect the newest local run. You can also pass the path printed by exec.
+orcell status "$(ls -t .workflow/*.jsonl | head -n 1)"
+```
+
+| Command | Behavior |
+| --- | --- |
+| `validate <workflow.xml>` | Validate XML, structure, expressions and inline JavaScript syntax in memory. The library exposes `validateWorkflow(path)`. Imports and default export types are checked at execution time. |
+| `build <workflow.xml>` | Write a fresh artifact under `.workflow/` and print its absolute entry path. |
+| `exec <workflow.xml> [args...]` | Build and execute. Supply strings in workflow input order, or pass a single `--input` JSON object for named and typed values. Omitted inputs use their declared defaults. |
+| `status <log-file> [--run-id <id>]` | Replay a JSONL file and print the snapshot as JSON. Select a run when the file contains several. |
+
+For example, `orcell exec examples/parallel/workflow.xml 2 3` supplies strings. Use `--input '{"left":2,"right":3}'` for numbers. Put `--` before positional strings that begin with a dash.
+
+`exec` prints the result to stdout and the absolute JSONL path to stderr. Node console output remains visible and is recorded in the log. The optional `--include-values` flag also logs input and output snapshots. Treat logs as sensitive. Each execution leaves its artifact and log under the current working directory's `.workflow/`.
+
+Exit codes are 0 for success, 1 for errors, 2 for invalid usage and 130 for cooperative cancellation. SIGINT and SIGTERM request cancellation and allow cleanup to finish.
 
 ## Core XML
 
@@ -186,6 +211,5 @@ The MVP does not include:
 - Macro
 - Environment Management
 - Dependency Management
-- CLI
 - Distributed Execution
 - Self-hosting

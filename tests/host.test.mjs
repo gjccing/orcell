@@ -811,6 +811,7 @@ test("keeps the package public export boundary", async () => {
     "buildWorkflow",
     "runWorkflow",
     "startWorkflow",
+    "validateWorkflow",
   ]);
 
   const runtime = await import("orcell/runtime");

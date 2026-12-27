@@ -4,6 +4,7 @@
   "private": true,
   "description": "Orcell",
   "type": "module",
+  "bin": { "orcell": "./bin/orcell.mjs" },
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -19,6 +20,7 @@
     }
   },
   "scripts": {
+    "orcell": "node bin/orcell.mjs",
     "build": "node --input-type=module -e \"import { rmSync } from 'node:fs'; rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.json",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.types.json",
     "test": "pnpm run build && node --test tests/*.test.mjs"
