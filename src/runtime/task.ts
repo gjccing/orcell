@@ -1,3 +1,4 @@
+import type { Trace } from "./observability.js";
 import { randomUUID } from "node:crypto";
 import { toCancellationError, type CancellationError } from "./cancellation.js";
 import { cloneIsolated } from "./context.js";
@@ -63,8 +64,10 @@ export function createTask(
   node: RegisteredNode,
   mode: TaskMode,
   onTerminal?: () => void,
+  trace?: Trace,
 ): Task {
   const identity = createIdentity(ownerInstanceId, node, mode);
+  const observation = trace?.task(identity);
   const controller = new AbortController();
   let status: TaskStatus = "pending";
   let result: unknown;
@@ -80,10 +83,9 @@ export function createTask(
   }
 
   function settle(): void {
-    settleWaiters(
-      waiters,
-      createOutcome(status, result, error, cancellation),
-    );
+    const outcome = createOutcome(status, result, error, cancellation);
+    settleWaiters(waiters, outcome);
+    observation?.settle(outcome);
     onTerminal?.();
   }
 
@@ -100,6 +102,7 @@ export function createTask(
       assertNotIsolating("start");
       assertStatus(status, "pending", "start");
       status = "running";
+      observation?.start();
     },
     complete(nextResult) {
       assertNotIsolating("complete");

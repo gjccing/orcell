@@ -1,3 +1,4 @@
+import type { Trace } from "./observability.js";
 import type { NodeRegistry } from "./node-registry.js";
 import { createTask, type Task, type TaskMode } from "./task.js";
 
@@ -14,6 +15,7 @@ export type TaskRegistry = {
 export function createTaskRegistry(
   ownerInstanceId: string,
   nodes: NodeRegistry,
+  trace?: Trace,
 ): TaskRegistry {
   const active = new Set<Task>();
   let failure: { readonly reason: unknown } | undefined;
@@ -46,7 +48,7 @@ export function createTaskRegistry(
           }
         }
         notify();
-      });
+      }, trace);
       active.add(task);
       tasksById.set(task.taskId, task);
       notify();

@@ -1,3 +1,4 @@
+import type { Trace } from "./observability.js";
 import { randomUUID } from "node:crypto";
 import { createContext, type Context } from "./context.js";
 import {
@@ -19,6 +20,7 @@ export type WorkflowInstance = {
   readonly kind: "workflow";
   readonly instanceId: string;
   readonly sourcePath: string;
+  readonly trace?: Trace;
   readonly context: Context;
   readonly registry: NodeRegistry;
   readonly tasks: TaskRegistry;
@@ -32,6 +34,7 @@ export type ScopeInstance = {
   readonly instanceId: string;
   readonly nodeId?: string;
   readonly parent: ContainerInstance;
+  readonly trace?: Trace;
   readonly context: Context;
   readonly registry: NodeRegistry;
   readonly tasks: TaskRegistry;
@@ -42,11 +45,11 @@ export type ScopeInstance = {
 
 export type ContainerInstance = WorkflowInstance | ScopeInstance;
 
-export function createWorkflowInstance(sourcePath: string): WorkflowInstance {
+export function createWorkflowInstance(sourcePath: string, trace?: Trace): WorkflowInstance {
   const instanceId = randomUUID();
   const registry = createNodeRegistry();
   const context = createContext();
-  const tasks = createTaskRegistry(instanceId, registry);
+  const tasks = createTaskRegistry(instanceId, registry, trace);
   const resources = createResourceRegistry();
   let lifecycle: ContainerLifecycle;
   const scheduler = createSequentialScheduler(
@@ -62,8 +65,10 @@ export function createWorkflowInstance(sourcePath: string): WorkflowInstance {
   );
   lifecycle = createContainerLifecycle(scheduler, tasks, resources);
 
+  trace?.attach(lifecycle);
   return {
     kind: "workflow",
+    ...(trace && { trace }),
     instanceId,
     sourcePath,
     context,
@@ -79,10 +84,11 @@ export function createScopeInstance(
   parent: ContainerInstance,
   nodeId?: string,
 ): ScopeInstance {
+  const trace = parent.trace;
   const instanceId = randomUUID();
   const registry = createNodeRegistry();
   const context = createContext();
-  const tasks = createTaskRegistry(instanceId, registry);
+  const tasks = createTaskRegistry(instanceId, registry, trace);
   const resources = createResourceRegistry();
   let lifecycle: ContainerLifecycle;
   const scheduler = createSequentialScheduler(
@@ -98,24 +104,11 @@ export function createScopeInstance(
   );
   lifecycle = createContainerLifecycle(scheduler, tasks, resources);
 
-  if (nodeId === undefined) {
-    return {
-      kind: "scope",
-      instanceId,
-      parent,
-      context,
-      registry,
-      tasks,
-      scheduler,
-      resources,
-      lifecycle,
-    };
-  }
-
   return {
     kind: "scope",
     instanceId,
-    nodeId,
+    ...(nodeId !== undefined && { nodeId }),
+    ...(trace && { trace }),
     parent,
     context,
     registry,

@@ -6,6 +6,7 @@ import {
   CancellationError,
   type InputValues,
   type WorkflowArtifact,
+  type WorkflowEvent,
   type WorkflowRunOptions,
 } from "../src/index.js";
 
@@ -58,3 +59,20 @@ runWorkflow();
 // @ts-expect-error WorkflowRunOptions.signal must be an AbortSignal
 const invalidOptions: WorkflowRunOptions = { signal: "stop" };
 void invalidOptions;
+
+const observed: WorkflowRunOptions = {
+  includeValues: true,
+  logPath: "workflow.jsonl",
+  onEvent(event: WorkflowEvent) {
+    if (event.type === "task.started") {
+      const id: string = event.taskId;
+      void id;
+    }
+    // @ts-expect-error event metadata is readonly
+    event.sequence = 2;
+  },
+  onLogError(error: unknown) {
+    void error;
+  },
+};
+void observed;

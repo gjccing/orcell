@@ -62,6 +62,29 @@ You can move the complete artifact directory and pass the new entry path to `run
 
 Run only trusted workflows. Expressions and steps run as JavaScript with the host process’s permissions. Context cloning isolates data between containers and leaves process globals and cached ESM module state shared.
 
+## Execution logs
+
+Pass either or both options to the host. Rebuild older artifacts to enable task events.
+
+```js
+await runWorkflow(artifact.entryPath, { number: 4 }, {
+  logPath: "./events.jsonl",
+  onEvent(event) {
+    console.log(event.runId, event.sequence, event.type, event.nodeId);
+  },
+  onLogError(error) {
+    console.error("Logging failed", error);
+  },
+});
+```
+
+- Logging is off by default. Each run has a unique `runId`, increasing `sequence`, UTC `timestamp` and absolute `entryPath`. The host exports the TypeScript type `WorkflowEvent`.
+- Workflow and task events use `started`, `completed`, `failed` and `cancelled` suffixes. Terminal events include elapsed milliseconds when execution started. A pending task can be cancelled before it starts.
+- Match steps and scopes by `taskId`. Task events identify the owning container, node key, optional XML ID, node kind, scheduling mode and, when available, the parent task. Repeated calls to the same node get distinct task IDs.
+- Set `includeValues: true` to receive `workflow.input` and `task.input` after binding and `output` on success. These are isolated snapshots. Failure messages may contain sensitive data even with values disabled. Step console output stays on stdout/stderr.
+- The host appends one JSON object per line and waits for file closure before settling. Create the parent directory first. Standard JSON conversions apply. If encoding throws (for example, cycles or BigInt), the line retains metadata with `valuesOmitted: true`.
+- Subscribers run outside the task binding. Delivery starts in sequence order. The host does not await promises returned by subscribers. Logging errors go to `onLogError` or a Node warning and leave the workflow outcome unchanged.
+
 ## Runtime primitives
 
 Steps import the seven public runtime primitives from `orcell/runtime`:
