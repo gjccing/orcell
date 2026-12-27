@@ -31,6 +31,50 @@ const bound: (value: number) => string = bindRuntimeCallback((value: number) =>
   String(value),
 );
 
+type Receiver = {
+  prefix: string;
+};
+
+type OtherReceiver = {
+  other: true;
+};
+
+function readWithThis(this: Receiver, value: number): string {
+  return `${this.prefix}:${value}`;
+}
+
+async function readAsyncWithThis(
+  this: Receiver,
+  value: number,
+): Promise<string> {
+  return `${this.prefix}:${value}`;
+}
+
+const receiver: Receiver = { prefix: "ok" };
+const boundWithThis: (this: Receiver, value: number) => string =
+  bindRuntimeCallback(readWithThis);
+const boundThisResult: string = boundWithThis.call(receiver, 7);
+
+const boundAsyncWithThis: (this: Receiver, value: number) => Promise<string> =
+  bindRuntimeCallback(readAsyncWithThis);
+const boundAsyncThisResult: Promise<string> = boundAsyncWithThis.call(
+  receiver,
+  7,
+);
+
+const boundSync: (left: number, right: string) => boolean = bindRuntimeCallback(
+  (left: number, right: string) => left > 0 && right.length > 0,
+);
+const boundSyncResult: boolean = boundSync(1, "ok");
+
+const boundAsync: (value: number) => Promise<string> = bindRuntimeCallback(
+  async (value: number) => String(value),
+);
+const boundAsyncResult: Promise<string> = boundAsync(1);
+
+const boundNoThis: () => number = bindRuntimeCallback(() => 1);
+const boundNoThisResult: number = boundNoThis();
+
 const step: StepFunction = (input: InputValues) => input;
 const stepResult: unknown | Promise<unknown> = step({});
 
@@ -39,7 +83,32 @@ void required;
 void syncResult;
 void asyncResult;
 void bound;
+void boundThisResult;
+void boundAsyncThisResult;
+void boundSyncResult;
+void boundAsyncResult;
+void boundNoThisResult;
 void stepResult;
+
+// @ts-expect-error bound callback this type is Receiver
+boundWithThis.call({ other: true } satisfies OtherReceiver, 7);
+
+// @ts-expect-error bound callback this type is Receiver
+boundAsyncWithThis.call({ other: true } satisfies OtherReceiver, 7);
+
+// @ts-expect-error bound callback argument type is number
+boundWithThis.call(receiver, "7");
+
+// @ts-expect-error bound callback return type is string
+const wrongThisReturn: number = boundWithThis.call(receiver, 7);
+void wrongThisReturn;
+
+// @ts-expect-error bound callback argument type is number
+boundSync("1", "ok");
+
+// @ts-expect-error bound callback return type is boolean
+const wrongSyncReturn: string = boundSync(1, "ok");
+void wrongSyncReturn;
 
 // @ts-expect-error StepFunction still accepts only InputValues
 step({}, new AbortController().signal);

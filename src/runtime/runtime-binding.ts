@@ -40,11 +40,11 @@ export function requireRuntimeContext(): RuntimeContext {
   return binding;
 }
 
-export function bindRuntimeCallback<TArgs extends unknown[], TResult>(
-  callback: (this: unknown, ...args: TArgs) => TResult,
-): (this: unknown, ...args: TArgs) => TResult {
+export function bindRuntimeCallback<TThis, TArgs extends unknown[], TResult>(
+  callback: (this: TThis, ...args: TArgs) => TResult,
+): (this: TThis, ...args: TArgs) => TResult {
   const binding = storage.getStore();
-  return function (this: unknown, ...args: TArgs): TResult {
+  return function (this: TThis, ...args: TArgs): TResult {
     if (binding === undefined) {
       return storage.exit(() => callback.apply(this, args));
     }
