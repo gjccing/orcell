@@ -27,6 +27,7 @@
     "typescript": "^5.9.2"
   },
   "dependencies": {
-    "@xmldom/xmldom": "^0.9.12"
+    "@xmldom/xmldom": "^0.9.12",
+    "acorn": "^8.19.2"
   }
 }

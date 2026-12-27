@@ -23,6 +23,7 @@
     "tests/runtime-binding.types.ts",
     "tests/runtime-control.types.ts",
     "tests/runtime-resource.types.ts",
-    "tests/function-module-generator.types.ts"
+    "tests/function-module-generator.types.ts",
+    "tests/expression-generator.types.ts"
   ]
 }
