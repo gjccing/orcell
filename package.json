@@ -20,7 +20,7 @@
     "test": "pnpm run build && node --test tests/*.test.mjs"
   },
   "engines": {
-    "node": ">=22"
+    "node": ">=22.15.0"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

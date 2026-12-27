@@ -2,7 +2,7 @@
 
 ## Requirements
 
-- Node.js 22+
+- Node.js 22.15.0+
 - pnpm
 
 ## Commands
