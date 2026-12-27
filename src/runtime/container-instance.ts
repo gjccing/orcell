@@ -1,5 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { createContext, type Context } from "./context.js";
+import {
+  createContainerLifecycle,
+  type ContainerLifecycle,
+} from "./container-lifecycle.js";
 import { createNodeRegistry, type NodeRegistry } from "./node-registry.js";
 import {
   createSequentialScheduler,
@@ -15,6 +19,7 @@ export type WorkflowInstance = {
   readonly registry: NodeRegistry;
   readonly tasks: TaskRegistry;
   readonly scheduler: SequentialScheduler;
+  readonly lifecycle: ContainerLifecycle;
 };
 
 export type ScopeInstance = {
@@ -26,6 +31,7 @@ export type ScopeInstance = {
   readonly registry: NodeRegistry;
   readonly tasks: TaskRegistry;
   readonly scheduler: SequentialScheduler;
+  readonly lifecycle: ContainerLifecycle;
 };
 
 export type ContainerInstance = WorkflowInstance | ScopeInstance;
@@ -35,6 +41,7 @@ export function createWorkflowInstance(sourcePath: string): WorkflowInstance {
   const registry = createNodeRegistry();
   const context = createContext();
   const tasks = createTaskRegistry(instanceId, registry);
+  const scheduler = createSequentialScheduler(context, registry, tasks);
 
   return {
     kind: "workflow",
@@ -43,7 +50,8 @@ export function createWorkflowInstance(sourcePath: string): WorkflowInstance {
     context,
     registry,
     tasks,
-    scheduler: createSequentialScheduler(context, registry, tasks),
+    scheduler,
+    lifecycle: createContainerLifecycle(scheduler, tasks),
   };
 }
 
@@ -56,6 +64,7 @@ export function createScopeInstance(
   const context = createContext();
   const tasks = createTaskRegistry(instanceId, registry);
   const scheduler = createSequentialScheduler(context, registry, tasks);
+  const lifecycle = createContainerLifecycle(scheduler, tasks);
 
   if (nodeId === undefined) {
     return {
@@ -66,6 +75,7 @@ export function createScopeInstance(
       registry,
       tasks,
       scheduler,
+      lifecycle,
     };
   }
 
@@ -78,5 +88,6 @@ export function createScopeInstance(
     registry,
     tasks,
     scheduler,
+    lifecycle,
   };
 }

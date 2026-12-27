@@ -1372,3 +1372,67 @@ test("lets prepareInputs reject unknown inputs after invoke snapshots them", asy
   await assert.rejects(() => scheduler.wait(taskId));
   assert.equal(tasks.get(taskId).snapshot().status, "failed");
 });
+
+test("rejects invoke after admission is closed", () => {
+  const { nodes, tasks, scheduler } = createHarness();
+  registerNode(nodes, {
+    key: "step-1",
+    id: "prepare",
+    execute: () => 1,
+  });
+
+  scheduler.closeAdmission();
+  assert.throws(() => scheduler.invoke("prepare", {}));
+  assert.equal(tasks.list().length, 0);
+});
+
+test("does not start an unstarted default schedule after admission is closed", async () => {
+  const { nodes, tasks, scheduler } = createHarness();
+  let called = false;
+
+  registerNode(nodes, {
+    key: "step-1",
+    id: "prepare",
+    execute: () => {
+      called = true;
+      return 1;
+    },
+  });
+
+  scheduler.closeAdmission();
+  await scheduler.run();
+  assert.equal(called, false);
+  assert.equal(tasks.list().length, 0);
+});
+
+test("clears pending default nodes when admission is closed", async () => {
+  const { nodes, tasks, scheduler } = createHarness();
+  const gate = createDeferred();
+  let secondCalled = false;
+
+  registerNode(nodes, {
+    key: "step-1",
+    id: "first",
+    execute: async () => {
+      await gate.promise;
+      return 1;
+    },
+  });
+  registerNode(nodes, {
+    key: "step-2",
+    id: "second",
+    execute: () => {
+      secondCalled = true;
+      return 2;
+    },
+  });
+
+  const running = scheduler.run();
+  await Promise.resolve();
+  scheduler.closeAdmission();
+  gate.resolve();
+  await running;
+
+  assert.equal(secondCalled, false);
+  assert.equal(tasks.list().length, 1);
+});

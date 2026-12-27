@@ -16,6 +16,7 @@
     "tests/node-registry.types.ts",
     "tests/task.types.ts",
     "tests/task-registry.types.ts",
-    "tests/sequential-scheduler.types.ts"
+    "tests/sequential-scheduler.types.ts",
+    "tests/container-lifecycle.types.ts"
   ]
 }

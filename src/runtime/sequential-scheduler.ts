@@ -12,6 +12,7 @@ export type SequentialScheduler = {
   invoke(id: string, supplied: InputValues): string;
   wait(taskId: string): Promise<unknown>;
   unschedule(id: string): boolean;
+  closeAdmission(): void;
 };
 
 export function createSequentialScheduler(
@@ -20,7 +21,14 @@ export function createSequentialScheduler(
   tasks: TaskRegistry,
 ): SequentialScheduler {
   let started = false;
+  let admissionClosed = false;
   let pendingDefault: Set<string> | undefined;
+
+  function assertAdmissionOpen(): void {
+    if (admissionClosed) {
+      throw new Error("Cannot invoke a node after admission is closed");
+    }
+  }
 
   return {
     async run() {
@@ -31,10 +39,13 @@ export function createSequentialScheduler(
 
       const schedule = nodes.list();
       pendingDefault = new Set(schedule.map((node) => node.key));
+      if (admissionClosed) {
+        pendingDefault.clear();
+      }
 
       try {
         for (const node of schedule) {
-          if (!pendingDefault.has(node.key)) {
+          if (admissionClosed || !pendingDefault.has(node.key)) {
             continue;
           }
           pendingDefault.delete(node.key);
@@ -48,8 +59,10 @@ export function createSequentialScheduler(
       }
     },
     invoke(id, supplied) {
+      assertAdmissionOpen();
       const node = requireNamedNode(nodes, id);
       const isolatedSupplied = snapshotInputValues(supplied);
+      assertAdmissionOpen();
       const task = tasks.create(node.key, "explicit");
       startManagedExecution(context, task, node, isolatedSupplied);
       return task.taskId;
@@ -76,6 +89,10 @@ export function createSequentialScheduler(
       }
       pendingDefault.delete(node.key);
       return true;
+    },
+    closeAdmission() {
+      admissionClosed = true;
+      pendingDefault?.clear();
     },
   };
 }

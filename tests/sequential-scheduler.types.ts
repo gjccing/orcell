@@ -25,6 +25,7 @@ const supplied: InputValues = {};
 const taskId: string = scheduler.invoke("prepare", supplied);
 const waited: Promise<unknown> = scheduler.wait(taskId);
 const removed: boolean = scheduler.unschedule("prepare");
+const closed: void = scheduler.closeAdmission();
 
 const workflow = createWorkflowInstance("main.xml");
 const scope = createScopeInstance(workflow, "process");
@@ -34,6 +35,7 @@ const scopeScheduler: SequentialScheduler = scope.scheduler;
 void running;
 void waited;
 void removed;
+void closed;
 void workflowScheduler;
 void scopeScheduler;
 
