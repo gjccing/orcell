@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { WorkflowNode } from "./core-model.js";
@@ -45,25 +45,12 @@ export async function buildWorkflowArtifact(
       const filePath = resolve(directory, ...module.filePath.split("/"));
       await mkdir(dirname(filePath), { recursive: true });
       await writeFile(filePath, module.source);
-      inlinePaths.push(filePath);
+      inlinePaths.push(module.filePath);
     }
-
-    const moduleUrls = [
-      ...(await generatedModuleUrls(entryPath, directory)),
-      ...(
-        await Promise.all(
-          inlinePaths.map((filePath) => generatedModuleUrls(filePath)),
-        )
-      ).flat(),
-    ];
 
     await writeFile(
       entryPath,
-      attachArtifactRegistration(
-        generated.entrySource,
-        sourceUrl,
-        moduleUrls,
-      ),
+      attachArtifactRegistration(generated.entrySource, sourceUrl, inlinePaths),
     );
 
     return {
@@ -93,37 +80,16 @@ function toWorkflowSourceUrl(sourcePath: string): string {
   return pathToFileURL(resolve(sourcePath)).href;
 }
 
-async function generatedModuleUrls(
-  filePath: string,
-  directory?: string,
-): Promise<string[]> {
-  const urls = new Set<string>([pathToFileURL(filePath).href]);
-  try {
-    urls.add(pathToFileURL(await realpath(filePath)).href);
-  } catch {
-    if (directory !== undefined) {
-      urls.add(
-        pathToFileURL(join(await realpath(directory), ENTRY_FILENAME)).href,
-      );
-    }
-  }
-  return [...urls];
-}
-
 function attachArtifactRegistration(
   entrySource: string,
   sourceUrl: string,
-  moduleUrls: readonly string[],
+  inlinePaths: readonly string[],
 ): string {
-  const importEnd = entrySource.indexOf(";\n");
-  if (importEnd === -1) {
-    throw new Error("Generated entry module is missing its runtime import");
-  }
-
-  const registrationImport = `import { registerGeneratedModules } from ${JSON.stringify(MODULE_RESOLUTION_URL)};\n`;
-  const registrationCall = `registerGeneratedModules(${JSON.stringify(sourceUrl)}, ${JSON.stringify(moduleUrls)});\n`;
-  const head = entrySource.slice(0, importEnd + 2);
-  const tail = entrySource.slice(importEnd + 2);
-
-  return `${registrationImport}${head}\n${registrationCall}${tail}`;
+  // Derive the same URLs as the generated module declarations at load time.
+  return `import { registerGeneratedModules } from ${JSON.stringify(MODULE_RESOLUTION_URL)};
+registerGeneratedModules(${JSON.stringify(sourceUrl)}, [
+  import.meta.url,
+  ...${JSON.stringify(inlinePaths)}.map(path => new URL(path, import.meta.url).href),
+]);
+${entrySource}`;
 }

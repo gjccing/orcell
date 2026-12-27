@@ -1,9 +1,12 @@
 import { test } from "node:test";
+import { syncBuiltinESMExports } from "node:module";
+import fs from "node:fs/promises";
 import assert from "node:assert/strict";
 import {
   mkdir,
   mkdtemp,
   readdir,
+  rename,
   readFile,
   realpath,
   rm,
@@ -11,7 +14,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { buildWorkflowArtifact } from "../dist/workflow-artifact.js";
 
@@ -120,39 +123,6 @@ async function listRelativeFiles(directory, prefix = "") {
     files.push(relativePath);
   }
   return files.sort();
-}
-
-async function createParentWhereEntryWriteFails(root) {
-  let parent = root;
-  let index = 0;
-  while (index < 5000) {
-    const next = join(parent, `p${index}`);
-    try {
-      await mkdir(next);
-    } catch {
-      break;
-    }
-
-    parent = next;
-    index += 1;
-
-    let probeDirectory;
-    try {
-      probeDirectory = await mkdtemp(join(parent, "artifact-"));
-    } catch {
-      continue;
-    }
-
-    try {
-      await writeFile(join(probeDirectory, "workflow.gen.mjs"), "export default 1;\n");
-      await rm(probeDirectory, { recursive: true, force: true });
-    } catch {
-      await rm(probeDirectory, { recursive: true, force: true });
-      return parent;
-    }
-  }
-
-  throw new Error("Unable to create a parent path that fails artifact entry writes");
 }
 
 test("creates an independent artifact directory with the complete file layout", async () => {
@@ -299,7 +269,7 @@ test("does not reuse the native ESM cache of a previous artifact", async () => {
   });
 });
 
-test("cleans up a partial artifact when the build fails", async () => {
+test("cleans up a partial artifact when the build fails", async (t) => {
   await withWorkspace(async ({ sourceDirectory, outputDirectory }) => {
     const sourcePath = join(sourceDirectory, "failure.xml");
     await writeFile(sourcePath, "<workflow></workflow>\n");
@@ -308,17 +278,33 @@ test("cleans up a partial artifact when the build fails", async () => {
     const keepDirectory = join(outputDirectory, "keep-artifact");
     await mkdir(keepDirectory);
 
-    const failingParent = await createParentWhereEntryWriteFails(outputDirectory);
-    await assert.rejects(() =>
-      buildWorkflowArtifact(
-        workflowNode(sourcePath, [
-          inlineStep("prepare", "export default function () { return 1; }"),
-        ]),
-        failingParent,
-      ),
-    );
+    // Fail the final write deterministically, independent of OS path limits.
+    const original = fs.writeFile;
+    const failure = new Error("entry write failed");
+    const writer = t.mock.method(fs, "writeFile", async (path, ...args) => {
+      if (basename(path) === "workflow.gen.mjs") {
+        await stat(join(dirname(path), "nodes/0.mjs"));
+        throw failure;
+      }
+      return original(path, ...args);
+    });
+    syncBuiltinESMExports();
+    try {
+      await assert.rejects(
+        buildWorkflowArtifact(
+          workflowNode(sourcePath, [
+            inlineStep("prepare", "export default function () { return 1; }"),
+          ]),
+          outputDirectory,
+        ),
+        (error) => error === failure,
+      );
+    } finally {
+      writer.mock.restore();
+      syncBuiltinESMExports();
+    }
 
-    const leftovers = (await readdir(failingParent)).filter((name) =>
+    const leftovers = (await readdir(outputDirectory)).filter((name) =>
       name.startsWith("artifact-"),
     );
     assert.deepEqual(leftovers, []);
@@ -1082,5 +1068,29 @@ test("supports explicit file URLs and absolute external file paths", async () =>
       outputDirectory,
     );
     assert.equal(await (await loadArtifact(fileUrlArtifact))(), 93);
+  });
+});
+
+test("resolves inline and entry imports after moving the artifact directory", async () => {
+  await withWorkspace(async ({ sourceDirectory, outputDirectory }) => {
+    await writeSourceFile(sourceDirectory, "value.mjs", "export const value = 21;");
+    const artifact = await buildWorkflowArtifact(
+      workflowNode(
+        join(sourceDirectory, "workflow.xml"),
+        [inlineStep("read", `
+          import { value } from "./value.mjs";
+          import { getSignal } from "orcell/runtime";
+          export default () => getSignal().aborted ? 0 : value;
+        `)],
+        [],
+        [output('nodes.read + (await import("./value.mjs")).value')],
+      ),
+      outputDirectory,
+    );
+    const moved = join(outputDirectory, "moved #1");
+    await rename(artifact.directory, moved);
+    const entry = pathToFileURL(join(moved, "workflow.gen.mjs"));
+    const { default: run } = await import(entry.href);
+    assert.equal(await run({}), 42);
   });
 });
