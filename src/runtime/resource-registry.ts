@@ -30,14 +30,16 @@ type ResourceState = "active" | "releasing" | "released" | "failed";
 type ResourceRecord = {
   readonly cleanup: ResourceCleanup;
   state: ResourceState;
-  outcome: ResourceOutcome | undefined;
+  readonly order: number;
   readonly completion: Promise<ResourceOutcome>;
   readonly resolve: (outcome: ResourceOutcome) => void;
   readonly release: ResourceRelease;
 };
 
 export function createResourceRegistry(): ResourceRegistry {
-  const resources: ResourceRecord[] = [];
+  const resources = new Set<ResourceRecord>();
+  let nextOrder = 0;
+  let failure: { order: number; reason: unknown } | undefined;
   let admissionClosed = false;
   let pendingChange = false;
   let waiters: Array<() => void> = [];
@@ -66,10 +68,6 @@ export function createResourceRegistry(): ResourceRegistry {
     }
   }
 
-  function isActive(record: ResourceRecord): boolean {
-    return record.state === "active" || record.state === "releasing";
-  }
-
   async function executeCleanup(record: ResourceRecord): Promise<void> {
     let outcome: ResourceOutcome;
     try {
@@ -79,9 +77,12 @@ export function createResourceRegistry(): ResourceRegistry {
     } catch (error) {
       outcome = Object.freeze({ status: "failed", error });
       record.state = "failed";
+      if (failure === undefined || record.order < failure.order) {
+        failure = { order: record.order, reason: error };
+      }
     }
 
-    record.outcome = outcome;
+    resources.delete(record);
     record.resolve(outcome);
     notifyChange();
   }
@@ -105,7 +106,7 @@ export function createResourceRegistry(): ResourceRegistry {
     const record: ResourceRecord = {
       cleanup,
       state: "active",
-      outcome: undefined,
+      order: nextOrder++,
       completion,
       resolve,
       release: async () => {
@@ -124,13 +125,13 @@ export function createResourceRegistry(): ResourceRegistry {
       }
 
       const record = createRecord(cleanup);
-      resources.push(record);
+      resources.add(record);
       notifyChange();
       return record.release;
     },
 
     hasActiveResources() {
-      return resources.some(isActive);
+      return resources.size > 0;
     },
 
     waitForChange() {
@@ -145,12 +146,7 @@ export function createResourceRegistry(): ResourceRegistry {
     },
 
     getFailure() {
-      for (const record of resources) {
-        if (record.outcome?.status === "failed") {
-          return { reason: record.outcome.error };
-        }
-      }
-      return undefined;
+      return failure === undefined ? undefined : { reason: failure.reason };
     },
 
     closeAdmission() {
@@ -171,7 +167,7 @@ export function createResourceRegistry(): ResourceRegistry {
         notifyChange();
       }
       disposing = Promise.all(
-        resources.filter(isActive).map((record) => record.release()),
+        [...resources].map((record) => record.release()),
       ).then(() => undefined);
       return disposing;
     },

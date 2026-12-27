@@ -310,3 +310,16 @@ test("still preserves circular references after isolation checks", () => {
   const snapshot = context.snapshot().nodes.node;
   assert.equal(snapshot.self, snapshot);
 });
+
+test("isolates binary views while retaining offsets and shared backing within a value", () => {
+  const context = createContext();
+  const bytes = new Uint8Array(1024 * 1024);
+  bytes[8] = 42;
+  context.setInput("binary", [bytes, new DataView(bytes.buffer, 8, 1)]);
+  bytes[8] = 0;
+  const [copy, view] = context.snapshot().input.binary;
+  assert.equal(view.getUint8(0), 42);
+  assert.equal(view.buffer, copy.buffer);
+  copy[8] = 1;
+  assert.equal(context.snapshot().input.binary[0][8], 42);
+});

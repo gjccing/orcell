@@ -6,7 +6,6 @@ import {
 import { cloneIsolated } from "./context.js";
 import type { ResourceRegistry } from "./resource-registry.js";
 import type { SequentialScheduler } from "./sequential-scheduler.js";
-import type { Task } from "./task.js";
 import type { TaskRegistry } from "./task-registry.js";
 
 export type ContainerStatus =
@@ -44,7 +43,7 @@ export function createContainerLifecycle(
   let status: ContainerStatus = "created";
   let cancellation: CancellationError | undefined;
   let primaryFailure: FailureRecord | undefined;
-  let cancellationWaiters: Array<() => void> = [];
+  let shutdownStarted = false;
   let terminalWaiters: Array<() => void> = [];
   let disposal: Promise<void> | undefined;
   let wake: (() => void) | undefined;
@@ -53,7 +52,7 @@ export function createContainerLifecycle(
   let observeAgain = false;
   let unsubscribeTasks: (() => void) | undefined;
   let unsubscribeResources: (() => void) | undefined;
-  const seenFailedTasks = new Set<string>();
+  let seenTaskFailure = false;
   let seenCleanupFailure = false;
 
   function isTerminal(): boolean {
@@ -64,14 +63,6 @@ export function createContainerLifecycle(
 
   function isStopped(): boolean {
     return primaryFailure !== undefined || cancellation !== undefined;
-  }
-
-  function notifyCancellation(): void {
-    const waiters = cancellationWaiters;
-    cancellationWaiters = [];
-    for (const resolve of waiters) {
-      resolve();
-    }
   }
 
   function notifyTerminal(): void {
@@ -130,7 +121,7 @@ export function createContainerLifecycle(
       return;
     }
 
-    for (const task of tasks.list()) {
+    for (const task of tasks.listActive()) {
       const current = task.getStatus();
       if (current === "pending" || current === "running") {
         task.requestCancellation(reason);
@@ -145,13 +136,15 @@ export function createContainerLifecycle(
   }
 
   function beginStop(): void {
-    if (isTerminal()) {
+    if (isTerminal() || shutdownStarted) {
       return;
     }
+    // Closing admission and cancelling tasks synchronously notify observers.
+    // Stop once, but keep observing failures until disposal and drain finish.
+    shutdownStarted = true;
     closeAdmissions();
     cancelUnfinishedTasks();
     startDisposal();
-    notifyCancellation();
     notifyWake();
   }
 
@@ -178,14 +171,11 @@ export function createContainerLifecycle(
   }
 
   function observeFailures(): void {
-    for (const task of tasks.list()) {
-      if (task.getStatus() !== "failed" || seenFailedTasks.has(task.taskId)) {
-        continue;
-      }
-      seenFailedTasks.add(task.taskId);
-      const snapshot = task.snapshot();
-      if (snapshot.status === "failed") {
-        recordFailure("execution", snapshot.error);
+    if (!seenTaskFailure) {
+      const failure = tasks.getFailure();
+      if (failure !== undefined) {
+        seenTaskFailure = true;
+        recordFailure("execution", failure.reason);
       }
     }
 
@@ -210,9 +200,6 @@ export function createContainerLifecycle(
       do {
         observeAgain = false;
         observeFailures();
-        if (isStopped()) {
-          beginStop();
-        }
       } while (observeAgain);
     } finally {
       observing = false;
@@ -240,11 +227,7 @@ export function createContainerLifecycle(
   }
 
   async function drainManagedTasks(): Promise<void> {
-    while (true) {
-      const active = activeTasks(tasks);
-      if (active.length === 0) {
-        return;
-      }
+    while (tasks.hasActiveTasks()) {
       await waitForWake();
     }
   }
@@ -297,7 +280,7 @@ export function createContainerLifecycle(
         continue;
       }
 
-      if (activeTasks(tasks).length > 0) {
+      if (tasks.hasActiveTasks()) {
         await waitForWake();
         continue;
       }
@@ -436,11 +419,4 @@ export function createContainerLifecycle(
       }
     },
   };
-}
-
-function activeTasks(tasks: TaskRegistry): Task[] {
-  return tasks.list().filter((task) => {
-    const current = task.getStatus();
-    return current === "pending" || current === "running";
-  });
 }

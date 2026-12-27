@@ -64,8 +64,9 @@ function containsSharedMemory(
     return true;
   }
 
-  if (ArrayBuffer.isView(value) && isSharedArrayBuffer(value.buffer)) {
-    return true;
+  // Cloned views contain only numeric elements. Inspect their backing store once.
+  if (ArrayBuffer.isView(value)) {
+    return isSharedArrayBuffer(value.buffer);
   }
 
   if (isMap(value)) {

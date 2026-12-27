@@ -41,7 +41,7 @@ export async function prepareInputs(
   const prepared = createDataObject();
   for (const binding of bindings) {
     const value = await resolveInputValue(source, binding, suppliedSnapshot);
-    defineDataProperty(prepared, binding.name, cloneIsolated(value));
+    defineDataProperty(prepared, binding.name, value);
   }
   return prepared;
 }
@@ -80,7 +80,7 @@ export async function resolveOutputs(
   const outputs = createDataObject();
   for (const binding of bindings) {
     const value = await evaluateExpression(context, binding.evaluate);
-    defineDataProperty(outputs, binding.name as string, cloneIsolated(value));
+    defineDataProperty(outputs, binding.name as string, value);
   }
   return outputs;
 }
@@ -91,7 +91,8 @@ async function resolveInputValue(
   supplied: InputValues,
 ): Promise<unknown> {
   if (Object.hasOwn(supplied, binding.name)) {
-    return cloneIsolated(supplied[binding.name]);
+    // The caller owns an isolated snapshot taken before any evaluator ran.
+    return supplied[binding.name];
   }
 
   if (binding.evaluate !== undefined) {

@@ -173,7 +173,7 @@ async function executeTask(
   publishDefaultResult: boolean,
   getOwner?: () => RuntimeOwner,
 ): Promise<void> {
-  if (task.snapshot().status === "cancelled") {
+  if (task.getStatus() === "cancelled") {
     return;
   }
 
@@ -211,7 +211,7 @@ async function executeTask(
 }
 
 function finishCancelledTask(task: Task): void {
-  if (task.snapshot().status === "running") {
+  if (task.getStatus() === "running") {
     if (!task.signal.aborted) {
       task.requestCancellation(task.signal.reason);
     }
@@ -220,7 +220,7 @@ function finishCancelledTask(task: Task): void {
 }
 
 function failRunningTask(task: Task, error: unknown): void {
-  if (task.snapshot().status === "running") {
+  if (task.getStatus() === "running") {
     task.fail(error);
   }
 }

@@ -161,3 +161,71 @@ test("isolates task registries across container instances", () => {
   assert.equal(second.tasks.get(task.taskId), undefined);
   assert.equal(second.tasks.list().length, 0);
 });
+
+test("tracks active tasks and the first failure before notifying observers", () => {
+  const nodes = createNodeRegistry();
+  registerStep(nodes, "a");
+  const tasks = createTaskRegistry("owner", nodes);
+  const observations = [];
+  tasks.subscribe(() => observations.push([
+    tasks.hasActiveTasks(), tasks.listActive().length, tasks.getFailure(),
+  ]));
+  const first = tasks.create("a", "explicit");
+  const second = tasks.create("a", "explicit");
+  const third = tasks.create("a", "explicit");
+  tasks.listActive().pop();
+  second.start();
+  second.fail(undefined);
+  first.requestCancellation();
+  third.start();
+  third.fail(new Error("later"));
+  const failure = { reason: undefined };
+  assert.deepEqual(observations, [
+    [true, 1, undefined], [true, 2, undefined], [true, 3, undefined],
+    [true, 2, failure], [true, 1, failure], [false, 0, failure],
+  ]);
+  assert.deepEqual(tasks.list(), [first, second, third]);
+});
+
+test("normal lifecycle settlement never enumerates task history", async () => {
+  const owner = createWorkflowInstance("main.xml");
+  registerStep(owner.registry, "a", "a");
+  let scans = 0;
+  const list = owner.tasks.list;
+  owner.tasks.list = () => {
+    scans++;
+    return list();
+  };
+  await owner.lifecycle.run({
+    initialize() {
+      for (let i = 0; i < 50; i++) owner.scheduler.invoke("a", {});
+    },
+  });
+  assert.equal(scans, 0);
+  assert.equal(list().length, 51);
+  assert.equal(owner.tasks.hasActiveTasks(), false);
+  assert.deepEqual(owner.tasks.listActive(), []);
+  assert.equal(await owner.scheduler.wait(list()[0].taskId), 1);
+});
+
+test("cancelling a batch visits the active tasks once despite terminal notifications", async () => {
+  const owner = createWorkflowInstance("main.xml");
+  registerStep(owner.registry, "a", "a");
+  const controller = new AbortController();
+  let scans = 0;
+  const listActive = owner.tasks.listActive;
+  owner.tasks.listActive = () => {
+    scans++;
+    return listActive();
+  };
+  await assert.rejects(owner.lifecycle.run({
+    signal: controller.signal,
+    initialize() {
+      for (let i = 0; i < 100; i++) owner.scheduler.invoke("a", {});
+      controller.abort();
+    },
+  }), { name: "CancellationError" });
+  assert.equal(scans, 1);
+  assert.equal(owner.tasks.list().length, 100);
+  assert.ok(owner.tasks.list().every(task => task.getStatus() === "cancelled"));
+});
