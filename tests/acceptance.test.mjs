@@ -1,0 +1,336 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import {
+  access,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
+import { watch } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { CancellationError, buildWorkflow, runWorkflow } from "orcell";
+
+const repositoryRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
+const sequentialXml = join(repositoryRoot, "examples/sequential/workflow.xml");
+const parallelXml = join(repositoryRoot, "examples/parallel/workflow.xml");
+const httpXml = join(repositoryRoot, "examples/http-server/workflow.xml");
+
+async function withOutputDirectory(run) {
+  const outputDirectory = await mkdtemp(join(tmpdir(), "orcell-accept-out-"));
+  const readyDirectory = await mkdtemp(join(tmpdir(), "orcell-accept-ready-"));
+  try {
+    await run({ outputDirectory, readyDirectory });
+  } finally {
+    await rm(outputDirectory, { recursive: true, force: true });
+    await rm(readyDirectory, { recursive: true, force: true });
+  }
+}
+
+async function waitForFile(path) {
+  try {
+    await access(path);
+    return;
+  } catch {
+    // Wait for the readiness file to appear.
+  }
+
+  await new Promise((resolve, reject) => {
+    const watcher = watch(dirname(path), async () => {
+      try {
+        await access(path);
+        watcher.close();
+        resolve();
+      } catch {
+        // The directory changed before the readiness file existed.
+      }
+    });
+    watcher.once("error", reject);
+  });
+}
+
+function runNodeEval(source) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(
+      process.execPath,
+      ["--input-type=module", "-e", source],
+      {
+        cwd: repositoryRoot,
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      stdout += chunk;
+    });
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk;
+    });
+    child.once("error", reject);
+    child.once("exit", (code) => {
+      if (code === 0) {
+        resolve({ stdout, stderr, child });
+        return;
+      }
+      reject(new Error(`Process exited with ${code}: ${stderr || stdout}`));
+    });
+  });
+}
+
+async function startHttpWorkflow(outputDirectory, readyDirectory, options = {}) {
+  const readyPath = join(readyDirectory, "ready.json");
+  const artifact = await buildWorkflow(httpXml, outputDirectory);
+  const controller = new AbortController();
+  let settled = false;
+  const running = runWorkflow(
+    artifact.entryPath,
+    {
+      readyPath,
+      failOnPath: options.failOnPath ?? "",
+    },
+    { signal: controller.signal },
+  ).finally(() => {
+    settled = true;
+  });
+
+  await waitForFile(readyPath);
+  const ready = JSON.parse(await readFile(readyPath, "utf8"));
+  return {
+    artifact,
+    controller,
+    ready,
+    running,
+    isSettled() {
+      return settled;
+    },
+  };
+}
+
+async function stopHttpWorkflow(session) {
+  session.controller.abort("acceptance complete");
+  await session.running.catch((error) => {
+    if (!(error instanceof CancellationError)) {
+      throw error;
+    }
+  });
+}
+
+test("runs the sequential example with the expected output", async () => {
+  await withOutputDirectory(async ({ outputDirectory }) => {
+    const artifact = await buildWorkflow(sequentialXml, outputDirectory);
+    assert.equal(await runWorkflow(artifact.entryPath), 25);
+    assert.equal(await runWorkflow(artifact.entryPath, { number: 4 }), 13);
+  });
+});
+
+test("runs the sequential example external step and XML-relative import", async () => {
+  await withOutputDirectory(async ({ outputDirectory }) => {
+    const artifact = await buildWorkflow(sequentialXml, outputDirectory);
+    const output = await runWorkflow(artifact.entryPath, { number: 7 });
+    assert.equal(output, 19);
+  });
+});
+
+test("runs the parallel example with isolated concurrent scopes", async () => {
+  await withOutputDirectory(async ({ outputDirectory }) => {
+    const artifact = await buildWorkflow(parallelXml, outputDirectory);
+    const output = await runWorkflow(artifact.entryPath, {
+      left: 2,
+      right: 3,
+    });
+    assert.equal(output.left, 20);
+    assert.equal(output.right, 30);
+  });
+});
+
+test("serves a real HTTP request from the HTTP example", async () => {
+  await withOutputDirectory(async ({ outputDirectory, readyDirectory }) => {
+    const session = await startHttpWorkflow(outputDirectory, readyDirectory);
+    try {
+      const response = await fetch(
+        `http://127.0.0.1:${session.ready.port}/hello`,
+        { method: "POST", body: "one" },
+      );
+      assert.equal(response.status, 200);
+      assert.deepEqual(await response.json(), {
+        method: "POST",
+        url: "/hello",
+        body: "one",
+      });
+    } finally {
+      await stopHttpWorkflow(session);
+    }
+  });
+});
+
+test("keeps concurrent HTTP handler results isolated", async () => {
+  await withOutputDirectory(async ({ outputDirectory, readyDirectory }) => {
+    const session = await startHttpWorkflow(outputDirectory, readyDirectory);
+    try {
+      const [first, second] = await Promise.all([
+        fetch(`http://127.0.0.1:${session.ready.port}/first`, {
+          method: "POST",
+          body: "alpha",
+        }),
+        fetch(`http://127.0.0.1:${session.ready.port}/second`, {
+          method: "POST",
+          body: "beta",
+        }),
+      ]);
+      assert.deepEqual(await first.json(), {
+        method: "POST",
+        url: "/first",
+        body: "alpha",
+      });
+      assert.deepEqual(await second.json(), {
+        method: "POST",
+        url: "/second",
+        body: "beta",
+      });
+    } finally {
+      await stopHttpWorkflow(session);
+    }
+  });
+});
+
+test("keeps the HTTP workflow alive after the setup step finishes", async () => {
+  await withOutputDirectory(async ({ outputDirectory, readyDirectory }) => {
+    const session = await startHttpWorkflow(outputDirectory, readyDirectory);
+    try {
+      assert.equal(session.isSettled(), false);
+      const response = await fetch(
+        `http://127.0.0.1:${session.ready.port}/alive`,
+      );
+      assert.equal(response.status, 200);
+      assert.equal(session.isSettled(), false);
+    } finally {
+      await stopHttpWorkflow(session);
+    }
+  });
+});
+
+test("stops the HTTP server through external cancellation", async () => {
+  await withOutputDirectory(async ({ outputDirectory, readyDirectory }) => {
+    const session = await startHttpWorkflow(outputDirectory, readyDirectory);
+    session.controller.abort("stop server");
+    await assert.rejects(session.running, (error) => {
+      return error instanceof CancellationError;
+    });
+    await assert.rejects(() =>
+      fetch(`http://127.0.0.1:${session.ready.port}/stopped`),
+    );
+  });
+});
+
+test("shuts down the HTTP workflow when a handler fails", async () => {
+  await withOutputDirectory(async ({ outputDirectory, readyDirectory }) => {
+    const session = await startHttpWorkflow(outputDirectory, readyDirectory, {
+      failOnPath: "/fail",
+    });
+    try {
+      const response = await fetch(
+        `http://127.0.0.1:${session.ready.port}/fail`,
+      );
+      assert.equal(response.status, 500);
+      await assert.rejects(session.running, /handler failed/);
+      await assert.rejects(() =>
+        fetch(`http://127.0.0.1:${session.ready.port}/after-failure`),
+      );
+    } finally {
+      if (!session.isSettled()) {
+        await stopHttpWorkflow(session);
+      }
+    }
+  });
+});
+
+test("finishes HTTP cleanup before the workflow ends", async () => {
+  await withOutputDirectory(async ({ outputDirectory, readyDirectory }) => {
+    const session = await startHttpWorkflow(outputDirectory, readyDirectory);
+    session.controller.abort("cleanup");
+    await assert.rejects(session.running, (error) => {
+      return error instanceof CancellationError;
+    });
+    await assert.rejects(() =>
+      fetch(`http://127.0.0.1:${session.ready.port}/closed`),
+    );
+  });
+});
+
+test("builds and runs the sequential example in different Node.js processes", async () => {
+  await withOutputDirectory(async ({ outputDirectory }) => {
+    const artifactPath = join(outputDirectory, "artifact.json");
+    await runNodeEval(`
+      import { writeFile } from "node:fs/promises";
+      import { buildWorkflow } from "orcell";
+      const artifact = await buildWorkflow(
+        ${JSON.stringify(sequentialXml)},
+        ${JSON.stringify(outputDirectory)},
+      );
+      await writeFile(${JSON.stringify(artifactPath)}, JSON.stringify(artifact));
+    `);
+
+    const artifact = JSON.parse(await readFile(artifactPath, "utf8"));
+    const result = await runNodeEval(`
+      import { runWorkflow } from "orcell";
+      const output = await runWorkflow(
+        ${JSON.stringify(artifact.entryPath)},
+        { number: 4 },
+      );
+      process.stdout.write(String(output));
+    `);
+    assert.equal(result.stdout, "13");
+  });
+});
+
+test("runs a built artifact without recompiling the original XML", async () => {
+  await withOutputDirectory(async ({ outputDirectory }) => {
+    const sourceDirectory = await mkdtemp(
+      join(tmpdir(), "orcell-accept-src-"),
+    );
+    try {
+      await mkdir(join(sourceDirectory, "examples"), { recursive: true });
+      const copiedXml = join(sourceDirectory, "workflow.xml");
+      await writeFile(
+        copiedXml,
+        await readFile(sequentialXml, "utf8"),
+      );
+      await writeFile(
+        join(sourceDirectory, "double.mjs"),
+        await readFile(
+          join(repositoryRoot, "examples/sequential/double.mjs"),
+          "utf8",
+        ),
+      );
+      await writeFile(
+        join(sourceDirectory, "add.mjs"),
+        await readFile(
+          join(repositoryRoot, "examples/sequential/add.mjs"),
+          "utf8",
+        ),
+      );
+
+      const artifact = await buildWorkflow(copiedXml, outputDirectory);
+      await rm(copiedXml);
+      assert.equal(await runWorkflow(artifact.entryPath, { number: 4 }), 13);
+    } finally {
+      await rm(sourceDirectory, { recursive: true, force: true });
+    }
+  });
+});
+
+test("executes a generated artifact through native ESM import", async () => {
+  await withOutputDirectory(async ({ outputDirectory }) => {
+    const artifact = await buildWorkflow(sequentialXml, outputDirectory);
+    const loaded = await import(artifact.entryUrl);
+    assert.equal(typeof loaded.default, "function");
+    assert.equal(await loaded.default({ number: 4 }), 13);
+  });
+});

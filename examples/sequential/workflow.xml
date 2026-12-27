@@ -1,0 +1,20 @@
+<workflow>
+  <input name="number"><![CDATA[10]]></input>
+
+  <step id="prepare" src="./double.mjs">
+    <input name="number"><![CDATA[input.number]]></input>
+  </step>
+
+  <step id="adjust">
+    <input name="number"><![CDATA[nodes.prepare]]></input>
+    <![CDATA[
+      import { add } from "./add.mjs";
+
+      export default function (input) {
+        return add(input.number, 5);
+      }
+    ]]>
+  </step>
+
+  <output><![CDATA[nodes.adjust]]></output>
+</workflow>
