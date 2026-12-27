@@ -53,7 +53,14 @@ export function createTask(
   let status: TaskStatus = "pending";
   let result: unknown;
   let error: unknown;
+  let isolating = false;
   const waiters: Array<(outcome: TaskOutcome) => void> = [];
+
+  function assertNotIsolating(action: string): void {
+    if (isolating) {
+      throw new Error(`Cannot ${action} a task during result isolation`);
+    }
+  }
 
   return {
     taskId: identity.taskId,
@@ -61,17 +68,25 @@ export function createTask(
       return createSnapshot(identity, status, result, error);
     },
     start() {
+      assertNotIsolating("start");
       assertStatus(status, "pending", "start");
       status = "running";
     },
     complete(nextResult) {
+      assertNotIsolating("complete");
       assertStatus(status, "running", "complete");
-      const isolated = cloneIsolated(nextResult);
-      result = isolated;
-      status = "completed";
-      settleWaiters(waiters, createOutcome(status, result, error));
+      isolating = true;
+      try {
+        const isolated = cloneIsolated(nextResult);
+        result = isolated;
+        status = "completed";
+        settleWaiters(waiters, createOutcome(status, result, error));
+      } finally {
+        isolating = false;
+      }
     },
     fail(nextError) {
+      assertNotIsolating("fail");
       assertStatus(status, "running", "fail");
       error = nextError;
       status = "failed";

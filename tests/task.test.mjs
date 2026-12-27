@@ -238,6 +238,110 @@ test("isolates completed results across waiters", async () => {
   assert.equal(task.snapshot().result.n, 1);
 });
 
+test("rejects fail() reentered from a result getter", async () => {
+  const task = createTask("owner-1", createNamedNode(), "default");
+  const first = task.waitForOutcome();
+  const second = task.waitForOutcome();
+  task.start();
+
+  const result = {
+    get value() {
+      task.fail("reentered");
+      return 1;
+    },
+  };
+
+  assert.throws(() => task.complete(result));
+  assert.equal(task.snapshot().status, "running");
+
+  task.complete({ value: 3 });
+  const snapshot = task.snapshot();
+  const [firstOutcome, secondOutcome] = await Promise.all([first, second]);
+
+  assert.equal(snapshot.status, "completed");
+  assert.deepEqual(snapshot.result, { value: 3 });
+  assert.equal(firstOutcome.status, "completed");
+  assert.equal(secondOutcome.status, "completed");
+  assert.deepEqual(firstOutcome.result, { value: 3 });
+  assert.deepEqual(secondOutcome.result, { value: 3 });
+});
+
+test("rejects complete() reentered from a result getter", async () => {
+  const task = createTask("owner-1", createNamedNode(), "default");
+  const pending = task.waitForOutcome();
+  task.start();
+
+  const result = {
+    get value() {
+      task.complete({ value: 2 });
+      return 1;
+    },
+  };
+
+  assert.throws(() => task.complete(result));
+  assert.equal(task.snapshot().status, "running");
+
+  task.fail("after-reentry");
+  const outcome = await pending;
+  assert.equal(task.snapshot().status, "failed");
+  assert.equal(outcome.status, "failed");
+  assert.equal(outcome.error, "after-reentry");
+});
+
+test("completes normally when a getter catches a reentrant mutation error", () => {
+  const task = createTask("owner-1", createNamedNode(), "default");
+  task.start();
+
+  const result = {
+    get value() {
+      try {
+        task.fail("reentered");
+      } catch {
+        // Keep isolation going after the rejected reentry.
+      }
+      return 7;
+    },
+  };
+
+  task.complete(result);
+  assert.equal(task.snapshot().status, "completed");
+  assert.deepEqual(task.snapshot().result, { value: 7 });
+});
+
+test("can complete or fail after a failed result isolation", () => {
+  const completed = createTask("owner-1", createNamedNode(), "default");
+  completed.start();
+  assert.throws(() => completed.complete(() => {}));
+  assert.equal(completed.snapshot().status, "running");
+  completed.complete({ ok: true });
+  assert.equal(completed.snapshot().status, "completed");
+  assert.deepEqual(completed.snapshot().result, { ok: true });
+
+  const failed = createTask("owner-1", createNamedNode(), "default");
+  failed.start();
+  assert.throws(() => failed.complete(new SharedArrayBuffer(4)));
+  assert.equal(failed.snapshot().status, "running");
+  failed.fail("isolation-failed");
+  assert.equal(failed.snapshot().status, "failed");
+  assert.equal(failed.snapshot().error, "isolation-failed");
+});
+
+test("gives waiting waiters a consistent isolated completed result", async () => {
+  const task = createTask("owner-1", createNamedNode(), "default");
+  const first = task.waitForOutcome();
+  const second = task.waitForOutcome();
+  task.start();
+  task.complete({ n: 1 });
+
+  const [firstOutcome, secondOutcome] = await Promise.all([first, second]);
+  firstOutcome.result.n = 9;
+
+  assert.equal(firstOutcome.status, "completed");
+  assert.equal(secondOutcome.status, "completed");
+  assert.equal(secondOutcome.result.n, 1);
+  assert.equal(task.snapshot().result.n, 1);
+});
+
 test("does not create an unhandled rejection when a failed task has no waiter", async () => {
   const seen = [];
   const onUnhandled = (reason) => {
