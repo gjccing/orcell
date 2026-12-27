@@ -282,6 +282,99 @@ test("does not modify the original core model definitions", () => {
   assert.deepEqual(outputs, beforeOutputs);
 });
 
+test("evaluates multiline template literal inputs without rewriting source", async () => {
+  const expression = "`first\n  second`";
+  const source = generateInputBindings([
+    { name: "label", expression },
+  ]);
+
+  assert.equal(source.includes(expression), true);
+
+  await withTempModule(source, async (bindings) => {
+    const context = createContext();
+    await bindWorkflowInputs(context, bindings, {});
+    assert.equal(context.snapshot().input.label, "first\n  second");
+
+    const prepared = await prepareInputs(createContext(), bindings, {});
+    assert.equal(prepared.label, "first\n  second");
+  });
+});
+
+test("evaluates multiline template literal outputs without rewriting source", async () => {
+  const expression = "`alpha\n  beta`";
+  const source = generateOutputBindings([
+    { name: "label", expression },
+  ]);
+
+  assert.equal(source.includes(expression), true);
+
+  await withTempModule(source, async (bindings) => {
+    assert.equal(
+      (await resolveOutputs(createContext(), bindings)).label,
+      "alpha\n  beta",
+    );
+  });
+});
+
+test("evaluates tagged template literals", async () => {
+  assert.equal(
+    await evaluateGenerated("String.raw`line-1\\nline-2`"),
+    "line-1\\nline-2",
+  );
+  assert.equal(
+    await evaluateGenerated(
+      "((strings, value) => strings[0] + value + strings[1])`n=${7}`",
+    ),
+    "n=7",
+  );
+});
+
+test("evaluates regular expressions that contain parentheses", async () => {
+  assert.equal(await evaluateGenerated("/(a|b)/.exec('b')[1]"), "b");
+  assert.equal(await evaluateGenerated("/(foo)/.test('foo')"), true);
+});
+
+test("evaluates await expressions through generated bindings", async () => {
+  assert.equal(await evaluateGenerated("await Promise.resolve(21)"), 21);
+
+  const inputSource = generateInputBindings([
+    { name: "value", expression: "await Promise.resolve(input.base + 1)" },
+  ]);
+  await withTempModule(inputSource, async (bindings) => {
+    const context = createContext();
+    context.setInput("base", 8);
+    const prepared = await prepareInputs(context, bindings, {});
+    assert.equal(prepared.value, 9);
+  });
+
+  const outputSource = generateOutputBindings([
+    { expression: "await Promise.resolve(nodes.total)" },
+  ]);
+  await withTempModule(outputSource, async (bindings) => {
+    const context = createContext();
+    context.setNodeResult("total", 12);
+    assert.equal(await resolveOutputs(context, bindings), 12);
+  });
+});
+
+test("rejects boundary escapes before any evaluation can occur", async () => {
+  const expression = "1)\n|| (2";
+  assert.throws(
+    () => generateExpressionEvaluator(expression),
+    /Invalid expression/,
+  );
+  assert.throws(
+    () => generateInputBindings([{ name: "value", expression }]),
+    /Invalid expression/,
+  );
+  assert.throws(
+    () => generateOutputBindings([{ expression }]),
+    /Invalid expression/,
+  );
+
+  assert.equal(await evaluateGenerated("(1) || (2)"), 1);
+});
+
 test("repeats generation with identical results", () => {
   const inputs = [
     { name: "count", expression: "input.count + 1" },

@@ -1,18 +1,15 @@
-import { parse, tokenizer } from "acorn";
+import { parse } from "acorn";
 import type { InputDefinition, OutputDefinition } from "./core-model.js";
 
 const PARSE_OPTIONS = {
   ecmaVersion: "latest",
   sourceType: "module",
   allowAwaitOutsideFunction: true,
+  preserveParens: true,
 } as const;
 
-const OPENING_DELIMITERS = new Set(["(", "[", "{", "${"]);
-const CLOSING_DELIMITERS = new Map([
-  [")", "("],
-  ["]", "["],
-  ["}", "{"],
-]);
+const EVALUATOR_HEADER = "async ({ input, nodes }) => (";
+const MODULE_PREFIX = "export default ";
 
 export function generateExpressionEvaluator(expression: string): string {
   assertValidExpression(expression);
@@ -35,7 +32,7 @@ export function generateInputBindings(
     return [
       "  {",
       `    name: ${name},`,
-      `    evaluate: ${indentGenerated(generateExpressionEvaluator(input.expression))}`,
+      `    evaluate: ${generateExpressionEvaluator(input.expression)}`,
       "  }",
     ].join("\n");
   });
@@ -51,9 +48,7 @@ export function generateOutputBindings(
   }
 
   const entries = outputs.map((output) => {
-    const evaluate = indentGenerated(
-      generateExpressionEvaluator(output.expression),
-    );
+    const evaluate = generateExpressionEvaluator(output.expression);
     if (output.name === undefined) {
       return ["  {", `    evaluate: ${evaluate}`, "  }"].join("\n");
     }
@@ -70,11 +65,7 @@ export function generateOutputBindings(
 }
 
 function wrapExpression(expression: string): string {
-  return ["async ({ input, nodes }) => (", expression, ")"].join("\n");
-}
-
-function indentGenerated(source: string): string {
-  return source.replaceAll("\n", "\n    ");
+  return [EVALUATOR_HEADER, expression, ")"].join("\n");
 }
 
 function assertValidExpression(expression: string): void {
@@ -82,67 +73,33 @@ function assertValidExpression(expression: string): void {
     throw new Error("Invalid expression");
   }
 
-  assertBalancedDelimiters(expression);
   assertGeneratedEvaluator(expression);
 }
 
-function assertBalancedDelimiters(expression: string): void {
-  const stack: string[] = [];
-
-  try {
-    const tokens = tokenizer(expression, PARSE_OPTIONS);
-    for (;;) {
-      const token = tokens.getToken();
-      const label = token.type.label;
-      if (label === "eof") {
-        break;
-      }
-
-      if (OPENING_DELIMITERS.has(label)) {
-        stack.push(label);
-        continue;
-      }
-
-      const opening = CLOSING_DELIMITERS.get(label);
-      if (opening === undefined) {
-        continue;
-      }
-
-      const expected = stack.pop();
-      if (expected === undefined) {
-        throw new Error("Invalid expression");
-      }
-      if (opening === "{" && (expected === "{" || expected === "${")) {
-        continue;
-      }
-      if (expected !== opening) {
-        throw new Error("Invalid expression");
-      }
-    }
-  } catch (error) {
-    if (error instanceof Error && error.message === "Invalid expression") {
-      throw error;
-    }
-    throw new Error("Invalid expression");
-  }
-
-  if (stack.length !== 0) {
-    throw new Error("Invalid expression");
-  }
-}
-
 function assertGeneratedEvaluator(expression: string): void {
-  const source = `export default ${wrapExpression(expression)};`;
+  const generated = wrapExpression(expression);
+  const source = `${MODULE_PREFIX}${generated};`;
+  const expectedStart = MODULE_PREFIX.length + EVALUATOR_HEADER.length - 1;
+  const expectedEnd = MODULE_PREFIX.length + generated.length;
 
   try {
     const program = parse(source, PARSE_OPTIONS);
     const statement = program.body[0];
     if (
       program.body.length !== 1 ||
-      statement?.type !== "ExportDefaultDeclaration" ||
-      statement.declaration.type !== "ArrowFunctionExpression" ||
-      statement.declaration.async !== true ||
-      statement.declaration.expression !== true
+      statement?.type !== "ExportDefaultDeclaration"
+    ) {
+      throw new Error("Invalid expression");
+    }
+
+    const declaration = statement.declaration;
+    if (
+      declaration.type !== "ArrowFunctionExpression" ||
+      declaration.async !== true ||
+      declaration.expression !== true ||
+      declaration.body.type !== "ParenthesizedExpression" ||
+      declaration.body.start !== expectedStart ||
+      declaration.body.end !== expectedEnd
     ) {
       throw new Error("Invalid expression");
     }
