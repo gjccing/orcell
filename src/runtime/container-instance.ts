@@ -6,6 +6,10 @@ import {
 } from "./container-lifecycle.js";
 import { createNodeRegistry, type NodeRegistry } from "./node-registry.js";
 import {
+  createResourceRegistry,
+  type ResourceRegistry,
+} from "./resource-registry.js";
+import {
   createSequentialScheduler,
   type SequentialScheduler,
 } from "./sequential-scheduler.js";
@@ -19,6 +23,7 @@ export type WorkflowInstance = {
   readonly registry: NodeRegistry;
   readonly tasks: TaskRegistry;
   readonly scheduler: SequentialScheduler;
+  readonly resources: ResourceRegistry;
   readonly lifecycle: ContainerLifecycle;
 };
 
@@ -31,6 +36,7 @@ export type ScopeInstance = {
   readonly registry: NodeRegistry;
   readonly tasks: TaskRegistry;
   readonly scheduler: SequentialScheduler;
+  readonly resources: ResourceRegistry;
   readonly lifecycle: ContainerLifecycle;
 };
 
@@ -42,6 +48,7 @@ export function createWorkflowInstance(sourcePath: string): WorkflowInstance {
   const context = createContext();
   const tasks = createTaskRegistry(instanceId, registry);
   const scheduler = createSequentialScheduler(context, registry, tasks);
+  const resources = createResourceRegistry();
 
   return {
     kind: "workflow",
@@ -51,7 +58,8 @@ export function createWorkflowInstance(sourcePath: string): WorkflowInstance {
     registry,
     tasks,
     scheduler,
-    lifecycle: createContainerLifecycle(scheduler, tasks),
+    resources,
+    lifecycle: createContainerLifecycle(scheduler, tasks, resources),
   };
 }
 
@@ -64,7 +72,8 @@ export function createScopeInstance(
   const context = createContext();
   const tasks = createTaskRegistry(instanceId, registry);
   const scheduler = createSequentialScheduler(context, registry, tasks);
-  const lifecycle = createContainerLifecycle(scheduler, tasks);
+  const resources = createResourceRegistry();
+  const lifecycle = createContainerLifecycle(scheduler, tasks, resources);
 
   if (nodeId === undefined) {
     return {
@@ -75,6 +84,7 @@ export function createScopeInstance(
       registry,
       tasks,
       scheduler,
+      resources,
       lifecycle,
     };
   }
@@ -88,6 +98,7 @@ export function createScopeInstance(
     registry,
     tasks,
     scheduler,
+    resources,
     lifecycle,
   };
 }

@@ -10,6 +10,8 @@ import type { TaskRegistry } from "../src/runtime/task-registry.js";
 import { createTaskRegistry } from "../src/runtime/task-registry.js";
 import { createContext } from "../src/runtime/context.js";
 import { createNodeRegistry } from "../src/runtime/node-registry.js";
+import { createResourceRegistry } from "../src/runtime/resource-registry.js";
+import type { ResourceRegistry } from "../src/runtime/resource-registry.js";
 import {
   createScopeInstance,
   createWorkflowInstance,
@@ -22,7 +24,12 @@ const scheduler: SequentialScheduler = createSequentialScheduler(
   nodes,
   tasks,
 );
-const lifecycle: ContainerLifecycle = createContainerLifecycle(scheduler, tasks);
+const resources: ResourceRegistry = createResourceRegistry();
+const lifecycle: ContainerLifecycle = createContainerLifecycle(
+  scheduler,
+  tasks,
+  resources,
+);
 const status: ContainerStatus = lifecycle.getStatus();
 const options: ContainerRunOptions = {
   initialize: async () => {},
@@ -50,7 +57,7 @@ const cancelled: ContainerStatus = "cancelled";
 // @ts-expect-error ContainerLifecycle does not expose setStatus
 lifecycle.setStatus;
 
-// @ts-expect-error createContainerLifecycle requires scheduler and tasks
-createContainerLifecycle(scheduler);
+// @ts-expect-error createContainerLifecycle requires scheduler, tasks, and resources
+createContainerLifecycle(scheduler, tasks);
 
 void cancelled;

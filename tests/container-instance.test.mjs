@@ -99,6 +99,7 @@ test("does not modify the parent when creating a child instance", () => {
     registry: root.registry,
     tasks: root.tasks,
     scheduler: root.scheduler,
+    resources: root.resources,
     lifecycle: root.lifecycle,
     snapshot: root.context.snapshot(),
   };
@@ -110,6 +111,7 @@ test("does not modify the parent when creating a child instance", () => {
   assert.equal(root.registry, before.registry);
   assert.equal(root.tasks, before.tasks);
   assert.equal(root.scheduler, before.scheduler);
+  assert.equal(root.resources, before.resources);
   assert.equal(root.lifecycle, before.lifecycle);
   assert.deepEqual(root.context.snapshot(), before.snapshot);
 });
@@ -149,6 +151,19 @@ test("gives each container instance its own scheduler", () => {
   assert.equal(typeof child.scheduler.run, "function");
   assert.notEqual(root.scheduler, child.scheduler);
   assert.notEqual(child.scheduler, sibling.scheduler);
+});
+
+test("gives each container instance its own resource registry", () => {
+  const root = createWorkflowInstance("main.xml");
+  const child = createScopeInstance(root, "process");
+  const sibling = createScopeInstance(root, "process");
+
+  assert.equal(typeof root.resources.retain, "function");
+  assert.equal(typeof child.resources.retain, "function");
+  assert.notEqual(root.resources, child.resources);
+  assert.notEqual(child.resources, sibling.resources);
+  assert.equal(root.resources.hasActiveResources(), false);
+  assert.equal(child.resources.hasActiveResources(), false);
 });
 
 test("gives each container instance its own lifecycle", () => {

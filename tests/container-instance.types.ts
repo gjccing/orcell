@@ -16,6 +16,8 @@ import { createSequentialScheduler } from "../src/runtime/sequential-scheduler.j
 import type { SequentialScheduler } from "../src/runtime/sequential-scheduler.js";
 import { createContainerLifecycle } from "../src/runtime/container-lifecycle.js";
 import type { ContainerLifecycle } from "../src/runtime/container-lifecycle.js";
+import { createResourceRegistry } from "../src/runtime/resource-registry.js";
+import type { ResourceRegistry } from "../src/runtime/resource-registry.js";
 
 const workflow: WorkflowInstance = createWorkflowInstance("main.xml");
 const scope: ScopeInstance = createScopeInstance(workflow, "request");
@@ -35,6 +37,7 @@ const workflowWithoutParent: WorkflowInstance = {
     createNodeRegistry(),
     createTaskRegistry("workflow-id", createNodeRegistry()),
   ),
+  resources: createResourceRegistry(),
   lifecycle: createContainerLifecycle(
     createSequentialScheduler(
       createContext(),
@@ -42,6 +45,7 @@ const workflowWithoutParent: WorkflowInstance = {
       createTaskRegistry("workflow-id", createNodeRegistry()),
     ),
     createTaskRegistry("workflow-id", createNodeRegistry()),
+    createResourceRegistry(),
   ),
 };
 
@@ -53,6 +57,8 @@ const workflowScheduler: SequentialScheduler = workflow.scheduler;
 const scopeScheduler: SequentialScheduler = scope.scheduler;
 const workflowLifecycle: ContainerLifecycle = workflow.lifecycle;
 const scopeLifecycle: ContainerLifecycle = scope.lifecycle;
+const workflowResources: ResourceRegistry = workflow.resources;
+const scopeResources: ResourceRegistry = scope.resources;
 
 function readContainer(instance: ContainerInstance): string {
   if (instance.kind === "workflow") {
@@ -121,6 +127,12 @@ scope.scheduler = createSequentialScheduler(
   createTaskRegistry("scope-id", createNodeRegistry()),
 );
 
+// @ts-expect-error WorkflowInstance.resources is readonly
+workflow.resources = createResourceRegistry();
+
+// @ts-expect-error ScopeInstance.resources is readonly
+scope.resources = createResourceRegistry();
+
 // @ts-expect-error WorkflowInstance.lifecycle is readonly
 workflow.lifecycle = createContainerLifecycle(
   createSequentialScheduler(
@@ -129,6 +141,7 @@ workflow.lifecycle = createContainerLifecycle(
     createTaskRegistry("workflow-id", createNodeRegistry()),
   ),
   createTaskRegistry("workflow-id", createNodeRegistry()),
+  createResourceRegistry(),
 );
 
 // @ts-expect-error ScopeInstance.lifecycle is readonly
@@ -139,6 +152,7 @@ scope.lifecycle = createContainerLifecycle(
     createTaskRegistry("scope-id", createNodeRegistry()),
   ),
   createTaskRegistry("scope-id", createNodeRegistry()),
+  createResourceRegistry(),
 );
 
 void nested;
@@ -153,5 +167,7 @@ void workflowScheduler;
 void scopeScheduler;
 void workflowLifecycle;
 void scopeLifecycle;
+void workflowResources;
+void scopeResources;
 void readContainer;
 void scopeWithoutParent;

@@ -837,3 +837,388 @@ test("isolates lifecycles across container instances", async () => {
   assert.equal(second.lifecycle.getStatus(), "created");
   assert.equal(child.lifecycle.getStatus(), "created");
 });
+
+test("keeps the container running while a resource is retained", async () => {
+  const instance = createWorkflowInstance("main.xml");
+  const defaultScheduleCompleted = observeSchedulerCompletion(instance);
+  let release;
+  let outputStarted = false;
+
+  registerNode(instance, {
+    key: "step-1",
+    id: "prepare",
+    execute: () => {
+      release = instance.resources.retain(() => {});
+      return 1;
+    },
+  });
+  registerNode(instance, {
+    key: "step-2",
+    id: "finish",
+    execute: () => 2,
+  });
+
+  const running = instance.lifecycle.run({
+    resolveOutput() {
+      outputStarted = true;
+      return "out";
+    },
+  });
+
+  await defaultScheduleCompleted;
+  assert.equal(instance.resources.hasActiveResources(), true);
+  assert.equal(instance.lifecycle.getStatus(), "running");
+  assert.equal(outputStarted, false);
+  assert.equal(snapshotsFor(instance, "step-1")[0].status, "completed");
+  assert.equal(snapshotsFor(instance, "step-2")[0].status, "completed");
+
+  await release();
+  assert.equal(await running, "out");
+  assert.equal(outputStarted, true);
+  assert.equal(instance.lifecycle.getStatus(), "completed");
+});
+
+test("completes only after the last resource is released", async () => {
+  const instance = createWorkflowInstance("main.xml");
+  const defaultScheduleCompleted = observeSchedulerCompletion(instance);
+  let firstRelease;
+  let secondRelease;
+  let outputStarted = false;
+
+  registerNode(instance, {
+    key: "step-1",
+    id: "prepare",
+    execute: () => {
+      firstRelease = instance.resources.retain(() => {});
+      secondRelease = instance.resources.retain(() => {});
+      return 1;
+    },
+  });
+
+  const running = instance.lifecycle.run({
+    resolveOutput() {
+      outputStarted = true;
+      return "out";
+    },
+  });
+
+  await defaultScheduleCompleted;
+  await firstRelease();
+  assert.equal(instance.resources.hasActiveResources(), true);
+  assert.equal(instance.lifecycle.getStatus(), "running");
+  assert.equal(outputStarted, false);
+
+  await secondRelease();
+  assert.equal(await running, "out");
+  assert.equal(instance.lifecycle.getStatus(), "completed");
+});
+
+test("allows explicit tasks while waiting for a resource", async () => {
+  const instance = createWorkflowInstance("main.xml");
+  const defaultScheduleCompleted = observeSchedulerCompletion(instance);
+  const taskStarted = createDeferred();
+  const taskGate = createDeferred();
+  let release;
+  let taskFinished = false;
+  let outputStarted = false;
+
+  registerNode(instance, {
+    key: "step-1",
+    id: "prepare",
+    execute: () => {
+      assert.equal(instance.scheduler.unschedule("worker"), true);
+      release = instance.resources.retain(() => {});
+      return 1;
+    },
+  });
+  registerNode(instance, {
+    key: "step-2",
+    id: "worker",
+    execute: async () => {
+      taskStarted.resolve();
+      await taskGate.promise;
+      taskFinished = true;
+      return 2;
+    },
+  });
+  registerNode(instance, {
+    key: "step-3",
+    id: "finish",
+    execute: () => 3,
+  });
+
+  const running = instance.lifecycle.run({
+    resolveOutput() {
+      outputStarted = true;
+      return "out";
+    },
+  });
+
+  await defaultScheduleCompleted;
+  assert.equal(instance.lifecycle.getStatus(), "running");
+  instance.scheduler.invoke("worker", {});
+  await taskStarted.promise;
+  assert.equal(taskFinished, false);
+  assert.equal(instance.lifecycle.getStatus(), "running");
+  assert.equal(outputStarted, false);
+
+  await release();
+  assert.equal(taskFinished, false);
+  assert.equal(instance.lifecycle.getStatus(), "running");
+  assert.equal(outputStarted, false);
+  assertOnlyExplicitTasks(instance, "step-2");
+
+  taskGate.resolve();
+  assert.equal(await running, "out");
+  assert.equal(taskFinished, true);
+  assert.equal(instance.lifecycle.getStatus(), "completed");
+});
+
+test("rechecks managed tasks after a resource is released", async () => {
+  const instance = createWorkflowInstance("main.xml");
+  const defaultScheduleCompleted = observeSchedulerCompletion(instance);
+  const taskStarted = createDeferred();
+  const taskGate = createDeferred();
+  let release;
+  let outputStarted = false;
+
+  registerNode(instance, {
+    key: "step-1",
+    id: "prepare",
+    execute: () => {
+      assert.equal(instance.scheduler.unschedule("worker"), true);
+      release = instance.resources.retain(() => {});
+      return 1;
+    },
+  });
+  registerNode(instance, {
+    key: "step-2",
+    id: "worker",
+    execute: async () => {
+      taskStarted.resolve();
+      await taskGate.promise;
+      return 2;
+    },
+  });
+
+  const running = instance.lifecycle.run({
+    resolveOutput() {
+      outputStarted = true;
+      return "out";
+    },
+  });
+
+  await defaultScheduleCompleted;
+  instance.scheduler.invoke("worker", {});
+  await taskStarted.promise;
+  await release();
+  assert.equal(instance.resources.hasActiveResources(), false);
+  assert.equal(instance.lifecycle.getStatus(), "running");
+  assert.equal(outputStarted, false);
+
+  taskGate.resolve();
+  assert.equal(await running, "out");
+  assert.equal(outputStarted, true);
+});
+
+test("closes task and resource admission together when closing", async () => {
+  const instance = createWorkflowInstance("main.xml");
+  registerNode(instance, {
+    key: "step-1",
+    id: "prepare",
+    execute: () => 1,
+  });
+
+  await instance.lifecycle.run({
+    resolveOutput() {
+      assert.equal(instance.lifecycle.getStatus(), "closing");
+      assert.throws(() => instance.scheduler.invoke("prepare", {}));
+      assert.throws(() => instance.resources.retain(() => {}));
+      return 1;
+    },
+  });
+});
+
+test("disposes resources when initialization fails", async () => {
+  const instance = createWorkflowInstance("main.xml");
+  const error = new Error("init-failed");
+  let cleaned = false;
+
+  await assert.rejects(
+    () =>
+      instance.lifecycle.run({
+        initialize() {
+          instance.resources.retain(() => {
+            cleaned = true;
+          });
+          throw error;
+        },
+      }),
+    (reason) => reason === error,
+  );
+
+  assert.equal(cleaned, true);
+  assert.equal(instance.resources.hasActiveResources(), false);
+  assert.equal(instance.lifecycle.getStatus(), "failed");
+});
+
+test("disposes resources when a step fails", async () => {
+  const instance = createWorkflowInstance("main.xml");
+  const error = new Error("step-failed");
+  let cleaned = false;
+
+  registerNode(instance, {
+    key: "step-1",
+    id: "prepare",
+    execute: () => {
+      instance.resources.retain(() => {
+        cleaned = true;
+      });
+      throw error;
+    },
+  });
+
+  await assert.rejects(() => instance.lifecycle.run(), (reason) => reason === error);
+  assert.equal(cleaned, true);
+  assert.equal(instance.resources.hasActiveResources(), false);
+  assert.equal(instance.lifecycle.getStatus(), "failed");
+});
+
+test("disposes resources while draining tasks to avoid circular waits", {
+  timeout: 1000,
+}, async () => {
+  const instance = createWorkflowInstance("main.xml");
+  const shutdown = createDeferred();
+  const error = new Error("init-failed");
+  let taskFinished = false;
+
+  registerNode(instance, {
+    key: "step-1",
+    id: "later",
+    execute: async () => {
+      await shutdown.promise;
+      taskFinished = true;
+      return 1;
+    },
+  });
+
+  await assert.rejects(
+    () =>
+      instance.lifecycle.run({
+        initialize() {
+          instance.resources.retain(() => {
+            shutdown.resolve();
+          });
+          instance.scheduler.invoke("later", {});
+          throw error;
+        },
+      }),
+    (reason) => reason === error,
+  );
+
+  assert.equal(taskFinished, true);
+  assert.equal(instance.lifecycle.getStatus(), "failed");
+});
+
+test("evaluates output before final resource disposal", async () => {
+  const instance = createWorkflowInstance("main.xml");
+  const defaultScheduleCompleted = observeSchedulerCompletion(instance);
+  const order = [];
+  let cleanups = 0;
+  let release;
+
+  registerNode(instance, {
+    key: "step-1",
+    id: "prepare",
+    execute: () => {
+      release = instance.resources.retain(() => {
+        cleanups += 1;
+        order.push("cleanup");
+      });
+      return 1;
+    },
+  });
+
+  const running = instance.lifecycle.run({
+    resolveOutput() {
+      order.push("output");
+      return "out";
+    },
+  });
+
+  await defaultScheduleCompleted;
+  await release();
+  assert.equal(await running, "out");
+  assert.deepEqual(order, ["cleanup", "output"]);
+  assert.equal(cleanups, 1);
+});
+
+test("fails the container when resource cleanup fails", async () => {
+  const instance = createWorkflowInstance("main.xml");
+  const defaultScheduleCompleted = observeSchedulerCompletion(instance);
+  const error = new Error("cleanup-failed");
+  let outputCalled = false;
+  let release;
+
+  registerNode(instance, {
+    key: "step-1",
+    id: "prepare",
+    execute: () => {
+      release = instance.resources.retain(() => {
+        throw error;
+      });
+      return 1;
+    },
+  });
+
+  const running = instance.lifecycle.run({
+    resolveOutput() {
+      outputCalled = true;
+      return 1;
+    },
+  });
+
+  await defaultScheduleCompleted;
+  await release();
+  await assert.rejects(() => running, (reason) => reason === error);
+  assert.equal(outputCalled, false);
+  assert.equal(instance.lifecycle.getStatus(), "failed");
+});
+
+test("does not overwrite an execution failure with a cleanup failure", async () => {
+  const instance = createWorkflowInstance("main.xml");
+  const executionError = new Error("execution-failed");
+  const cleanupError = new Error("cleanup-failed");
+
+  await assert.rejects(
+    () =>
+      instance.lifecycle.run({
+        initialize() {
+          instance.resources.retain(() => {
+            throw cleanupError;
+          });
+          throw executionError;
+        },
+      }),
+    (reason) => reason === executionError,
+  );
+
+  assert.equal(instance.lifecycle.getStatus(), "failed");
+});
+
+test("isolates resources across parent child and sibling instances", () => {
+  const parent = createWorkflowInstance("main.xml");
+  const child = createScopeInstance(parent, "process");
+  const sibling = createScopeInstance(parent, "process");
+
+  parent.resources.retain(() => {});
+  assert.equal(parent.resources.hasActiveResources(), true);
+  assert.equal(child.resources.hasActiveResources(), false);
+  assert.equal(sibling.resources.hasActiveResources(), false);
+
+  child.resources.retain(() => {});
+  assert.equal(child.resources.hasActiveResources(), true);
+  assert.equal(sibling.resources.hasActiveResources(), false);
+  assert.notEqual(parent.resources, child.resources);
+  assert.notEqual(child.resources, sibling.resources);
+});
