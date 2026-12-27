@@ -61,14 +61,16 @@ function createFileWait(path) {
   let closed = false;
 
   const close = () => {
-    if (!closed && watcher !== undefined) {
-      closed = true;
-      watcher.close();
-    }
+    if (closed) return;
+    closed = true;
+    watcher?.close();
   };
 
   const promise = (async () => {
     if (await fileExists(path)) {
+      return;
+    }
+    if (closed) {
       return;
     }
 
@@ -107,6 +109,45 @@ async function fileExists(path) {
     return false;
   }
 }
+
+function countOpenFileWatchers() {
+  return process
+    .getActiveResourcesInfo()
+    .filter((name) => name === "FSEventWrap").length;
+}
+
+test("does not leave a watcher when cancelled before watcher creation", async () => {
+  const readyDirectory = await mkdtemp(join(tmpdir(), "orcell-accept-ready-"));
+  try {
+    const readyPath = join(readyDirectory, "ready.json");
+    const before = countOpenFileWatchers();
+    const fileWait = createFileWait(readyPath);
+    fileWait.close();
+    let timeoutId;
+    try {
+      await Promise.race([
+        fileWait.promise,
+        new Promise((_, reject) => {
+          timeoutId = setTimeout(() => {
+            reject(new Error("file wait did not finish after cancel"));
+          }, 1000);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timeoutId);
+    }
+
+    const deadline = Date.now() + 1000;
+    let after = countOpenFileWatchers();
+    while (after !== before && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      after = countOpenFileWatchers();
+    }
+    assert.equal(after, before);
+  } finally {
+    await rm(readyDirectory, { recursive: true, force: true });
+  }
+});
 
 function runNodeEval(source) {
   return new Promise((resolve, reject) => {

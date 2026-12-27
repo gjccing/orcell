@@ -70,14 +70,16 @@ function createFileWait(path) {
   let closed = false;
 
   const close = () => {
-    if (!closed && watcher !== undefined) {
-      closed = true;
-      watcher.close();
-    }
+    if (closed) return;
+    closed = true;
+    watcher?.close();
   };
 
   const promise = (async () => {
     if (await fileExists(path)) {
+      return;
+    }
+    if (closed) {
       return;
     }
 
