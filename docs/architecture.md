@@ -44,7 +44,7 @@ The entry module contains executable orchestration, input/output evaluator funct
 
 Generated step functions remain separate from orchestration closures. Each step receives its prepared input object and returns a value/promise. The evaluator sees the applicable input/nodes data environment; a step function does not implicitly capture it. External modules resolve relative to the source XML, not the generated entry location.
 
-Function modules may be split or grouped based on generated length without splitting a single function or merging independent module bindings. Logical module scope, import behavior, and evaluation semantics must be preserved. If safe grouping is unavailable, individual modules are the safe baseline. Entry filenames derive from the source workflow filename; module names derive from node IDs and container paths. Anonymous nodes receive stable internal names. Filename sanitization must prevent path traversal and collisions. A grouped module can use the first node's ID as its name (review default). Grouping thresholds and exact layouts are implementation details.
+Function modules may be split or grouped based on generated length without splitting a single function or merging independent module bindings. Logical module scope, import behavior, and evaluation semantics must be preserved. If safe grouping is unavailable, individual modules are the safe baseline. Entry filenames derive from the source workflow filename. Function module paths derive from the executable child index path: `[0]` maps to `nodes/0.mjs`, `[1, 0]` maps to `nodes/1/0.mjs`, `[1, 1]` maps to `nodes/1/1.mjs`, and `[2]` maps to `nodes/2.mjs`. Original node IDs remain metadata and are not used as filenames. A grouped module can use the first node's index path as its name (review default). Grouping thresholds and exact layouts are implementation details.
 
 Illustrative layout, not a fixed ABI:
 
@@ -52,9 +52,11 @@ Illustrative layout, not a fixed ABI:
 dist/
   calculate.gen.js
   nodes/
-    prepare.js
-    process/
-      calculate.js
+    0.mjs
+    1/
+      0.mjs
+      1.mjs
+    2.mjs
 ```
 
 ## Container and task model

@@ -60,15 +60,8 @@ function identityKey(path) {
   return JSON.stringify(path);
 }
 
-function assertSafeRelativePath(filePath) {
-  assert.equal(filePath.startsWith("nodes/"), true);
-  assert.equal(filePath.includes("\\"), false);
-  assert.equal(filePath.startsWith("/"), false);
-  assert.equal(/^[A-Za-z]:/.test(filePath), false);
-  const segments = filePath.split("/");
-  assert.equal(segments.includes(""), false);
-  assert.equal(segments.includes("."), false);
-  assert.equal(segments.includes(".."), false);
+function moduleFileURL(directory, filePath) {
+  return pathToFileURL(join(directory, ...filePath.split("/")));
 }
 
 async function withGeneratedModules(plan, run) {
@@ -100,7 +93,29 @@ test("generates a single inline step module", () => {
   assert.equal(plan.modules[0].kind, "inline");
   assert.deepEqual(plan.modules[0].path, [0]);
   assert.equal(plan.modules[0].id, "prepare");
-  assert.equal(plan.modules[0].filePath, "nodes/prepare.mjs");
+  assert.equal(plan.modules[0].filePath, "nodes/0.mjs");
+});
+
+test("derives module paths from executable child index paths", () => {
+  const plan = generateFunctionModules(
+    workflowNode("calculate.xml", [
+      inlineStep("prepare", "export default function () { return 1; }"),
+      scopeNode("process", [
+        inlineStep("calculate", "export default function () { return 2; }"),
+        inlineStep("finish", "export default function () { return 3; }"),
+      ]),
+      inlineStep("done", "export default function () { return 4; }"),
+    ]),
+  );
+
+  assert.deepEqual(
+    plan.modules.map((module) => module.path),
+    [[0], [1, 0], [1, 1], [2]],
+  );
+  assert.deepEqual(
+    plan.modules.map((module) => module.filePath),
+    ["nodes/0.mjs", "nodes/1/0.mjs", "nodes/1/1.mjs", "nodes/2.mjs"],
+  );
 });
 
 test("generates independent modules for multiple inline steps", () => {
@@ -113,7 +128,7 @@ test("generates independent modules for multiple inline steps", () => {
 
   assert.deepEqual(
     plan.modules.map((module) => module.filePath),
-    ["nodes/prepare.mjs", "nodes/finish.mjs"],
+    ["nodes/0.mjs", "nodes/1.mjs"],
   );
   assert.notEqual(plan.modules[0].source, plan.modules[1].source);
 });
@@ -128,9 +143,9 @@ test("maps nested scopes to hierarchical module paths", () => {
     ]),
   );
 
-  assert.equal(plan.modules[0].filePath, "nodes/prepare.mjs");
+  assert.equal(plan.modules[0].filePath, "nodes/0.mjs");
   assert.deepEqual(plan.modules[1].path, [1, 0]);
-  assert.equal(plan.modules[1].filePath, "nodes/process/calculate.mjs");
+  assert.equal(plan.modules[1].filePath, "nodes/1/0.mjs");
 });
 
 test("keeps the same step id distinct across scopes", () => {
@@ -145,12 +160,34 @@ test("keeps the same step id distinct across scopes", () => {
     ]),
   );
 
-  assert.equal(plan.modules[0].filePath, "nodes/left/calculate.mjs");
-  assert.equal(plan.modules[1].filePath, "nodes/right/calculate.mjs");
+  assert.equal(plan.modules[0].id, "calculate");
+  assert.equal(plan.modules[1].id, "calculate");
+  assert.equal(plan.modules[0].filePath, "nodes/0/0.mjs");
+  assert.equal(plan.modules[1].filePath, "nodes/1/0.mjs");
   assert.notEqual(identityKey(plan.modules[0].path), identityKey(plan.modules[1].path));
 });
 
-test("assigns stable names to anonymous steps and scopes", () => {
+test("keeps original node ids as metadata independent of filenames", () => {
+  const plan = generateFunctionModules(
+    workflowNode("calculate.xml", [
+      inlineStep("CON", "export default function () { return 1; }"),
+      inlineStep("../escape", "export default function () { return 2; }"),
+      scopeNode("..\\scope", [
+        inlineStep("a/b", "export default function () { return 3; }"),
+      ]),
+    ]),
+  );
+
+  assert.equal(plan.modules[0].id, "CON");
+  assert.equal(plan.modules[1].id, "../escape");
+  assert.equal(plan.modules[2].id, "a/b");
+  assert.deepEqual(
+    plan.modules.map((module) => module.filePath),
+    ["nodes/0.mjs", "nodes/1.mjs", "nodes/2/0.mjs"],
+  );
+});
+
+test("assigns index paths to anonymous steps and scopes", () => {
   const plan = generateFunctionModules(
     workflowNode("calculate.xml", [
       inlineStep(undefined, "export default function () { return 1; }"),
@@ -164,8 +201,8 @@ test("assigns stable names to anonymous steps and scopes", () => {
   assert.equal(Object.hasOwn(plan.modules[1], "id"), false);
   assert.deepEqual(plan.modules[0].path, [0]);
   assert.deepEqual(plan.modules[1].path, [1, 0]);
-  assert.equal(plan.modules[0].filePath, "nodes/step-0.mjs");
-  assert.equal(plan.modules[1].filePath, "nodes/scope-1/step-0.mjs");
+  assert.equal(plan.modules[0].filePath, "nodes/0.mjs");
+  assert.equal(plan.modules[1].filePath, "nodes/1/0.mjs");
 });
 
 test("repeats generation with identical results", () => {
@@ -257,10 +294,10 @@ test("preserves synchronous and asynchronous default exports", async () => {
 
   await withGeneratedModules(plan, async (directory) => {
     const syncStep = await loadStepFunction(
-      pathToFileURL(join(directory, "nodes/sync.mjs")),
+      moduleFileURL(directory, plan.modules[0].filePath),
     );
     const asyncStep = await loadStepFunction(
-      pathToFileURL(join(directory, "nodes/async.mjs")),
+      moduleFileURL(directory, plan.modules[1].filePath),
     );
     assert.equal(await syncStep({ number: 4 }), 8);
     assert.equal(await asyncStep({ number: 4 }), 5);
@@ -283,10 +320,10 @@ test("isolates identical module-level variable names across modules", async () =
 
   await withGeneratedModules(plan, async (directory) => {
     const first = await loadStepFunction(
-      pathToFileURL(join(directory, "nodes/first.mjs")),
+      moduleFileURL(directory, plan.modules[0].filePath),
     );
     const second = await loadStepFunction(
-      pathToFileURL(join(directory, "nodes/second.mjs")),
+      moduleFileURL(directory, plan.modules[1].filePath),
     );
     assert.equal(await first({}), 2);
     assert.equal(await second({}), 11);
@@ -306,6 +343,7 @@ test("does not generate an inline module for an external step", () => {
   assert.equal(Object.hasOwn(plan.modules[0], "filePath"), false);
   assert.equal(Object.hasOwn(plan.modules[0], "source"), false);
   assert.equal(plan.modules[1].kind, "inline");
+  assert.equal(plan.modules[1].filePath, "nodes/1.mjs");
 });
 
 test("preserves external src and the original workflow source path", () => {
@@ -319,132 +357,9 @@ test("preserves external src and the original workflow source path", () => {
   assert.equal(plan.modules[0].kind, "external");
   assert.equal(plan.modules[0].src, "../lib/load.ts");
   assert.equal(plan.modules[0].sourcePath, "workflows/calculate.xml");
+  assert.deepEqual(plan.modules[0].path, [0, 0]);
+  assert.equal(plan.modules[0].id, "load");
 });
-
-test("sanitizes path traversal and special characters", () => {
-  const plan = generateFunctionModules(
-    workflowNode("calculate.xml", [
-      inlineStep("../escape", "export default function () { return 1; }"),
-      inlineStep("a/b\\c", "export default function () { return 2; }"),
-      inlineStep("..", "export default function () { return 3; }"),
-      scopeNode("..\\scope", [
-        inlineStep("ok", "export default function () { return 4; }"),
-      ]),
-    ]),
-  );
-
-  for (const module of plan.modules) {
-    assertSafeRelativePath(module.filePath);
-  }
-});
-
-test("disambiguates ids that collide after sanitization", () => {
-  const plan = generateFunctionModules(
-    workflowNode("calculate.xml", [
-      inlineStep("a/b", "export default function () { return 1; }"),
-      inlineStep("a_b", "export default function () { return 2; }"),
-    ]),
-  );
-
-  assert.notEqual(plan.modules[0].filePath, plan.modules[1].filePath);
-  assertSafeRelativePath(plan.modules[0].filePath);
-  assertSafeRelativePath(plan.modules[1].filePath);
-});
-
-test("disambiguates case-insensitive filename collisions", () => {
-  const plan = generateFunctionModules(
-    workflowNode("calculate.xml", [
-      inlineStep("Prepare", "export default function () { return 1; }"),
-      inlineStep("prepare", "export default function () { return 2; }"),
-    ]),
-  );
-
-  assert.notEqual(
-    plan.modules[0].filePath.toLowerCase(),
-    plan.modules[1].filePath.toLowerCase(),
-  );
-});
-
-test("disambiguates anonymous names that collide with user ids", () => {
-  const plan = generateFunctionModules(
-    workflowNode("calculate.xml", [
-      inlineStep(undefined, "export default function () { return 1; }"),
-      inlineStep("step-0", "export default function () { return 2; }"),
-    ]),
-  );
-
-  assert.equal(plan.modules[0].filePath, "nodes/step-0.mjs");
-  assert.notEqual(plan.modules[1].filePath, "nodes/step-0.mjs");
-});
-
-test("disambiguates file and directory name collisions", () => {
-  const plan = generateFunctionModules(
-    workflowNode("calculate.xml", [
-      inlineStep("calc", "export default function () { return 1; }"),
-      scopeNode("calc.mjs", [
-        inlineStep("inner", "export default function () { return 2; }"),
-      ]),
-    ]),
-  );
-
-  const fileName = plan.modules[0].filePath.slice("nodes/".length);
-  const directoryName = plan.modules[1].filePath.split("/")[1];
-  assert.notEqual(fileName.toLowerCase(), directoryName.toLowerCase());
-  assertSafeRelativePath(plan.modules[0].filePath);
-  assertSafeRelativePath(plan.modules[1].filePath);
-});
-
-test("sanitizes Windows reserved filenames", () => {
-  const plan = generateFunctionModules(
-    workflowNode("calculate.xml", [
-      inlineStep("CON", "export default function () { return 1; }"),
-      inlineStep("nul", "export default function () { return 2; }"),
-      inlineStep("COM1", "export default function () { return 3; }"),
-    ]),
-  );
-
-  for (const module of plan.modules) {
-    const stem = module.filePath.slice("nodes/".length, -".mjs".length);
-    assert.equal(/^(con|nul|com1)(\.|$)/i.test(stem), false);
-    assertSafeRelativePath(module.filePath);
-  }
-});
-
-test("shortens overly long filename components", () => {
-  const longId = `step-${"a".repeat(300)}`;
-  const plan = generateFunctionModules(
-    workflowNode("calculate.xml", [
-      inlineStep(longId, "export default function () { return 1; }"),
-      inlineStep(`${longId}-other`, "export default function () { return 2; }"),
-    ]),
-  );
-
-  for (const module of plan.modules) {
-    const component = module.filePath.slice("nodes/".length);
-    assert.equal(utf8ByteLength(component) <= 255, true);
-    assertSafeRelativePath(module.filePath);
-  }
-  assert.notEqual(plan.modules[0].filePath, plan.modules[1].filePath);
-});
-
-function utf8ByteLength(value) {
-  return new TextEncoder().encode(value).length;
-}
-
-function pathComponents(filePath) {
-  return filePath.split("/");
-}
-
-function assertComponentByteLimits(filePath) {
-  for (const component of pathComponents(filePath)) {
-    assert.equal(utf8ByteLength(component) <= 255, true);
-  }
-}
-
-function assertWellFormedUnicode(value) {
-  assert.equal(value.includes("\uFFFD"), false);
-  encodeURIComponent(value);
-}
 
 test("generates an empty plan for a workflow with no steps", () => {
   const plan = generateFunctionModules(
@@ -453,175 +368,6 @@ test("generates an empty plan for a workflow with no steps", () => {
 
   assert.equal(plan.sourcePath, "empty.xml");
   assert.deepEqual(plan.modules, []);
-});
-
-test("shortens overly long Chinese ids by UTF-8 bytes", async () => {
-  const longId = "步".repeat(120);
-  const plan = generateFunctionModules(
-    workflowNode("calculate.xml", [
-      inlineStep(longId, "export default function () { return 11; }\n"),
-      inlineStep(`${longId}二`, "export default function () { return 12; }\n"),
-    ]),
-  );
-
-  assert.equal(plan.modules[0].id, longId);
-  assert.equal(plan.modules[1].id, `${longId}二`);
-  assert.notEqual(plan.modules[0].filePath, plan.modules[1].filePath);
-  for (const module of plan.modules) {
-    assertSafeRelativePath(module.filePath);
-    assertComponentByteLimits(module.filePath);
-    assertWellFormedUnicode(module.filePath);
-  }
-
-  await withGeneratedModules(plan, async (directory) => {
-    const first = await loadStepFunction(
-      pathToFileURL(join(directory, ...plan.modules[0].filePath.split("/"))),
-    );
-    const second = await loadStepFunction(
-      pathToFileURL(join(directory, ...plan.modules[1].filePath.split("/"))),
-    );
-    assert.equal(await first({}), 11);
-    assert.equal(await second({}), 12);
-  });
-});
-
-test("shortens overly long emoji ids without breaking code points", async () => {
-  const longId = "😀".repeat(80);
-  const plan = generateFunctionModules(
-    workflowNode("calculate.xml", [
-      inlineStep(longId, "export default function () { return 21; }\n"),
-      inlineStep(`${longId}😃`, "export default function () { return 22; }\n"),
-    ]),
-  );
-
-  assert.equal(plan.modules[0].id, longId);
-  assert.notEqual(plan.modules[0].filePath, plan.modules[1].filePath);
-  for (const module of plan.modules) {
-    assertSafeRelativePath(module.filePath);
-    assertComponentByteLimits(module.filePath);
-    assertWellFormedUnicode(module.filePath);
-  }
-
-  await withGeneratedModules(plan, async (directory) => {
-    const first = await loadStepFunction(
-      pathToFileURL(join(directory, ...plan.modules[0].filePath.split("/"))),
-    );
-    assert.equal(await first({}), 21);
-  });
-});
-
-test("disambiguates NFC and NFD equivalent names", async () => {
-  const nfc = "café";
-  const nfd = "cafe\u0301";
-  assert.notEqual(nfc, nfd);
-  assert.equal(nfc.normalize("NFC"), nfd.normalize("NFC"));
-
-  const plan = generateFunctionModules(
-    workflowNode("calculate.xml", [
-      inlineStep(nfc, "export default function () { return 31; }\n"),
-      inlineStep(nfd, "export default function () { return 32; }\n"),
-    ]),
-  );
-
-  assert.equal(plan.modules[0].id, nfc);
-  assert.equal(plan.modules[1].id, nfd);
-  assert.notEqual(
-    plan.modules[0].filePath.normalize("NFC").toLowerCase(),
-    plan.modules[1].filePath.normalize("NFC").toLowerCase(),
-  );
-
-  await withGeneratedModules(plan, async (directory) => {
-    const first = await loadStepFunction(
-      pathToFileURL(join(directory, ...plan.modules[0].filePath.split("/"))),
-    );
-    const second = await loadStepFunction(
-      pathToFileURL(join(directory, ...plan.modules[1].filePath.split("/"))),
-    );
-    assert.equal(await first({}), 31);
-    assert.equal(await second({}), 32);
-  });
-});
-
-test("disambiguates Unicode case-insensitive filename collisions", async () => {
-  const plan = generateFunctionModules(
-    workflowNode("calculate.xml", [
-      inlineStep("Äpfel", "export default function () { return 41; }\n"),
-      inlineStep("äpfel", "export default function () { return 42; }\n"),
-    ]),
-  );
-
-  assert.equal(plan.modules[0].id, "Äpfel");
-  assert.equal(plan.modules[1].id, "äpfel");
-  assert.notEqual(
-    plan.modules[0].filePath.normalize("NFC").toLowerCase(),
-    plan.modules[1].filePath.normalize("NFC").toLowerCase(),
-  );
-
-  await withGeneratedModules(plan, async (directory) => {
-    const first = await loadStepFunction(
-      pathToFileURL(join(directory, ...plan.modules[0].filePath.split("/"))),
-    );
-    const second = await loadStepFunction(
-      pathToFileURL(join(directory, ...plan.modules[1].filePath.split("/"))),
-    );
-    assert.equal(await first({}), 41);
-    assert.equal(await second({}), 42);
-  });
-});
-
-test("disambiguates names that collide after Unicode truncation", async () => {
-  const prefix = "漢".repeat(90);
-  const plan = generateFunctionModules(
-    workflowNode("calculate.xml", [
-      inlineStep(`${prefix}甲`, "export default function () { return 51; }\n"),
-      inlineStep(`${prefix}乙`, "export default function () { return 52; }\n"),
-    ]),
-  );
-
-  assert.notEqual(plan.modules[0].filePath, plan.modules[1].filePath);
-  for (const module of plan.modules) {
-    assertComponentByteLimits(module.filePath);
-    assertWellFormedUnicode(module.filePath);
-  }
-
-  await withGeneratedModules(plan, async (directory) => {
-    const first = await loadStepFunction(
-      pathToFileURL(join(directory, ...plan.modules[0].filePath.split("/"))),
-    );
-    const second = await loadStepFunction(
-      pathToFileURL(join(directory, ...plan.modules[1].filePath.split("/"))),
-    );
-    assert.equal(await first({}), 51);
-    assert.equal(await second({}), 52);
-  });
-});
-
-test("sanitizes Windows superscript reserved filenames", async () => {
-  const reserved = ["COM¹", "COM²", "COM³", "LPT¹", "LPT²", "LPT³"];
-  const plan = generateFunctionModules(
-    workflowNode(
-      "calculate.xml",
-      reserved.map((id, index) =>
-        inlineStep(id, `export default function () { return ${60 + index}; }\n`),
-      ),
-    ),
-  );
-
-  for (const [index, module] of plan.modules.entries()) {
-    const stem = module.filePath.slice("nodes/".length, -".mjs".length);
-    assert.equal(/^(com[¹²³]|lpt[¹²³])(\.|$)/i.test(stem), false);
-    assert.equal(module.id, reserved[index]);
-    assertSafeRelativePath(module.filePath);
-  }
-
-  await withGeneratedModules(plan, async (directory) => {
-    for (const [index, module] of plan.modules.entries()) {
-      const step = await loadStepFunction(
-        pathToFileURL(join(directory, ...module.filePath.split("/"))),
-      );
-      assert.equal(await step({}), 60 + index);
-    }
-  });
 });
 
 test("does not load or execute user source during generation", () => {
