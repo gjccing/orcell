@@ -1,7 +1,9 @@
 import type { ResourceOutcome } from "./resource-registry.js";
 import { captureConsole, type ConsoleLevel } from "./console-events.js";
 import { randomUUID } from "node:crypto";
-import { createWriteStream, type WriteStream } from "node:fs";
+import type { RunStateProjector } from "../events.js";
+import { dirname } from "node:path";
+import { mkdirSync, createWriteStream, type WriteStream } from "node:fs";
 import { finished } from "node:stream/promises";
 import {
   getRuntimeContext,
@@ -33,6 +35,8 @@ type EventData =
   | { type: "resource.retained" | "resource.releasing" | "resource.released" | "resource.failed";
       instanceId: string; resourceId: number; taskId?: string; durationMs?: number }
   | (TaskIdentity & { type: "stdout" | "stderr"; level: ConsoleLevel; text: string; parentTaskId?: string })
+  | (TaskIdentity & { type: "context.node.committed"; nodeId: string })
+  | (ContainerInfo & { type: "container.returned" })
   | { type: "workflow.started" }
   | { type: "workflow.input"; input: unknown }
   | { type: `workflow.${Terminal}`; durationMs: number }
@@ -77,11 +81,18 @@ function message(error: unknown): string {
   }
 }
 
-export function createTrace(entryPath: string, options: ObservationOptions) {
-  const { onEvent, logPath, includeValues, onLogError, eventSink } = options;
-  if (!onEvent && !eventSink && logPath === undefined) return undefined;
+export type RunMonitor = {
+  runId: string;
+  projector: RunStateProjector;
+  listeners: Set<NonNullable<ObservationOptions["onEvent"]>>;
+  autoPath: boolean;
+};
 
-  const runId = randomUUID();
+export function createTrace(entryPath: string, options: ObservationOptions, monitor?: RunMonitor) {
+  const { onEvent, logPath, includeValues, onLogError, eventSink } = options;
+  if (!monitor && !onEvent && !eventSink && logPath === undefined) return undefined;
+
+  const runId = monitor?.runId ?? randomUUID();
   const recording = options.captureConsole ? captureConsole() : undefined;
   const start = performance.now();
   let sequence = 0;
@@ -105,6 +116,7 @@ export function createTrace(entryPath: string, options: ObservationOptions) {
 
   if (logPath !== undefined) {
     try {
+      if (monitor?.autoPath) mkdirSync(dirname(logPath), { recursive: true });
       stream = createWriteStream(logPath, { flags: "a", mode: 0o600 });
       flushed = finished(stream).catch(report);
     } catch (error) {
@@ -126,6 +138,20 @@ export function createTrace(entryPath: string, options: ObservationOptions) {
   }
 
   function deliver(event: WorkflowEvent) {
+    if (monitor) {
+      try {
+        monitor.projector.apply(event);
+      } catch (error) {
+        report(error);
+      }
+      for (const listener of [...monitor.listeners]) {
+        try {
+          void Promise.resolve(listener(structuredClone(event))).catch(report);
+        } catch (error) {
+          report(error);
+        }
+      }
+    }
     if (stream?.writable) {
       try {
         stream.write(serialize(event) + "\n");
@@ -206,6 +232,7 @@ export function createTrace(entryPath: string, options: ObservationOptions) {
           emit({ ...fields, type: `output.${outcome.status}`, durationMs: performance.now() - outputStart }, outcome.status === "completed" ? undefined : outcome);
         },
         end(outcome: TaskOutcome) {
+          if (outcome.status === "completed") emit({ ...fields, type: "container.returned" });
           if (!parentInstanceId && outcome.status === "cancelled") rootCancellation = outcome;
           emit({ ...fields, type: `container.${outcome.status}`, durationMs: performance.now() - start }, outcome.status === "completed" ? undefined : outcome);
         },
@@ -253,6 +280,9 @@ export function createTrace(entryPath: string, options: ObservationOptions) {
         start() {
           started = performance.now();
           emit({ ...fields, type: "task.started" });
+        },
+        committed(nodeId: string) {
+          emit({ ...fields, type: "context.node.committed", nodeId });
         },
         settle(outcome: TaskOutcome) {
           emit({

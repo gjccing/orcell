@@ -64,7 +64,35 @@ Run only trusted workflows. Expressions and steps run as JavaScript with the hos
 
 ## Execution logs
 
-Pass either or both options to the host. Rebuild older artifacts to enable the complete schema v2 event stream.
+Use `startWorkflow()` to monitor a run from the host. It returns a `RunHandle` immediately. Await `handle.result` for the workflow return value or failure.
+
+```js
+import { startWorkflow } from "orcell";
+
+const handle = startWorkflow(artifact.entryPath, { number: 4 }, {
+  captureConsole: true,
+  historyLimit: 64,
+});
+const unsubscribe = handle.subscribe(event => {
+  if (event.type === "task.failed") console.error(event.nodeId, event.error);
+});
+try {
+  console.log(await handle.result);
+} finally {
+  unsubscribe();
+  console.log(handle.runId, handle.logPath);
+  console.table(handle.getRunSnapshot().nodes);
+}
+```
+
+- Each handle automatically writes `.workflow/<timestamp>-<runId>.jsonl` under the working directory. Use `logDirectory` to change the auto-created directory, `logPath` for a specific file, or `logPath: false` for memory-only monitoring. An explicit path takes precedence. File errors go to `onLogError` or a warning.
+- Pass an external `signal` or call `handle.abort(reason)` for cooperative cancellation. The combined signal is available as `handle.signal`. Subscriptions receive future events as independent copies. Subscriber promises do not delay completion.
+- `historyLimit` applies independently to general events, console events, resource events, finished tasks and finished containers. Active records, outcome counts, the first failure per node and the terminal event survive eviction. Zero retains no finished history. This limit does not truncate JSONL files or change result retention for `wait()`.
+- `nodes` counts starts, completions, failures and cancellations. A pending cancellation may have no start. A failing node retains `failedTaskId` and `firstError` even when another invocation is cancelled later.
+
+### Configure logging without a handle
+
+Rebuild older artifacts to enable the complete schema v2 event stream.
 
 ```js
 await runWorkflow(artifact.entryPath, { number: 4 }, {
@@ -79,7 +107,7 @@ await runWorkflow(artifact.entryPath, { number: 4 }, {
 });
 ```
 
-- Logging is off by default. Each run has a unique `runId`, increasing `sequence`, UTC `timestamp` and absolute `entryPath`. The host exports the TypeScript type `WorkflowEvent`.
+- Logging for `runWorkflow()` is off by default. Each run has a unique `runId`, increasing `sequence`, UTC `timestamp` and absolute `entryPath`. The host exports the TypeScript type `WorkflowEvent`.
 - Workflow and task events use `started`, `completed`, `failed` and `cancelled` suffixes. Terminal events include elapsed milliseconds when execution started. A pending task can be cancelled before it starts.
 - Match steps and scopes by `taskId`. Task events identify the owning container, node key, optional XML ID, node kind, scheduling mode and, when available, the parent task. Repeated calls to the same node get distinct task IDs.
 - Set `includeValues: true` to receive `workflow.input` and `task.input` after binding and `output` on success. These are isolated snapshots. Failure messages may contain sensitive data even with values disabled. Console capture is independent of value capture.
@@ -115,6 +143,8 @@ console.table(replay.nodes);
 ```
 
 - `workflow.definition` includes the XML path, source positions, node catalog, Node version, PID and a SHA-256 identity of the compiled model. External module contents are outside this identity. Match by `nodeKey` across repeated invocations within the same definition.
+- `context.node.committed` records a successful write to `nodes` for a named default task. Explicit and anonymous results do not write there. The task record exposes this as `committed`.
+- `output.completed` records successful evaluation. `container.returned` records acceptance after cleanup. A container can evaluate output and still fail or be cancelled before returning. See `outputStatus` and `returned` in the container record.
 - Container events record parent/child instance IDs and draining. Output events measure evaluation. Successful values appear on the task or workflow completion. Resource events track retention, release and cleanup failures by instance and resource ID.
 - `eventSink` receives isolated snapshots in order. The host awaits writes and optional `flush()` and `close()` before settling. Sinks must settle independently of the workflow. Use `onEvent` for fire-and-forget callbacks.
 - Live history defaults to 64 recent events while aggregate node counts persist. Replay keeps full history unless given a `limit`. Select a `runId` for multi-run files. Replay checks sequence order, tolerates a partial final write and reports `unknown` for a missing terminal event. It accepts v2 and the earlier unversioned rewrite format. The archived v1 engine uses a different schema.

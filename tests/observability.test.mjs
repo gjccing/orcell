@@ -1,9 +1,10 @@
+import { replayRunEvents } from "orcell/events";
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
-import { buildWorkflow, runWorkflow, CancellationError } from "orcell";
+import { buildWorkflow, runWorkflow, startWorkflow, CancellationError } from "orcell";
 import { getSignal } from "orcell/runtime";
 
 async function fixture(t, xml) {
@@ -239,7 +240,7 @@ test("links scope output failures to the parent task and instance", async (t) =>
 });
 
 test("projects live and replayed nodes including unexecuted nodes, bounded history and mixed runs", async (t) => {
-  const { RunStateProjector, replayRunEvents } = await import("orcell/events");
+  const { RunStateProjector } = await import("orcell/events");
   const { entry, logPath, read } = await fixture(t, `
     <step id="first"><![CDATA[
       import { unschedule } from "orcell/runtime";
@@ -290,4 +291,177 @@ test("awaits isolated subscribers and reports sink failures without replacing su
   assert.equal(seen[0], "workflow.started");
   assert.deepEqual(seen.slice(-3), ["workflow.completed", "flush", "close"]);
   assert.deepEqual(errors, ["Event subscriber failed", "flush", "close"]);
+});
+
+test("run handles create isolated files and preserve live/replay parity", async t => {
+  const { entry, dir } = await fixture(t);
+  const options = { logDirectory: join(dir, "nested", "history"), historyLimit: 2 };
+  const handles = [startWorkflow(entry, {}, options), startWorkflow(entry, {}, options)];
+  assert.notEqual(handles[0].runId, handles[1].runId);
+  assert.notEqual(handles[0].logPath, handles[1].logPath);
+  for (const handle of handles) {
+    assert.equal(handle.getRunSnapshot().runId, handle.runId);
+    assert.ok(handle.logPath.endsWith(handle.runId + ".jsonl"));
+    assert.equal((await handle.result).left, 20);
+    const snapshot = handle.getRunSnapshot();
+    assert.deepEqual(await replayRunEvents(handle.logPath, { limit: 2 }), snapshot);
+    assert.equal(snapshot.totals.tasks.started, 5);
+    assert.equal(snapshot.totals.containers.completed, 3);
+    assert.equal(snapshot.tasks.length, 2);
+    assert.equal(snapshot.containers.length, 2);
+    assert.ok(snapshot.containers.every(c => c.returned && c.outputStatus === "completed"));
+  }
+});
+
+test("commit events identify named defaults and exclude explicit and anonymous results", async t => {
+  const { entry } = await fixture(t, `
+    <step id="caller"><![CDATA[
+      import { invoke, wait } from "orcell/runtime";
+      export default () => wait(invoke("work"));
+    ]]></step>
+    <step id="work">export default () => 7</step>
+    <step>export default () => 9</step>
+    <output>nodes.work</output>`);
+  const handle = startWorkflow(entry, {}, { logPath: false, includeValues: true });
+  assert.equal(handle.logPath, undefined);
+  assert.equal(await handle.result, 7);
+  const { tasks, history } = handle.getRunSnapshot();
+  assert.equal(tasks.length, 4);
+  assert.equal(tasks.filter(task => task.committed).length, 2);
+  const commits = history.filter(e => e.type === "context.node.committed");
+  assert.deepEqual(commits.map(e => e.nodeId), ["caller", "work"]);
+  for (const task of tasks) {
+    assert.equal(task.committed, task.mode === "default" && !!task.nodeId);
+    assert.equal(task.committed, commits.some(e => e.taskId === task.taskId));
+  }
+  const types = history.map(e => e.type);
+  assert.ok(types.indexOf("output.completed") < types.indexOf("container.returned"));
+  assert.ok(types.indexOf("container.returned") < types.indexOf("container.completed"));
+});
+
+test("parallel sibling cancellation cannot hide the original failure after eviction", async t => {
+  const { entry } = await fixture(t, `
+    <step id="start"><![CDATA[
+      import {invoke,unschedule} from "orcell/runtime";
+      export default () => {
+        unschedule("work");
+        invoke("work", { fail: false });
+        invoke("work", { fail: true });
+      }
+    ]]></step>
+    <step id="work"><input name="fail"/><![CDATA[
+      import {getSignal} from "orcell/runtime";
+      export default ({fail}) => {
+        if (fail) throw new Error("root cause");
+        const signal = getSignal();
+        signal.throwIfAborted();
+        return new Promise((_, reject) =>
+          signal.addEventListener("abort", () => reject(signal.reason)));
+      }
+    ]]></step>`);
+  for (const historyLimit of [0, 1, 64]) {
+    const handle = startWorkflow(entry, {}, { logPath: false, historyLimit });
+    let failedId;
+    handle.subscribe(e => { if (e.type === "task.failed") failedId = e.taskId; });
+    await assert.rejects(handle.result, /root cause/);
+    const snapshot = handle.getRunSnapshot();
+    const worker = snapshot.nodes.find(n => n.nodeId === "work");
+    assert.equal(worker.status, "failed");
+    assert.equal(worker.firstError, "root cause");
+    assert.ok(failedId);
+    assert.equal(worker.failedTaskId, failedId);
+    assert.equal(worker.started, 2);
+    assert.equal(worker.active, 0);
+    assert.equal(worker.failed, 1);
+    assert.equal(worker.cancelled, 1);
+    assert.equal(snapshot.tasks.length, Math.min(historyLimit, 3));
+    assert.equal(snapshot.status, "failed");
+  }
+});
+
+test("abort, subscription and active records work with zero history", async t => {
+  const { entry } = await fixture(t, `
+    <step id="hold"><![CDATA[
+      import { retain } from "orcell/runtime";
+      export default () => { retain(() => {}); };
+    ]]></step>`);
+  const handle = startWorkflow(entry, {}, { logPath: false, historyLimit: 0 });
+  const seen = [];
+  const unsubscribe = handle.subscribe(e => {
+    seen.push(e.type);
+    e.type = "changed";
+    unsubscribe();
+  });
+  let live;
+  handle.subscribe(e => {
+    if (e.type === "task.started") live = handle.getRunSnapshot();
+    if (e.type === "resource.retained") handle.abort("requested");
+  });
+  await assert.rejects(handle.result, CancellationError);
+  assert.deepEqual(seen, ["workflow.started"]);
+  assert.equal(handle.signal.reason, "requested");
+  assert.equal(live.tasks[0].status, "running");
+  assert.equal(live.containers[0].status, "running");
+  const snapshot = handle.getRunSnapshot();
+  assert.equal(snapshot.status, "cancelled");
+  assert.deepEqual(snapshot.tasks, []);
+  assert.deepEqual(snapshot.containers, []);
+  assert.deepEqual(snapshot.history, []);
+});
+
+test("console floods cannot evict resource and task history", async t => {
+  const { entry } = await fixture(t, `
+    <step id="print"><![CDATA[
+      import { retain } from "orcell/runtime";
+      export default async () => {
+        const release = retain(() => {});
+        await release();
+        for (let i = 0; i < 5; i++) console.log("event", i);
+        return { n: 42 };
+      }
+    ]]></step>`);
+  const handle = startWorkflow(entry, {}, {
+    logPath: false, historyLimit: 2, captureConsole: true, includeValues: true,
+  });
+  await handle.result;
+  const snapshot = handle.getRunSnapshot();
+  assert.equal(snapshot.console.length, 2);
+  assert.equal(snapshot.resources.at(-1).type, "resource.released");
+  assert.equal(snapshot.tasks[0].output.n, 42);
+  snapshot.tasks[0].output.n = 0;
+  assert.equal(handle.getRunSnapshot().tasks[0].output.n, 42);
+});
+
+test("default handle path and external cancellation match replay", async t => {
+  const { entry } = await fixture(t);
+  const handle = startWorkflow(entry, {}, { signal: AbortSignal.abort("outside") });
+  t.after(() => rm(handle.logPath, { force: true }));
+  assert.equal(dirname(handle.logPath), resolve(".workflow"));
+  await assert.rejects(handle.result, CancellationError);
+  assert.equal(handle.signal.reason, "outside");
+  assert.equal(handle.getRunSnapshot().terminal.reason, "outside");
+  assert.deepEqual(await replayRunEvents(handle.logPath), handle.getRunSnapshot());
+});
+
+test("a failed auto log directory and throwing listeners leave live results intact", async t => {
+  const { dir, entry } = await fixture(t);
+  const file = join(dir, "blocked");
+  await writeFile(file, "keep");
+  const errors = [];
+  const handle = startWorkflow(entry, {}, {
+    logDirectory: file, onLogError: e => errors.push(e.message),
+  });
+  const off = handle.subscribe(() => {
+    off();
+    throw new Error("broken subscriber");
+  });
+  handle.subscribe(e => {
+    if (e.type === "workflow.completed") handle.abort("too late");
+  });
+  assert.equal((await handle.result).left, 20);
+  assert.equal(handle.signal.aborted, false);
+  assert.equal(handle.getRunSnapshot().status, "completed");
+  assert.equal(errors.length, 2);
+  assert.ok(errors.includes("broken subscriber"));
+  assert.equal(await readFile(file, "utf8"), "keep");
 });

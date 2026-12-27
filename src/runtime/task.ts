@@ -50,6 +50,7 @@ export type Task = {
   getStatus(): TaskStatus;
   snapshot(): TaskSnapshot;
 
+  recordCommit?(nodeId: string): void;
   start(): void;
   complete(result: unknown): void;
   fail(error: unknown): void;
@@ -92,6 +93,7 @@ export function createTask(
   return {
     taskId: identity.taskId,
     signal: controller.signal,
+    ...(observation && { recordCommit: observation.committed }),
     getStatus() {
       return status;
     },

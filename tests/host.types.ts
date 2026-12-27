@@ -1,6 +1,9 @@
 import {
   buildWorkflow,
   runWorkflow,
+  startWorkflow,
+  type RunHandle,
+  type WorkflowStartOptions,
   WorkflowStructureError,
   XmlParseError,
   CancellationError,
@@ -76,3 +79,18 @@ const observed: WorkflowRunOptions = {
   },
 };
 void observed;
+
+const startOptions: WorkflowStartOptions = { logPath: false, historyLimit: 4 };
+const handle: RunHandle = startWorkflow("workflow.gen.mjs", {}, startOptions);
+const unsubscribe = handle.subscribe(event => {
+  if (event.type === "context.node.committed") {
+    const id: string = event.nodeId;
+    void id;
+  }
+});
+unsubscribe();
+const total: number = handle.getRunSnapshot().totals.tasks.failed;
+void total;
+handle.abort("stop");
+// @ts-expect-error a handle's identity cannot be overwritten
+handle.runId = "other";

@@ -194,6 +194,7 @@ async function executeTask(
 
     if (publishDefaultResult && node.id !== undefined) {
       context.setNodeResult(node.id, isolated);
+      task.recordCommit?.(node.id);
     }
     if (task.signal.aborted) {
       finishCancelledTask(task);

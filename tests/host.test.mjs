@@ -810,6 +810,7 @@ test("keeps the package public export boundary", async () => {
     "XmlParseError",
     "buildWorkflow",
     "runWorkflow",
+    "startWorkflow",
   ]);
 
   const runtime = await import("orcell/runtime");
