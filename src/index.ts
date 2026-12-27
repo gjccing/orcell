@@ -56,16 +56,16 @@ export async function runWorkflow(
   const isolatedSupplied = snapshotInputValues(supplied);
   const signal = options.signal;
   const entryUrl = pathToFileURL(resolve(entryPath)).href;
-  const loaded = await import(entryUrl);
-  if (typeof loaded.default !== "function") {
-    throw new Error("Workflow entry default export must be a function");
-  }
+  return runWithoutRuntimeContext(async () => {
+    const loaded = await import(entryUrl);
+    if (typeof loaded.default !== "function") {
+      throw new Error("Workflow entry default export must be a function");
+    }
 
-  const run = loaded.default as (
-    supplied: InputValues,
-    options: WorkflowRunOptions,
-  ) => Promise<unknown>;
-  return runWithoutRuntimeContext(() =>
-    run(isolatedSupplied, signal === undefined ? {} : { signal }),
-  );
+    const run = loaded.default as (
+      supplied: InputValues,
+      options: WorkflowRunOptions,
+    ) => Promise<unknown>;
+    return run(isolatedSupplied, signal === undefined ? {} : { signal });
+  });
 }

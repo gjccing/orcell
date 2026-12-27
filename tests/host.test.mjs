@@ -4,12 +4,13 @@ import {
   mkdir,
   mkdtemp,
   readdir,
+  readFile,
   rm,
   stat,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   CancellationError,
@@ -443,8 +444,9 @@ test("fails the workflow when a background task fails", async () => {
       `<workflow>
         <step id="start">
           <![CDATA[
-            import { invoke } from "orcell/runtime";
+            import { invoke, unschedule } from "orcell/runtime";
             export default function () {
+              unschedule("later");
               invoke("later");
               return 1;
             }
@@ -453,6 +455,8 @@ test("fails the workflow when a background task fails", async () => {
         <step id="later">
           <![CDATA[
             export default async function () {
+              globalThis.__orcellHostLaterRuns =
+                (globalThis.__orcellHostLaterRuns ?? 0) + 1;
               await Promise.resolve();
               throw new Error("background failed");
             }
@@ -462,11 +466,17 @@ test("fails the workflow when a background task fails", async () => {
       </workflow>`,
     );
 
-    const artifact = await buildWorkflow(sourcePath, outputDirectory);
-    await assert.rejects(
-      () => runWorkflow(artifact.entryPath),
-      /background failed/,
-    );
+    globalThis.__orcellHostLaterRuns = 0;
+    try {
+      const artifact = await buildWorkflow(sourcePath, outputDirectory);
+      await assert.rejects(
+        () => runWorkflow(artifact.entryPath),
+        /background failed/,
+      );
+      assert.equal(globalThis.__orcellHostLaterRuns, 1);
+    } finally {
+      delete globalThis.__orcellHostLaterRuns;
+    }
   });
 });
 
@@ -576,12 +586,39 @@ test("isolates context across different workflows", async () => {
   });
 });
 
+async function prependEntryTopLevelProbe(entryPath, marker) {
+  const original = await readFile(entryPath, "utf8");
+  const runtimeUrl = pathToFileURL(resolve("dist/runtime.js")).href;
+  await writeFile(
+    entryPath,
+    [
+      `import { invoke as __isolationInvoke } from ${JSON.stringify(runtimeUrl)};`,
+      "try {",
+      '  __isolationInvoke("secret");',
+      `  globalThis[${JSON.stringify(marker)}] = "leaked";`,
+      "} catch {",
+      `  globalThis[${JSON.stringify(marker)}] = "isolated";`,
+      "}",
+      original,
+    ].join("\n"),
+  );
+}
+
+function isolationProbeSource() {
+  return `(() => {
+    try {
+      globalThis.__orcellIsolationInvoke("secret");
+      return "leaked";
+    } catch {
+      return "isolated";
+    }
+  })()`;
+}
+
 test("does not inherit the caller runtime binding for a root workflow", async () => {
   await withWorkspace(async ({ sourceDirectory, outputDirectory }) => {
-    const childPath = await writeXml(
-      sourceDirectory,
-      "child.xml",
-      `<workflow>
+    const childXml = `<workflow>
+        <input name="fromInput"><![CDATA[${isolationProbeSource()}]]></input>
         <step id="probe">
           <![CDATA[
             import { invoke } from "orcell/runtime";
@@ -595,10 +632,24 @@ test("does not inherit the caller runtime binding for a root workflow", async ()
             }
           ]]>
         </step>
-        <output><![CDATA[nodes.probe]]></output>
-      </workflow>`,
+        <output name="input"><![CDATA[input.fromInput]]></output>
+        <output name="step"><![CDATA[nodes.probe]]></output>
+        <output name="output"><![CDATA[${isolationProbeSource()}]]></output>
+      </workflow>`;
+
+    const apiChildPath = await writeXml(
+      sourceDirectory,
+      "child-api.xml",
+      childXml,
     );
-    const childArtifact = await buildWorkflow(childPath, outputDirectory);
+    const entryChildPath = await writeXml(
+      sourceDirectory,
+      "child-entry.xml",
+      childXml,
+    );
+    const apiChild = await buildWorkflow(apiChildPath, outputDirectory);
+    const entryChild = await buildWorkflow(entryChildPath, outputDirectory);
+    await prependEntryTopLevelProbe(apiChild.entryPath, "__orcellApiTopLevel");
 
     const parentPath = await writeXml(
       sourceDirectory,
@@ -609,17 +660,34 @@ test("does not inherit the caller runtime binding for a root workflow", async ()
         </step>
         <step id="via-api">
           <![CDATA[
+            import { getSignal, invoke } from "orcell/runtime";
             import { runWorkflow } from "orcell";
             export default async function () {
-              return runWorkflow(${JSON.stringify(childArtifact.entryPath)});
+              globalThis.__orcellIsolationInvoke = invoke;
+              const child = await runWorkflow(${JSON.stringify(apiChild.entryPath)});
+              return {
+                topLevel: globalThis.__orcellApiTopLevel,
+                input: child.input,
+                step: child.step,
+                output: child.output,
+                parent: getSignal() instanceof AbortSignal ? "bound" : "lost",
+              };
             }
           ]]>
         </step>
         <step id="via-entry">
           <![CDATA[
+            import { getSignal, invoke } from "orcell/runtime";
             export default async function () {
-              const loaded = await import(${JSON.stringify(childArtifact.entryUrl)});
-              return loaded.default();
+              globalThis.__orcellIsolationInvoke = invoke;
+              const loaded = await import(${JSON.stringify(entryChild.entryUrl)});
+              const child = await loaded.default();
+              return {
+                input: child.input,
+                step: child.step,
+                output: child.output,
+                parent: getSignal() instanceof AbortSignal ? "bound" : "lost",
+              };
             }
           ]]>
         </step>
@@ -628,10 +696,22 @@ test("does not inherit the caller runtime binding for a root workflow", async ()
       </workflow>`,
     );
 
-    const parent = await buildWorkflow(parentPath, outputDirectory);
-    const output = await runWorkflow(parent.entryPath);
-    assert.equal(output.api, "isolated");
-    assert.equal(output.entry, "isolated");
+    try {
+      const parent = await buildWorkflow(parentPath, outputDirectory);
+      const output = await runWorkflow(parent.entryPath);
+      assert.equal(output.api.topLevel, "isolated");
+      assert.equal(output.api.input, "isolated");
+      assert.equal(output.api.step, "isolated");
+      assert.equal(output.api.output, "isolated");
+      assert.equal(output.api.parent, "bound");
+      assert.equal(output.entry.input, "isolated");
+      assert.equal(output.entry.step, "isolated");
+      assert.equal(output.entry.output, "isolated");
+      assert.equal(output.entry.parent, "bound");
+    } finally {
+      delete globalThis.__orcellApiTopLevel;
+      delete globalThis.__orcellIsolationInvoke;
+    }
   });
 });
 
