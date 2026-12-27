@@ -878,3 +878,209 @@ test("supports source paths with spaces and special characters", async () => {
     "source dir #1 (copy)+&",
   );
 });
+
+async function withOutsideWorkspace(run) {
+  const sourceDirectory = await mkdtemp(join(tmpdir(), "orcell-outside-src-"));
+  const outputDirectory = await mkdtemp(join(tmpdir(), "orcell-outside-out-"));
+  try {
+    await run({ sourceDirectory, outputDirectory });
+  } finally {
+    await rm(sourceDirectory, { recursive: true, force: true });
+    await rm(outputDirectory, { recursive: true, force: true });
+  }
+}
+
+async function writeFakeOrcellPackage(directory) {
+  const packageDirectory = join(directory, "node_modules", "orcell");
+  await mkdir(packageDirectory, { recursive: true });
+  await writeFile(
+    join(packageDirectory, "package.json"),
+    JSON.stringify({
+      name: "orcell",
+      type: "module",
+      exports: {
+        "./runtime": "./runtime.js",
+      },
+    }),
+  );
+  await writeFile(
+    join(packageDirectory, "runtime.js"),
+    [
+      "export const foreign = true;",
+      "export function getSignal() {",
+      '  throw new Error("resolved a foreign orcell package");',
+      "}",
+      "",
+    ].join("\n"),
+  );
+}
+
+test("resolves orcell/runtime for generated modules outside the repository", async () => {
+  await withOutsideWorkspace(async ({ sourceDirectory, outputDirectory }) => {
+    const sourcePath = join(sourceDirectory, "outside-runtime.xml");
+    await writeFile(sourcePath, "<workflow></workflow>\n");
+
+    const artifact = await buildWorkflowArtifact(
+      workflowNode(
+        sourcePath,
+        [
+          inlineStep(
+            "prepare",
+            [
+              'import { getSignal } from "orcell/runtime";',
+              "export default function () {",
+              "  return getSignal() instanceof AbortSignal;",
+              "}",
+            ].join("\n"),
+          ),
+        ],
+        [],
+        [output("nodes.prepare")],
+      ),
+      outputDirectory,
+    );
+
+    const runWorkflow = await loadArtifact(artifact);
+    assert.equal(await runWorkflow(), true);
+  });
+});
+
+test("keeps generated modules on the shared runtime when a local orcell package exists", async () => {
+  await withOutsideWorkspace(async ({ sourceDirectory, outputDirectory }) => {
+    const sourcePath = join(sourceDirectory, "foreign-runtime.xml");
+    await writeFile(sourcePath, "<workflow></workflow>\n");
+    await writeFakeOrcellPackage(sourceDirectory);
+
+    const artifact = await buildWorkflowArtifact(
+      workflowNode(
+        sourcePath,
+        [
+          inlineStep(
+            "prepare",
+            [
+              'import { getSignal } from "orcell/runtime";',
+              "export default function () {",
+              "  return getSignal() instanceof AbortSignal;",
+              "}",
+            ].join("\n"),
+          ),
+        ],
+        [],
+        [output("nodes.prepare")],
+      ),
+      outputDirectory,
+    );
+
+    const runWorkflow = await loadArtifact(artifact);
+    assert.equal(await runWorkflow(), true);
+  });
+});
+
+test("does not change orcell/runtime resolution for non-generated modules", async () => {
+  await withOutsideWorkspace(async ({ sourceDirectory, outputDirectory }) => {
+    const sourcePath = join(sourceDirectory, "native-runtime.xml");
+    await writeFile(sourcePath, "<workflow></workflow>\n");
+
+    const outsideImporter = await writeSourceFile(
+      sourceDirectory,
+      "outside-importer.mjs",
+      'export { getSignal } from "orcell/runtime";\n',
+    );
+    await assert.rejects(
+      () => import(pathToFileURL(outsideImporter).href),
+      { code: "ERR_MODULE_NOT_FOUND" },
+    );
+
+    const artifact = await buildWorkflowArtifact(
+      workflowNode(
+        sourcePath,
+        [inlineStep("prepare", "export default function () { return 1; }")],
+        [],
+        [output("nodes.prepare")],
+      ),
+      outputDirectory,
+    );
+    await loadArtifact(artifact);
+
+    await assert.rejects(
+      () => import(`${pathToFileURL(outsideImporter).href}?after-hook`),
+      { code: "ERR_MODULE_NOT_FOUND" },
+    );
+
+    const fakeDirectory = join(sourceDirectory, "foreign-package");
+    await mkdir(fakeDirectory);
+    await writeFakeOrcellPackage(fakeDirectory);
+    const foreignImporter = await writeSourceFile(
+      fakeDirectory,
+      "foreign-importer.mjs",
+      'export { foreign } from "orcell/runtime";\n',
+    );
+    const foreignModule = await import(pathToFileURL(foreignImporter).href);
+    assert.equal(foreignModule.foreign, true);
+  });
+});
+
+test("loads external src values that contain spaces, hash, percent, and unicode", async () => {
+  await withWorkspace(async ({ sourceDirectory, outputDirectory }) => {
+    const sourcePath = join(sourceDirectory, "special-src.xml");
+    const src = "./steps/load #1 100% café.mjs";
+    await writeFile(sourcePath, "<workflow></workflow>\n");
+    await writeSourceFile(
+      sourceDirectory,
+      "steps/load #1 100% café.mjs",
+      "export default function () { return 91; }\n",
+    );
+
+    const artifact = await buildWorkflowArtifact(
+      workflowNode(
+        sourcePath,
+        [externalStep("load", src)],
+        [],
+        [output("nodes.load")],
+      ),
+      outputDirectory,
+    );
+
+    const runWorkflow = await loadArtifact(artifact);
+    assert.equal(await runWorkflow(), 91);
+  });
+});
+
+test("supports explicit file URLs and absolute external file paths", async () => {
+  await withWorkspace(async ({ sourceDirectory, outputDirectory }) => {
+    const sourcePath = join(sourceDirectory, "absolute-src.xml");
+    const absoluteFile = join(sourceDirectory, "absolute-step.mjs");
+    const fileUrlFile = join(sourceDirectory, "file-url-step.mjs");
+    await writeFile(sourcePath, "<workflow></workflow>\n");
+    await writeFile(
+      absoluteFile,
+      "export default function () { return 92; }\n",
+    );
+    await writeFile(
+      fileUrlFile,
+      "export default function () { return 93; }\n",
+    );
+
+    const absoluteArtifact = await buildWorkflowArtifact(
+      workflowNode(
+        sourcePath,
+        [externalStep("load", absoluteFile)],
+        [],
+        [output("nodes.load")],
+      ),
+      outputDirectory,
+    );
+    assert.equal(await (await loadArtifact(absoluteArtifact))(), 92);
+
+    const fileUrlArtifact = await buildWorkflowArtifact(
+      workflowNode(
+        sourcePath,
+        [externalStep("load", pathToFileURL(fileUrlFile).href)],
+        [],
+        [output("nodes.load")],
+      ),
+      outputDirectory,
+    );
+    assert.equal(await (await loadArtifact(fileUrlArtifact))(), 93);
+  });
+});

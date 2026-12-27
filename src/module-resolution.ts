@@ -1,6 +1,7 @@
 import { registerHooks } from "node:module";
 
 const generatedModuleSources = new Map<string, string>();
+const PUBLIC_RUNTIME_URL = new URL("./runtime.js", import.meta.url).href;
 let hooksRegistered = false;
 
 export function registerGeneratedModules(
@@ -28,6 +29,10 @@ function ensureResolutionHook(): void {
       const sourceUrl = generatedModuleSources.get(parentURL);
       if (sourceUrl === undefined) {
         return nextResolve(specifier, context);
+      }
+
+      if (specifier === "orcell/runtime") {
+        return nextResolve(PUBLIC_RUNTIME_URL, context);
       }
 
       return nextResolve(specifier, {

@@ -1,5 +1,5 @@
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { WorkflowNode } from "./core-model.js";
 import type { ExternalStepModuleReference } from "./workflow-generator.js";
@@ -85,11 +85,8 @@ function resolveExternalStepModule(
     return reference.src;
   }
 
-  if (isAbsolute(reference.src)) {
-    return pathToFileURL(reference.src).href;
-  }
-
-  return new URL(reference.src, toWorkflowSourceUrl(reference.sourcePath)).href;
+  return pathToFileURL(resolve(dirname(reference.sourcePath), reference.src))
+    .href;
 }
 
 function toWorkflowSourceUrl(sourcePath: string): string {
