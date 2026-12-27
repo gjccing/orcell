@@ -64,13 +64,14 @@ Run only trusted workflows. Expressions and steps run as JavaScript with the hos
 
 ## Execution logs
 
-Pass either or both options to the host. Rebuild older artifacts to enable task events.
+Pass either or both options to the host. Rebuild older artifacts to enable the complete schema v2 event stream.
 
 ```js
 await runWorkflow(artifact.entryPath, { number: 4 }, {
   logPath: "./events.jsonl",
+  captureConsole: true,
   onEvent(event) {
-    console.log(event.runId, event.sequence, event.type, event.nodeId);
+    if (event.type === "stderr") console.error(event.taskId, event.text);
   },
   onLogError(error) {
     console.error("Logging failed", error);
@@ -81,9 +82,42 @@ await runWorkflow(artifact.entryPath, { number: 4 }, {
 - Logging is off by default. Each run has a unique `runId`, increasing `sequence`, UTC `timestamp` and absolute `entryPath`. The host exports the TypeScript type `WorkflowEvent`.
 - Workflow and task events use `started`, `completed`, `failed` and `cancelled` suffixes. Terminal events include elapsed milliseconds when execution started. A pending task can be cancelled before it starts.
 - Match steps and scopes by `taskId`. Task events identify the owning container, node key, optional XML ID, node kind, scheduling mode and, when available, the parent task. Repeated calls to the same node get distinct task IDs.
-- Set `includeValues: true` to receive `workflow.input` and `task.input` after binding and `output` on success. These are isolated snapshots. Failure messages may contain sensitive data even with values disabled. Step console output stays on stdout/stderr.
+- Set `includeValues: true` to receive `workflow.input` and `task.input` after binding and `output` on success. These are isolated snapshots. Failure messages may contain sensitive data even with values disabled. Console capture is independent of value capture.
 - The host appends one JSON object per line and waits for file closure before settling. Create the parent directory first. Standard JSON conversions apply. If encoding throws (for example, cycles or BigInt), the line retains metadata with `valuesOmitted: true`.
-- Subscribers run outside the task binding. Delivery starts in sequence order. The host does not await promises returned by subscribers. Logging errors go to `onLogError` or a Node warning and leave the workflow outcome unchanged.
+- Subscribers run outside the task binding. Delivery starts in sequence order. The host does not await promises returned by `onEvent`. Logging errors go to `onLogError` or a Node warning and leave the workflow outcome unchanged.
+
+### Node console output
+
+Steps can use ordinary `console.log("order %s", input.id)`. With `captureConsole: true`, the host records an extra event and leaves terminal output intact. A shortened event looks like this.
+
+```json
+{"type":"stdout","level":"log","text":"order 42","nodeId":"charge","taskId":"…","runId":"…"}
+```
+
+`log`, `info` and `debug` map to `stdout`. `warn` and `error` map to `stderr`. A console error alone does not fail the task. Console text may include secrets. Capture uses Node console diagnostics within the task binding, including bound callbacks. Direct stream writes and subprocess output are outside this capture. Formatted text may differ from the terminal.
+
+### Inspect a run
+
+```js
+import { EventPublisher, RunStateProjector, replayRunEvents } from "orcell/events";
+
+const live = new RunStateProjector({ limit: 64 });
+const publisher = new EventPublisher();
+const unsubscribe = publisher.subscribe(event => live.apply(event));
+await runWorkflow(artifact.entryPath, { number: 4 }, {
+  eventSink: publisher,
+  logPath: "./events.jsonl",
+});
+unsubscribe();
+const { runId } = live.snapshot();
+const replay = await replayRunEvents("./events.jsonl", { runId });
+console.table(replay.nodes);
+```
+
+- `workflow.definition` includes the XML path, source positions, node catalog, Node version, PID and a SHA-256 identity of the compiled model. External module contents are outside this identity. Match by `nodeKey` across repeated invocations within the same definition.
+- Container events record parent/child instance IDs and draining. Output events measure evaluation. Successful values appear on the task or workflow completion. Resource events track retention, release and cleanup failures by instance and resource ID.
+- `eventSink` receives isolated snapshots in order. The host awaits writes and optional `flush()` and `close()` before settling. Sinks must settle independently of the workflow. Use `onEvent` for fire-and-forget callbacks.
+- Live history defaults to 64 recent events while aggregate node counts persist. Replay keeps full history unless given a `limit`. Select a `runId` for multi-run files. Replay checks sequence order, tolerates a partial final write and reports `unknown` for a missing terminal event. It accepts v2 and the earlier unversioned rewrite format. The archived v1 engine uses a different schema.
 
 ## Runtime primitives
 

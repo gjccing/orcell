@@ -85,7 +85,8 @@ test("preserves failure and flushes events despite throwing and rejecting subscr
   }), /broken/);
   const events = await read();
   assert.deepEqual(events.map(e => e.type), [
-    "workflow.started", "task.started", "task.failed", "workflow.failed",
+    "workflow.started", "workflow.definition", "container.started",
+    "task.started", "task.failed", "container.draining", "container.failed", "workflow.failed",
   ]);
   assert.equal(events.at(-1).error, "broken");
   assert.ok(errors.includes("sync") && errors.includes("async"));
@@ -118,7 +119,8 @@ test("records actual cancellation after drain", async (t) => {
     },
   }), CancellationError);
   assert.deepEqual((await read()).map(e => e.type), [
-    "workflow.started", "task.started", "task.cancelled", "workflow.cancelled",
+    "workflow.started", "workflow.definition", "container.started", "task.started",
+    "container.draining", "task.cancelled", "container.cancelled", "workflow.cancelled",
   ]);
 });
 
@@ -170,10 +172,122 @@ test("records an unawaited explicit failure before the workflow fails", async (t
   assert.equal(events.at(-1).type, "workflow.failed");
 });
 
-test("pre-aborted execution only reports workflow start and cancellation", async (t) => {
+test("pre-aborted execution closes the root without starting tasks", async (t) => {
   const { entry, logPath, read } = await fixture(t);
   await assert.rejects(runWorkflow(entry, {}, {
-    signal: AbortSignal.abort(), logPath,
+    signal: AbortSignal.abort("before start"), logPath,
   }), CancellationError);
-  assert.deepEqual((await read()).map(e => e.type), ["workflow.started", "workflow.cancelled"]);
+  assert.equal((await read()).at(-1).reason, "before start");
+  assert.deepEqual((await read()).map(e => e.type), [
+    "workflow.started", "workflow.definition", "container.started",
+    "container.draining", "container.cancelled", "workflow.cancelled",
+  ]);
+});
+
+test("captures only the opted-in run's node console calls, including bound callbacks", async (t) => {
+  const { entry, logPath, read } = await fixture(t, `
+    <input name="label"/>
+    <step id="print"><input name="label">input.label</input><![CDATA[
+      import { bindCallback, retain } from "orcell/runtime";
+      export default function ({label}) {
+        console.log("hello %s", label);
+        console.info("info");
+        console.debug("debug");
+        const release = retain(() => console.warn("cleanup"));
+        setImmediate(bindCallback(() => {
+          console.error("callback", label);
+          release();
+        }));
+        return 42;
+      }
+    ]]></step>
+    <output>nodes.print</output>`);
+  const original = console.log;
+  const silent = [];
+  const result = await Promise.all([
+    runWorkflow(entry, {label: "one"}, { logPath, captureConsole: true }),
+    runWorkflow(entry, {label: "two"}, { onEvent: e => silent.push(e) }),
+  ]);
+  assert.deepEqual(result, [42, 42]);
+  assert.equal(console.log, original);
+  const events = await read();
+  const logs = events.filter(e => e.level);
+  assert.deepEqual(logs.map(e => [e.type, e.level, e.text]), [
+    ["stdout", "log", "hello one"], ["stdout", "info", "info"],
+    ["stdout", "debug", "debug"], ["stderr", "error", "callback one"],
+    ["stderr", "warn", "cleanup"],
+  ]);
+  assert.equal(silent.some(e => e.level), false);
+  const task = events.find(e => e.type === "task.started");
+  assert.ok(logs.every(e => e.nodeId === "print" && e.taskId === task.taskId));
+  assert.deepEqual(events.filter(e => e.type.startsWith("resource.")).map(e => e.type),
+    ["resource.retained", "resource.releasing", "resource.released"]);
+});
+
+test("links scope output failures to the parent task and instance", async (t) => {
+  const { entry, logPath, read } = await fixture(t,
+    '<scope id="child"><output>Promise.reject(new Error("bad output"))</output></scope>');
+  await assert.rejects(runWorkflow(entry, {}, { logPath }), /bad output/);
+  const events = await read();
+  const [root, child] = events.filter(e => e.type === "container.started");
+  assert.equal(child.parentInstanceId, root.instanceId);
+  assert.equal(child.taskId, events.find(e => e.type === "task.started").taskId);
+  const failed = events.find(e => e.type === "output.failed");
+  assert.equal(failed.instanceId, child.instanceId);
+  assert.equal(failed.error, "bad output");
+  assert.equal(events.filter(e => e.type === "container.failed").length, 2);
+});
+
+test("projects live and replayed nodes including unexecuted nodes, bounded history and mixed runs", async (t) => {
+  const { RunStateProjector, replayRunEvents } = await import("orcell/events");
+  const { entry, logPath, read } = await fixture(t, `
+    <step id="first"><![CDATA[
+      import { unschedule } from "orcell/runtime";
+      export default () => unschedule("skip");
+    ]]></step>
+    <scope id="skip"><step>export default () => 1</step></scope>`);
+  const live = new RunStateProjector({ limit: 3 });
+  await runWorkflow(entry, {}, { logPath, onEvent: e => live.apply(e) });
+  const snapshot = live.snapshot();
+  assert.equal(snapshot.status, "completed");
+  assert.match(snapshot.programIdentity, /^[0-9a-f]{64}$/);
+  assert.deepEqual(snapshot.nodes.map(n => n.status), ["completed", "not-run", "not-run"]);
+  assert.ok(snapshot.nodes.every(n => n.line > 0));
+  assert.equal(snapshot.truncated, true);
+  assert.deepEqual(await replayRunEvents(logPath, { limit: 3 }), snapshot);
+  const events = await read();
+  await runWorkflow(entry, {}, { logPath });
+  await assert.rejects(replayRunEvents(logPath), /Mixed run IDs/);
+  const selected = await replayRunEvents(logPath, { runId: snapshot.runId });
+  assert.deepEqual(selected.history, events);
+  await writeFile(logPath, JSON.stringify(events[0]) + '\n{"type":');
+  assert.equal((await replayRunEvents(logPath)).status, "unknown");
+  await writeFile(logPath, [events[0], events[2]].map(JSON.stringify).join("\n"));
+  await assert.rejects(replayRunEvents(logPath), /sequence/);
+});
+
+test("awaits isolated subscribers and reports sink failures without replacing success", async (t) => {
+  const { EventPublisher } = await import("orcell/events");
+  const { entry } = await fixture(t);
+  const hub = new EventPublisher();
+  const seen = [];
+  const errors = [];
+  const unsubscribe = hub.subscribe(async e => {
+    unsubscribe();
+    e.type = "mutated";
+    throw new Error("listener");
+  });
+  hub.subscribe(async e => { seen.push(e.type); });
+  const result = await runWorkflow(entry, {}, {
+    eventSink: {
+      write: e => hub.write(e),
+      flush: () => { seen.push("flush"); throw new Error("flush"); },
+      close: () => { seen.push("close"); throw new Error("close"); },
+    },
+    onLogError: e => errors.push(e.message),
+  });
+  assert.equal(result.left, 20);
+  assert.equal(seen[0], "workflow.started");
+  assert.deepEqual(seen.slice(-3), ["workflow.completed", "flush", "close"]);
+  assert.deepEqual(errors, ["Event subscriber failed", "flush", "close"]);
 });

@@ -1,3 +1,4 @@
+import type { ContainerTrace } from "./observability.js";
 import {
   isRecordedCancellationFailure,
   toCancellationError,
@@ -39,6 +40,7 @@ export function createContainerLifecycle(
   scheduler: SequentialScheduler,
   tasks: TaskRegistry,
   resources: ResourceRegistry,
+  trace?: ContainerTrace,
 ): ContainerLifecycle {
   let status: ContainerStatus = "created";
   let cancellation: CancellationError | undefined;
@@ -106,6 +108,7 @@ export function createContainerLifecycle(
   function closeAdmissions(): void {
     if (status === "running") {
       status = "closing";
+      trace?.draining();
     }
     scheduler.closeAdmission();
     resources.closeAdmission();
@@ -257,10 +260,12 @@ export function createContainerLifecycle(
     observeFailures();
 
     if (primaryFailure !== undefined) {
+      trace?.end({ status: "failed", error: primaryFailure.reason });
       commitTerminal("failed");
       throw primaryFailure.reason;
     }
 
+    trace?.end({ status: "cancelled", reason: cancellation! });
     commitTerminal("cancelled");
     throw cancellation;
   }
@@ -372,15 +377,19 @@ export function createContainerLifecycle(
 
         let isolated: unknown;
         let output: unknown;
+        trace?.outputStart();
         try {
           output =
             options.resolveOutput === undefined
               ? undefined
               : await options.resolveOutput();
+          trace?.outputEnd({ status: "completed", result: output });
         } catch (error) {
           if (isRecordedCancellationFailure(error, signal, cancellation)) {
+            trace?.outputEnd({ status: "cancelled", reason: cancellation! });
             return await finishStopped(schedule);
           }
+          trace?.outputEnd({ status: "failed", error });
           recordFailure("execution", error);
           return await finishStopped(schedule);
         }
@@ -409,6 +418,7 @@ export function createContainerLifecycle(
           return await finishStopped(schedule);
         }
 
+        trace?.end({ status: "completed", result: isolated });
         commitTerminal("completed");
         return isolated;
       } finally {

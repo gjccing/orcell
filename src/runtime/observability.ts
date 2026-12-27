@@ -1,3 +1,5 @@
+import type { ResourceOutcome } from "./resource-registry.js";
+import { captureConsole, type ConsoleLevel } from "./console-events.js";
 import { randomUUID } from "node:crypto";
 import { createWriteStream, type WriteStream } from "node:fs";
 import { finished } from "node:stream/promises";
@@ -9,7 +11,28 @@ import type { ContainerLifecycle } from "./container-lifecycle.js";
 import type { TaskIdentity, TaskOutcome } from "./task.js";
 
 type Terminal = "completed" | "failed" | "cancelled";
+export type NodeInfo = {
+  nodeKey: string;
+  nodeId?: string;
+  nodeKind: "scope" | "step";
+  line?: number;
+  column?: number;
+  src?: string;
+};
+
+type ContainerInfo = {
+  instanceId: string;
+  parentInstanceId?: string;
+  taskId?: string;
+};
+
 type EventData =
+  | { type: "workflow.definition"; sourcePath: string; programIdentity: string; nodes: NodeInfo[]; nodeVersion: string; pid: number }
+  | (ContainerInfo & { type: "container.started" | "container.draining" |
+      `container.${Terminal}` | "output.started" | `output.${Terminal}`; durationMs?: number })
+  | { type: "resource.retained" | "resource.releasing" | "resource.released" | "resource.failed";
+      instanceId: string; resourceId: number; taskId?: string; durationMs?: number }
+  | (TaskIdentity & { type: "stdout" | "stderr"; level: ConsoleLevel; text: string; parentTaskId?: string })
   | { type: "workflow.started" }
   | { type: "workflow.input"; input: unknown }
   | { type: `workflow.${Terminal}`; durationMs: number }
@@ -20,18 +43,29 @@ type EventData =
     ));
 
 export type WorkflowEvent = Readonly<EventData & {
+  schemaVersion: 2;
   runId: string;
   entryPath: string;
   sequence: number;
   timestamp: string;
   output?: unknown;
   error?: string;
+  reason?: string;
+  valuesOmitted?: boolean;
 }>;
 
+export type EventSink = {
+  write(event: WorkflowEvent): void | Promise<void>;
+  flush?(): void | Promise<void>;
+  close?(): void | Promise<void>;
+};
+
 export type ObservationOptions = {
+  eventSink?: EventSink;
   onEvent?: (event: WorkflowEvent) => void;
   logPath?: string;
   includeValues?: boolean;
+  captureConsole?: boolean;
   onLogError?: (error: unknown) => void;
 };
 
@@ -44,15 +78,18 @@ function message(error: unknown): string {
 }
 
 export function createTrace(entryPath: string, options: ObservationOptions) {
-  const { onEvent, logPath, includeValues, onLogError } = options;
-  if (!onEvent && logPath === undefined) return undefined;
+  const { onEvent, logPath, includeValues, onLogError, eventSink } = options;
+  if (!onEvent && !eventSink && logPath === undefined) return undefined;
 
   const runId = randomUUID();
+  const recording = options.captureConsole ? captureConsole() : undefined;
   const start = performance.now();
   let sequence = 0;
+  let pending = Promise.resolve();
   let stream: WriteStream | undefined;
   let flushed: Promise<void> | undefined;
   let root: ContainerLifecycle | undefined;
+  let rootCancellation: Extract<TaskOutcome, { status: "cancelled" }> | undefined;
 
   function report(error: unknown) {
     try {
@@ -96,6 +133,14 @@ export function createTrace(entryPath: string, options: ObservationOptions) {
         report(error);
       }
     }
+    if (eventSink) {
+      try {
+        const copy = structuredClone(event);
+        pending = pending.then(() => eventSink.write(copy)).catch(report);
+      } catch (error) {
+        report(error);
+      }
+    }
     if (onEvent) {
       try {
         void Promise.resolve(onEvent(event)).catch(report);
@@ -107,6 +152,7 @@ export function createTrace(entryPath: string, options: ObservationOptions) {
 
   function emit(data: EventData, outcome?: TaskOutcome) {
     const metadata = {
+      schemaVersion: 2 as const,
       runId,
       entryPath,
       sequence: ++sequence,
@@ -118,6 +164,14 @@ export function createTrace(entryPath: string, options: ObservationOptions) {
     runWithoutRuntimeContext(() => queueMicrotask(() => {
       if (outcome?.status === "failed") {
         deliver({ ...metadata, error: message(outcome.error) });
+      } else if (outcome?.status === "cancelled") {
+        let reason = "Cancelled";
+        try {
+          reason = message(outcome.reason.reason ?? outcome.reason);
+        } catch {
+          // User-supplied reasons may have throwing accessors.
+        }
+        deliver({ ...metadata, reason });
       } else if (includeValues && outcome?.status === "completed") {
         try {
           deliver({ ...metadata, output: structuredClone(outcome.result) });
@@ -133,6 +187,46 @@ export function createTrace(entryPath: string, options: ObservationOptions) {
 
   emit({ type: "workflow.started" });
   return {
+    definition(sourcePath: string, nodes: NodeInfo[], programIdentity: string) {
+      emit({ type: "workflow.definition", sourcePath, programIdentity, nodes, nodeVersion: process.version, pid: process.pid });
+    },
+    container(instanceId: string, parentInstanceId?: string) {
+      const taskId = getRuntimeContext()?.taskId;
+      const fields = { instanceId, ...(parentInstanceId && { parentInstanceId }), ...(taskId && { taskId }) };
+      const start = performance.now();
+      let outputStart = 0;
+      emit({ ...fields, type: "container.started" });
+      return {
+        draining() { emit({ ...fields, type: "container.draining" }); },
+        outputStart() {
+          outputStart = performance.now();
+          emit({ ...fields, type: "output.started" });
+        },
+        outputEnd(outcome: TaskOutcome) {
+          emit({ ...fields, type: `output.${outcome.status}`, durationMs: performance.now() - outputStart }, outcome.status === "completed" ? undefined : outcome);
+        },
+        end(outcome: TaskOutcome) {
+          if (!parentInstanceId && outcome.status === "cancelled") rootCancellation = outcome;
+          emit({ ...fields, type: `container.${outcome.status}`, durationMs: performance.now() - start }, outcome.status === "completed" ? undefined : outcome);
+        },
+        retain(resourceId: number) {
+          const taskId = getRuntimeContext()?.taskId;
+          const resource = { instanceId, resourceId, ...(taskId && { taskId }) };
+          let releasing = 0;
+          emit({ ...resource, type: "resource.retained" });
+          return {
+            release() {
+              releasing = performance.now();
+              emit({ ...resource, type: "resource.releasing" });
+            },
+            end(outcome: ResourceOutcome) {
+              emit({ ...resource, type: `resource.${outcome.status}`, durationMs: performance.now() - releasing },
+                outcome.status === "failed" ? outcome : undefined);
+            },
+          };
+        },
+      };
+    },
     attach(lifecycle: ContainerLifecycle) {
       root = lifecycle;
     },
@@ -147,9 +241,13 @@ export function createTrace(entryPath: string, options: ObservationOptions) {
         runWithoutRuntimeContext(() => queueMicrotask(() => report(error)));
       }
     } : undefined,
-    task(identity: TaskIdentity) {
+    task(identity: TaskIdentity, signal: AbortSignal) {
       const parentTaskId = getRuntimeContext()?.taskId;
       const fields = parentTaskId ? { ...identity, parentTaskId } : identity;
+      recording?.bind(signal, (level, text) => emit({
+        ...fields, type: level === "warn" || level === "error" ? "stderr" : "stdout",
+        level, text,
+      }));
       let started: number | undefined;
       return {
         start() {
@@ -165,17 +263,24 @@ export function createTrace(entryPath: string, options: ObservationOptions) {
       };
     },
     finish(outcome: Exclude<TaskOutcome, { status: "cancelled" }>) {
+      recording?.close();
       const status = root?.getStatus() === "cancelled" ? "cancelled" : outcome.status;
       emit({ type: `workflow.${status}`, durationMs: performance.now() - start },
-        status === "cancelled" ? undefined : outcome);
+        status === "cancelled" ? rootCancellation : outcome);
     },
     async flush() {
       // All queued event deliveries precede this continuation.
       await Promise.resolve();
       stream?.end();
       await flushed;
+      if (eventSink) {
+        await pending;
+        try { await eventSink.flush?.(); } catch (error) { report(error); }
+        try { await eventSink.close?.(); } catch (error) { report(error); }
+      }
     },
   };
 }
 
 export type Trace = NonNullable<ReturnType<typeof createTrace>>;
+export type ContainerTrace = ReturnType<Trace["container"]>;

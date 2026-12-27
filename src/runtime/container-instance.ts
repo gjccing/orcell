@@ -50,7 +50,8 @@ export function createWorkflowInstance(sourcePath: string, trace?: Trace): Workf
   const registry = createNodeRegistry();
   const context = createContext();
   const tasks = createTaskRegistry(instanceId, registry, trace);
-  const resources = createResourceRegistry();
+  const observation = trace?.container(instanceId);
+  const resources = createResourceRegistry(observation);
   let lifecycle: ContainerLifecycle;
   const scheduler = createSequentialScheduler(
     context,
@@ -63,7 +64,7 @@ export function createWorkflowInstance(sourcePath: string, trace?: Trace): Workf
       lifecycle,
     }),
   );
-  lifecycle = createContainerLifecycle(scheduler, tasks, resources);
+  lifecycle = createContainerLifecycle(scheduler, tasks, resources, observation);
 
   trace?.attach(lifecycle);
   return {
@@ -89,7 +90,8 @@ export function createScopeInstance(
   const registry = createNodeRegistry();
   const context = createContext();
   const tasks = createTaskRegistry(instanceId, registry, trace);
-  const resources = createResourceRegistry();
+  const observation = trace?.container(instanceId, parent.instanceId);
+  const resources = createResourceRegistry(observation);
   let lifecycle: ContainerLifecycle;
   const scheduler = createSequentialScheduler(
     context,
@@ -102,7 +104,7 @@ export function createScopeInstance(
       lifecycle,
     }),
   );
-  lifecycle = createContainerLifecycle(scheduler, tasks, resources);
+  lifecycle = createContainerLifecycle(scheduler, tasks, resources, observation);
 
   return {
     kind: "scope",

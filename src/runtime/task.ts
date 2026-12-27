@@ -67,8 +67,8 @@ export function createTask(
   trace?: Trace,
 ): Task {
   const identity = createIdentity(ownerInstanceId, node, mode);
-  const observation = trace?.task(identity);
   const controller = new AbortController();
+  const observation = trace?.task(identity, controller.signal);
   let status: TaskStatus = "pending";
   let result: unknown;
   let error: unknown;

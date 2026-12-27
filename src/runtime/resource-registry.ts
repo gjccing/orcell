@@ -1,3 +1,5 @@
+import type { ContainerTrace } from "./observability.js";
+
 export type ResourceCleanup = () => void | Promise<void>;
 
 export type ResourceOutcome =
@@ -31,12 +33,13 @@ type ResourceRecord = {
   readonly cleanup: ResourceCleanup;
   state: ResourceState;
   readonly order: number;
+  readonly observation?: ReturnType<ContainerTrace["retain"]>;
   readonly completion: Promise<ResourceOutcome>;
   readonly resolve: (outcome: ResourceOutcome) => void;
   readonly release: ResourceRelease;
 };
 
-export function createResourceRegistry(): ResourceRegistry {
+export function createResourceRegistry(trace?: ContainerTrace): ResourceRegistry {
   const resources = new Set<ResourceRecord>();
   let nextOrder = 0;
   let failure: { order: number; reason: unknown } | undefined;
@@ -82,6 +85,7 @@ export function createResourceRegistry(): ResourceRegistry {
       }
     }
 
+    record.observation?.end(outcome);
     resources.delete(record);
     record.resolve(outcome);
     notifyChange();
@@ -93,6 +97,7 @@ export function createResourceRegistry(): ResourceRegistry {
     }
 
     record.state = "releasing";
+    record.observation?.release();
     notifyChange();
     void executeCleanup(record);
   }
@@ -106,6 +111,7 @@ export function createResourceRegistry(): ResourceRegistry {
     const record: ResourceRecord = {
       cleanup,
       state: "active",
+      observation: trace?.retain(nextOrder),
       order: nextOrder++,
       completion,
       resolve,

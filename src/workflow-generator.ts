@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import type { NodeInfo } from "./runtime/observability.js";
 import type {
   ExecutableNode,
   InputDefinition,
@@ -40,6 +42,7 @@ type GenerationState = {
   readonly modulesByPath: Map<string, FunctionModule>;
   readonly options: WorkflowGeneratorOptions;
   readonly declarations: string[];
+  readonly catalog: NodeInfo[];
 };
 
 export function generateWorkflow(
@@ -53,6 +56,7 @@ export function generateWorkflow(
     modulesByPath: indexModules(modules),
     options,
     declarations: [],
+    catalog: [],
   };
 
   emitContainerBindings(
@@ -100,6 +104,13 @@ function emitExecutableDeclarations(
 ): void {
   for (const [index, child] of children.entries()) {
     const path = [...parentPath, index];
+    state.catalog.push({
+      nodeKey: pathKey(path),
+      nodeKind: child.kind,
+      nodeId: child.id,
+      ...child.location,
+      ...(child.kind === "step" && child.source.kind === "external" && { src: child.source.src }),
+    });
     if (child.kind === "scope") {
       emitScopeDeclarations(state, child, path);
       continue;
@@ -275,6 +286,7 @@ function renderEntryModule(
   workflow: WorkflowNode,
   state: GenerationState,
 ): string {
+  const programIdentity = createHash("sha256").update(JSON.stringify(workflow)).digest("hex");
   const registrations = workflow.children
     .map((_, index) => `        register_${identifier([index])}(instance);`)
     .join("\n");
@@ -305,6 +317,7 @@ function renderEntryModule(
     "  { signal, trace } = {},",
     ") {",
     "  return runWithoutRuntimeContext(async () => {",
+    `    trace?.definition?.(${JSON.stringify(workflow.sourcePath)}, ${JSON.stringify(state.catalog)}, ${JSON.stringify(programIdentity)});`,
     `    const instance = createWorkflowInstance(${JSON.stringify(workflow.sourcePath)}, trace);`,
     "    return instance.lifecycle.run({",
     "      signal,",
