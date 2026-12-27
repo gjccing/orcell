@@ -1,0 +1,105 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  createScopeInstance,
+  createWorkflowInstance,
+} from "../dist/runtime/container-instance.js";
+
+test("creates a workflow instance", () => {
+  const instance = createWorkflowInstance("main.xml");
+  assert.equal(instance.kind, "workflow");
+  assert.equal(typeof instance.instanceId, "string");
+  assert.notEqual(instance.instanceId, "");
+});
+
+test("preserves workflow sourcePath exactly", () => {
+  const instance = createWorkflowInstance("./flows/../main.xml");
+  assert.equal(instance.sourcePath, "./flows/../main.xml");
+});
+
+test("workflow instances have no parent or nodeId", () => {
+  const instance = createWorkflowInstance("main.xml");
+  assert.equal("parent" in instance, false);
+  assert.equal("nodeId" in instance, false);
+});
+
+test("creates distinct workflow instance ids for the same source", () => {
+  const first = createWorkflowInstance("main.xml");
+  const second = createWorkflowInstance("main.xml");
+  assert.notEqual(first.instanceId, second.instanceId);
+  assert.equal(first.sourcePath, second.sourcePath);
+});
+
+test("creates a scope instance", () => {
+  const root = createWorkflowInstance("main.xml");
+  const scope = createScopeInstance(root, "request");
+  assert.equal(scope.kind, "scope");
+  assert.equal(typeof scope.instanceId, "string");
+  assert.notEqual(scope.instanceId, "");
+});
+
+test("preserves a declared scope nodeId", () => {
+  const root = createWorkflowInstance("main.xml");
+  const scope = createScopeInstance(root, "request");
+  assert.equal(scope.nodeId, "request");
+});
+
+test("keeps the actual parent instance reference", () => {
+  const root = createWorkflowInstance("main.xml");
+  const scope = createScopeInstance(root, "request");
+  assert.equal(scope.parent, root);
+});
+
+test("creates distinct scope instance ids for repeated invocations", () => {
+  const root = createWorkflowInstance("main.xml");
+  const first = createScopeInstance(root, "request");
+  const second = createScopeInstance(root, "request");
+  assert.notEqual(first.instanceId, second.instanceId);
+  assert.equal(first.parent, root);
+  assert.equal(second.parent, root);
+  assert.equal(first.nodeId, second.nodeId);
+});
+
+test("keeps scope instances from different workflows independent", () => {
+  const firstRoot = createWorkflowInstance("a.xml");
+  const secondRoot = createWorkflowInstance("b.xml");
+  const firstScope = createScopeInstance(firstRoot, "request");
+  const secondScope = createScopeInstance(secondRoot, "request");
+
+  assert.notEqual(firstScope.instanceId, secondScope.instanceId);
+  assert.equal(firstScope.parent, firstRoot);
+  assert.equal(secondScope.parent, secondRoot);
+  assert.notEqual(firstScope.parent, secondScope.parent);
+});
+
+test("supports nested scope hierarchy", () => {
+  const root = createWorkflowInstance("main.xml");
+  const outer = createScopeInstance(root, "outer");
+  const inner = createScopeInstance(outer, "inner");
+
+  assert.equal(outer.parent, root);
+  assert.equal(inner.parent, outer);
+  assert.equal(inner.parent.parent, root);
+});
+
+test("keeps anonymous scopes without a nodeId", () => {
+  const root = createWorkflowInstance("main.xml");
+  const scope = createScopeInstance(root);
+  assert.equal("nodeId" in scope, false);
+  assert.equal(scope.parent, root);
+});
+
+test("does not modify the parent when creating a child instance", () => {
+  const root = createWorkflowInstance("main.xml");
+  const before = structuredClone(root);
+  createScopeInstance(root, "request");
+  assert.deepEqual(root, before);
+});
+
+test("creates instances without a core model node", () => {
+  const root = createWorkflowInstance("standalone.xml");
+  const scope = createScopeInstance(root, "worker");
+  assert.equal(root.sourcePath, "standalone.xml");
+  assert.equal(scope.nodeId, "worker");
+  assert.equal(scope.parent, root);
+});

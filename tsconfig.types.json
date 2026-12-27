@@ -4,5 +4,9 @@
     "noEmit": true,
     "rootDir": "."
   },
-  "include": ["src/**/*.ts", "tests/core-model.types.ts"]
+  "include": [
+    "src/**/*.ts",
+    "tests/core-model.types.ts",
+    "tests/container-instance.types.ts"
+  ]
 }
