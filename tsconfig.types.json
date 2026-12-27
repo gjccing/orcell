@@ -11,6 +11,7 @@
     "tests/context.types.ts",
     "tests/input-output.types.ts",
     "tests/function-loader.types.ts",
-    "tests/expression-evaluator.types.ts"
+    "tests/expression-evaluator.types.ts",
+    "tests/step-executor.types.ts"
   ]
 }
