@@ -133,11 +133,11 @@ export function createTask(
       }
 
       cancellation = toCancellationError(reason);
-      controller.abort(cancellation);
       if (status === "pending") {
         status = "cancelled";
         settle();
       }
+      controller.abort(cancellation);
     },
     finishCancellation() {
       assertNotIsolating("finish cancellation of");

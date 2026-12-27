@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   CancellationError,
+  isCancellationFailure,
   toCancellationError,
 } from "../dist/runtime/cancellation.js";
 import {
@@ -697,6 +698,193 @@ test("rejects cancel on a container that has not started", async () => {
   const instance = createWorkflowInstance("main.xml");
   await assert.rejects(() => instance.lifecycle.cancel("stop"));
   assert.equal(instance.lifecycle.getStatus(), "created");
+});
+
+test("cancels when initialization rejects with the parent signal reason", async () => {
+  const instance = createWorkflowInstance("main.xml");
+  const initStarted = createDeferred();
+  const controller = new AbortController();
+  let scheduled = false;
+  registerNode(instance, {
+    key: "step-1",
+    id: "prepare",
+    execute: () => {
+      scheduled = true;
+      return 1;
+    },
+  });
+
+  const running = instance.lifecycle.run({
+    signal: controller.signal,
+    async initialize() {
+      initStarted.resolve();
+      await new Promise((_resolve, reject) => {
+        controller.signal.addEventListener("abort", () => {
+          reject(controller.signal.reason);
+        });
+      });
+    },
+  });
+
+  await initStarted.promise;
+  controller.abort("parent-stop");
+  await assert.rejects(() => running, (reason) => {
+    return reason instanceof CancellationError && reason.reason === "parent-stop";
+  });
+  assert.equal(scheduled, false);
+  assert.equal(instance.lifecycle.getStatus(), "cancelled");
+});
+
+test("cancels when output evaluation rejects with the parent signal reason", async () => {
+  const instance = createWorkflowInstance("main.xml");
+  const outputStarted = createDeferred();
+  const controller = new AbortController();
+  const running = instance.lifecycle.run({
+    signal: controller.signal,
+    async resolveOutput() {
+      outputStarted.resolve();
+      await new Promise((_resolve, reject) => {
+        controller.signal.addEventListener("abort", () => {
+          reject(controller.signal.reason);
+        });
+      });
+    },
+  });
+
+  await outputStarted.promise;
+  controller.abort("output-stop");
+  await assert.rejects(() => running, (reason) => {
+    return reason instanceof CancellationError && reason.reason === "output-stop";
+  });
+  assert.equal(instance.lifecycle.getStatus(), "cancelled");
+});
+
+test("classifies an AbortError caused by the parent signal as cancellation", async () => {
+  const instance = createWorkflowInstance("main.xml");
+  const initStarted = createDeferred();
+  const controller = new AbortController();
+  const running = instance.lifecycle.run({
+    signal: controller.signal,
+    async initialize() {
+      initStarted.resolve();
+      await new Promise((_resolve, reject) => {
+        controller.signal.addEventListener("abort", () => {
+          const abortError = new Error("The operation was aborted");
+          abortError.name = "AbortError";
+          abortError.cause = controller.signal.reason;
+          reject(abortError);
+        });
+      });
+    },
+  });
+
+  await initStarted.promise;
+  controller.abort("abort-cause");
+  assert.equal(
+    isCancellationFailure(
+      Object.assign(new Error("The operation was aborted"), {
+        name: "AbortError",
+        cause: controller.signal.reason,
+      }),
+      controller.signal,
+    ),
+    true,
+  );
+
+  await assert.rejects(() => running, (reason) => reason instanceof CancellationError);
+  assert.equal(instance.lifecycle.getStatus(), "cancelled");
+});
+
+test("keeps an independent execution error failed during cancellation", async () => {
+  const instance = createWorkflowInstance("main.xml");
+  const initStarted = createDeferred();
+  const controller = new AbortController();
+  const error = new Error("independent-init");
+  const running = instance.lifecycle.run({
+    signal: controller.signal,
+    async initialize() {
+      initStarted.resolve();
+      await new Promise((_resolve, reject) => {
+        controller.signal.addEventListener("abort", () => {
+          reject(error);
+        });
+      });
+    },
+  });
+
+  await initStarted.promise;
+  controller.abort("parent-stop");
+  await assert.rejects(() => running, (reason) => reason === error);
+  assert.equal(instance.lifecycle.getStatus(), "failed");
+});
+
+test("keeps the original failure when error metadata getters throw", () => {
+  const controller = new AbortController();
+  controller.abort("stop");
+  const error = new Error("original");
+  Object.defineProperty(error, "name", {
+    get() {
+      throw new Error("name-threw");
+    },
+  });
+  Object.defineProperty(error, "cause", {
+    get() {
+      throw new Error("cause-threw");
+    },
+  });
+
+  assert.equal(isCancellationFailure(error, controller.signal), false);
+  assert.equal(error.message, "original");
+});
+
+test("cancels when inspecting the cancellation reason prototype throws", async () => {
+  const reason = new Proxy(Object.create(null), {
+    getPrototypeOf() {
+      throw new Error("prototype-threw");
+    },
+  });
+  const wrapped = toCancellationError(reason);
+  assert.equal(wrapped instanceof CancellationError, true);
+  assert.equal(wrapped.reason, reason);
+
+  const instance = createWorkflowInstance("main.xml");
+  const started = createDeferred();
+  const gate = createDeferred();
+  registerNode(instance, {
+    key: "step-1",
+    id: "prepare",
+    execute: async () => {
+      started.resolve();
+      await gate.promise;
+      return 1;
+    },
+  });
+
+  const running = instance.lifecycle.run();
+  await started.promise;
+  const cancelling = instance.lifecycle.cancel(reason);
+  gate.resolve();
+  await cancelling;
+  await assert.rejects(() => running, (error) => {
+    return error instanceof CancellationError && error.reason === reason;
+  });
+  assert.equal(instance.lifecycle.getStatus(), "cancelled");
+});
+
+test("does not let an abort listener restart a pending cancelled task", async () => {
+  const task = createTask("owner-1", createNamedNode(), "default");
+  task.signal.addEventListener("abort", () => {
+    assert.throws(() => task.start());
+  });
+
+  task.requestCancellation("stop");
+  assert.equal(task.snapshot().status, "cancelled");
+  assert.equal(task.signal.aborted, true);
+  const outcome = await task.waitForOutcome();
+  assert.equal(outcome.status, "cancelled");
+  assert.equal(outcome.reason, task.signal.reason);
+  assert.equal(outcome.reason, task.snapshot().reason);
+  assert.equal(outcome.reason.reason, "stop");
 });
 
 test("treats a thrown signal reason as task cancellation", async () => {

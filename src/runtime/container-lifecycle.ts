@@ -1,4 +1,5 @@
 import {
+  isRecordedCancellationFailure,
   toCancellationError,
   type CancellationError,
 } from "./cancellation.js";
@@ -186,7 +187,11 @@ export function createContainerLifecycle(
               await scheduler.run();
             }
           } catch (error) {
-            primaryFailure = { reason: error };
+            if (
+              !isRecordedCancellationFailure(error, signal, cancellation)
+            ) {
+              primaryFailure = { reason: error };
+            }
           }
         }
 
@@ -223,6 +228,9 @@ export function createContainerLifecycle(
               ? undefined
               : await options.resolveOutput();
         } catch (error) {
+          if (isRecordedCancellationFailure(error, signal, cancellation)) {
+            return await finishCancellation();
+          }
           disposal = resources.disposeAll();
           await disposal;
           status = "failed";

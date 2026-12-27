@@ -9,8 +9,12 @@ export class CancellationError extends Error {
 }
 
 export function toCancellationError(reason?: unknown): CancellationError {
-  if (reason instanceof CancellationError) {
-    return reason;
+  try {
+    if (reason instanceof CancellationError) {
+      return reason;
+    }
+  } catch {
+    // Prototype inspection can throw. Keep the original reason reference.
   }
   return new CancellationError(reason);
 }
@@ -19,15 +23,108 @@ export function isCancellationFailure(
   error: unknown,
   signal: AbortSignal,
 ): boolean {
-  if (!signal.aborted) {
+  let aborted = false;
+  let signalReason: unknown;
+  try {
+    aborted = signal.aborted;
+    signalReason = signal.reason;
+  } catch {
     return false;
   }
-  if (error === signal.reason) {
+  if (!aborted) {
+    return false;
+  }
+
+  try {
+    if (error === signalReason) {
+      return true;
+    }
+  } catch {
+    return false;
+  }
+
+  let isError = false;
+  try {
+    isError = error instanceof Error;
+  } catch {
+    return false;
+  }
+  if (!isError) {
+    return false;
+  }
+
+  const failure = error as Error;
+  let name: unknown;
+  let cause: unknown;
+  try {
+    name = failure.name;
+  } catch {
+    return false;
+  }
+  try {
+    cause = failure.cause;
+  } catch {
+    return false;
+  }
+
+  try {
+    return name === "AbortError" && cause === signalReason;
+  } catch {
+    return false;
+  }
+}
+
+export function isRecordedCancellationFailure(
+  error: unknown,
+  signal: AbortSignal | undefined,
+  cancellation: CancellationError | undefined,
+): boolean {
+  if (cancellation === undefined) {
+    return false;
+  }
+
+  try {
+    if (error === cancellation || error === cancellation.reason) {
+      return true;
+    }
+  } catch {
+    return false;
+  }
+
+  if (signal !== undefined && isCancellationFailure(error, signal)) {
     return true;
   }
-  return (
-    error instanceof Error &&
-    error.name === "AbortError" &&
-    error.cause === signal.reason
-  );
+
+  let isError = false;
+  try {
+    isError = error instanceof Error;
+  } catch {
+    return false;
+  }
+  if (!isError) {
+    return false;
+  }
+
+  const failure = error as Error;
+  let name: unknown;
+  let cause: unknown;
+  try {
+    name = failure.name;
+  } catch {
+    return false;
+  }
+  try {
+    cause = failure.cause;
+  } catch {
+    return false;
+  }
+
+  try {
+    return (
+      name === "AbortError" &&
+      (cause === cancellation || cause === cancellation.reason)
+    );
+  } catch {
+    return false;
+  }
 }
