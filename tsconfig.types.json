@@ -18,6 +18,7 @@
     "tests/task-registry.types.ts",
     "tests/sequential-scheduler.types.ts",
     "tests/container-lifecycle.types.ts",
-    "tests/resource-registry.types.ts"
+    "tests/resource-registry.types.ts",
+    "tests/cancellation.types.ts"
   ]
 }

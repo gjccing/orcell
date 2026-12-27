@@ -1,10 +1,16 @@
 import { randomUUID } from "node:crypto";
+import { toCancellationError, type CancellationError } from "./cancellation.js";
 import { cloneIsolated } from "./context.js";
 import type { RegisteredNode } from "./node-registry.js";
 
 export type TaskMode = "default" | "explicit";
 
-export type TaskStatus = "pending" | "running" | "completed" | "failed";
+export type TaskStatus =
+  | "pending"
+  | "running"
+  | "completed"
+  | "failed"
+  | "cancelled";
 
 export type TaskIdentity = {
   readonly taskId: string;
@@ -23,6 +29,10 @@ export type TaskOutcome =
   | {
       readonly status: "failed";
       readonly error: unknown;
+    }
+  | {
+      readonly status: "cancelled";
+      readonly reason: CancellationError;
     };
 
 export type TaskSnapshot = TaskIdentity &
@@ -34,12 +44,15 @@ export type TaskSnapshot = TaskIdentity &
 
 export type Task = {
   readonly taskId: string;
+  readonly signal: AbortSignal;
 
   snapshot(): TaskSnapshot;
 
   start(): void;
   complete(result: unknown): void;
   fail(error: unknown): void;
+  requestCancellation(reason?: unknown): void;
+  finishCancellation(): void;
 
   waitForOutcome(): Promise<TaskOutcome>;
 };
@@ -50,9 +63,11 @@ export function createTask(
   mode: TaskMode,
 ): Task {
   const identity = createIdentity(ownerInstanceId, node, mode);
+  const controller = new AbortController();
   let status: TaskStatus = "pending";
   let result: unknown;
   let error: unknown;
+  let cancellation: CancellationError | undefined;
   let isolating = false;
   const waiters: Array<(outcome: TaskOutcome) => void> = [];
 
@@ -62,10 +77,18 @@ export function createTask(
     }
   }
 
+  function settle(): void {
+    settleWaiters(
+      waiters,
+      createOutcome(status, result, error, cancellation),
+    );
+  }
+
   return {
     taskId: identity.taskId,
+    signal: controller.signal,
     snapshot() {
-      return createSnapshot(identity, status, result, error);
+      return createSnapshot(identity, status, result, error, cancellation);
     },
     start() {
       assertNotIsolating("start");
@@ -78,9 +101,14 @@ export function createTask(
       isolating = true;
       try {
         const isolated = cloneIsolated(nextResult);
+        if (cancellation !== undefined) {
+          status = "cancelled";
+          settle();
+          return;
+        }
         result = isolated;
         status = "completed";
-        settleWaiters(waiters, createOutcome(status, result, error));
+        settle();
       } finally {
         isolating = false;
       }
@@ -90,11 +118,45 @@ export function createTask(
       assertStatus(status, "running", "fail");
       error = nextError;
       status = "failed";
-      settleWaiters(waiters, createOutcome(status, result, error));
+      settle();
+    },
+    requestCancellation(reason) {
+      if (
+        status === "completed" ||
+        status === "failed" ||
+        status === "cancelled"
+      ) {
+        return;
+      }
+      if (cancellation !== undefined) {
+        return;
+      }
+
+      cancellation = toCancellationError(reason);
+      controller.abort(cancellation);
+      if (status === "pending") {
+        status = "cancelled";
+        settle();
+      }
+    },
+    finishCancellation() {
+      assertNotIsolating("finish cancellation of");
+      assertStatus(status, "running", "finish cancellation of");
+      if (cancellation === undefined) {
+        throw new Error("Cannot finish cancellation of a task that was not cancelled");
+      }
+      status = "cancelled";
+      settle();
     },
     waitForOutcome() {
-      if (status === "completed" || status === "failed") {
-        return Promise.resolve(cloneOutcome(createOutcome(status, result, error)));
+      if (
+        status === "completed" ||
+        status === "failed" ||
+        status === "cancelled"
+      ) {
+        return Promise.resolve(
+          cloneOutcome(createOutcome(status, result, error, cancellation)),
+        );
       }
 
       return new Promise((resolve) => {
@@ -134,6 +196,7 @@ function createSnapshot(
   status: TaskStatus,
   result: unknown,
   error: unknown,
+  cancellation: CancellationError | undefined,
 ): TaskSnapshot {
   if (status === "completed") {
     return {
@@ -151,6 +214,14 @@ function createSnapshot(
     };
   }
 
+  if (status === "cancelled") {
+    return {
+      ...identity,
+      status,
+      reason: cancellation as CancellationError,
+    };
+  }
+
   return {
     ...identity,
     status,
@@ -161,11 +232,19 @@ function createOutcome(
   status: TaskStatus,
   result: unknown,
   error: unknown,
+  cancellation: CancellationError | undefined,
 ): TaskOutcome {
   if (status === "completed") {
     return {
       status,
       result,
+    };
+  }
+
+  if (status === "cancelled") {
+    return {
+      status,
+      reason: cancellation as CancellationError,
     };
   }
 
@@ -180,6 +259,13 @@ function cloneOutcome(outcome: TaskOutcome): TaskOutcome {
     return {
       status: "completed",
       result: cloneIsolated(outcome.result),
+    };
+  }
+
+  if (outcome.status === "cancelled") {
+    return {
+      status: "cancelled",
+      reason: outcome.reason,
     };
   }
 

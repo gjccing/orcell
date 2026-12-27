@@ -24,6 +24,8 @@ const running: Promise<void> = scheduler.run();
 const supplied: InputValues = {};
 const taskId: string = scheduler.invoke("prepare", supplied);
 const waited: Promise<unknown> = scheduler.wait(taskId);
+const cancelled: Promise<void> = scheduler.cancel(taskId);
+const cancelledWithReason: Promise<void> = scheduler.cancel(taskId, "stop");
 const removed: boolean = scheduler.unschedule("prepare");
 const closed: void = scheduler.closeAdmission();
 
@@ -34,13 +36,12 @@ const scopeScheduler: SequentialScheduler = scope.scheduler;
 
 void running;
 void waited;
+void cancelled;
+void cancelledWithReason;
 void removed;
 void closed;
 void workflowScheduler;
 void scopeScheduler;
-
-// @ts-expect-error SequentialScheduler does not expose cancel
-scheduler.cancel;
 
 // @ts-expect-error SequentialScheduler.run does not accept arguments
 scheduler.run("now");

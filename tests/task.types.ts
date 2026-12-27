@@ -22,14 +22,20 @@ const snapshot: TaskSnapshot = task.snapshot();
 const status: TaskStatus = snapshot.status;
 const identity: TaskIdentity = snapshot;
 const outcome: Promise<TaskOutcome> = task.waitForOutcome();
+const signal: AbortSignal = task.signal;
+const cancelledStatus: TaskStatus = "cancelled";
 
 void status;
 void identity;
 void outcome;
+void signal;
+void cancelledStatus;
 
 task.start();
 task.complete(1);
 task.fail("nope");
+task.requestCancellation("stop");
+task.finishCancellation();
 
 // @ts-expect-error Task.taskId is readonly
 task.taskId = "changed";

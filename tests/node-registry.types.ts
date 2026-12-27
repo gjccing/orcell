@@ -12,6 +12,10 @@ import {
 
 const registry: NodeRegistry = createNodeRegistry();
 const execute: NodeCallable = async (_supplied: InputValues) => 1;
+const executeWithSignal: NodeCallable = async (
+  _supplied: InputValues,
+  _signal: AbortSignal,
+) => 1;
 const step: RegisteredNode = {
   key: "step-1",
   id: "calculate",
@@ -41,6 +45,7 @@ void byId;
 void listed;
 void workflowRegistry;
 void scopeRegistry;
+void executeWithSignal;
 
 // @ts-expect-error RegisteredNode.kind must be step or scope
 const invalidKind: RegisteredNode = { key: "x", kind: "task", execute };

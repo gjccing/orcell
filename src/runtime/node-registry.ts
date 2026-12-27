@@ -2,6 +2,7 @@ import type { InputValues } from "./input-output.js";
 
 export type NodeCallable = (
   supplied: InputValues,
+  signal: AbortSignal,
 ) => unknown | Promise<unknown>;
 
 export type RegisteredNode = {

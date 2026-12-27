@@ -34,9 +34,11 @@ const status: ContainerStatus = lifecycle.getStatus();
 const options: ContainerRunOptions = {
   initialize: async () => {},
   resolveOutput: async () => 1,
+  signal: new AbortController().signal,
 };
 const running: Promise<unknown> = lifecycle.run(options);
 const emptyRun: Promise<unknown> = lifecycle.run();
+const cancelled: Promise<void> = lifecycle.cancel("stop");
 
 const workflow = createWorkflowInstance("main.xml");
 const scope = createScopeInstance(workflow, "process");
@@ -47,12 +49,12 @@ const closed: void = workflow.scheduler.closeAdmission();
 void status;
 void running;
 void emptyRun;
+void cancelled;
 void workflowLifecycle;
 void scopeLifecycle;
 void closed;
 
-// @ts-expect-error ContainerStatus does not include cancelled
-const cancelled: ContainerStatus = "cancelled";
+const cancelledStatus: ContainerStatus = "cancelled";
 
 // @ts-expect-error ContainerLifecycle does not expose setStatus
 lifecycle.setStatus;
@@ -60,4 +62,4 @@ lifecycle.setStatus;
 // @ts-expect-error createContainerLifecycle requires scheduler, tasks, and resources
 createContainerLifecycle(scheduler, tasks);
 
-void cancelled;
+void cancelledStatus;

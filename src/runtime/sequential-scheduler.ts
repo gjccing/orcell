@@ -1,3 +1,4 @@
+import { isCancellationFailure } from "./cancellation.js";
 import { cloneIsolated, type Context } from "./context.js";
 import {
   snapshotInputValues,
@@ -11,6 +12,7 @@ export type SequentialScheduler = {
   run(): Promise<void>;
   invoke(id: string, supplied: InputValues): string;
   wait(taskId: string): Promise<unknown>;
+  cancel(taskId: string, reason?: unknown): Promise<void>;
   unschedule(id: string): boolean;
   closeAdmission(): void;
 };
@@ -28,6 +30,14 @@ export function createSequentialScheduler(
     if (admissionClosed) {
       throw new Error("Cannot invoke a node after admission is closed");
     }
+  }
+
+  function requireTask(taskId: string): Task {
+    const task = tasks.get(taskId);
+    if (task === undefined) {
+      throw new Error(`Unknown task id: ${taskId}`);
+    }
+    return task;
   }
 
   return {
@@ -68,16 +78,20 @@ export function createSequentialScheduler(
       return task.taskId;
     },
     async wait(taskId) {
-      const task = tasks.get(taskId);
-      if (task === undefined) {
-        throw new Error(`Unknown task id: ${taskId}`);
-      }
-
+      const task = requireTask(taskId);
       const outcome = await task.waitForOutcome();
       if (outcome.status === "failed") {
         throw outcome.error;
       }
+      if (outcome.status === "cancelled") {
+        throw outcome.reason;
+      }
       return outcome.result;
+    },
+    async cancel(taskId, reason) {
+      const task = requireTask(taskId);
+      task.requestCancellation(reason);
+      await task.waitForOutcome();
     },
     unschedule(id) {
       const node = requireNamedNode(nodes, id);
@@ -126,18 +140,49 @@ async function executeTask(
   supplied: InputValues,
   publishDefaultResult: boolean,
 ): Promise<void> {
+  if (task.snapshot().status === "cancelled") {
+    return;
+  }
+
   task.start();
 
   try {
-    const result = await node.execute(supplied);
+    const result = await node.execute(supplied, task.signal);
+    if (task.signal.aborted) {
+      finishCancelledTask(task);
+      return;
+    }
+
     const isolated = cloneIsolated(result);
+    if (task.signal.aborted) {
+      finishCancelledTask(task);
+      return;
+    }
+
     if (publishDefaultResult && node.id !== undefined) {
       context.setNodeResult(node.id, isolated);
     }
+    if (task.signal.aborted) {
+      finishCancelledTask(task);
+      return;
+    }
     task.complete(isolated);
   } catch (error) {
+    if (isCancellationFailure(error, task.signal)) {
+      finishCancelledTask(task);
+      return;
+    }
     failRunningTask(task, error);
     throw error;
+  }
+}
+
+function finishCancelledTask(task: Task): void {
+  if (task.snapshot().status === "running") {
+    if (!task.signal.aborted) {
+      task.requestCancellation(task.signal.reason);
+    }
+    task.finishCancellation();
   }
 }
 
