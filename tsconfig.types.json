@@ -22,6 +22,7 @@
     "tests/cancellation.types.ts",
     "tests/runtime-binding.types.ts",
     "tests/runtime-control.types.ts",
-    "tests/runtime-resource.types.ts"
+    "tests/runtime-resource.types.ts",
+    "tests/function-module-generator.types.ts"
   ]
 }
