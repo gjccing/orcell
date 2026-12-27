@@ -58,7 +58,9 @@ console.log(output); // 8
 
 Each build writes a new artifact directory under the given output directory. The generated entry file is `workflow.gen.mjs`. Workflow identity remains the original XML source path.
 
-The artifact is executable JavaScript for the current Orcell runtime. It is not a portable standalone bundled package: it keeps references to the original XML location for module resolution and to the shared Orcell runtime.
+You can move the complete artifact directory and pass the new entry path to `runWorkflow()`. Keep the shared Orcell runtime and external dependencies at their original locations. Inline modules and entry expressions resolve imports from the original XML directory.
+
+Run only trusted workflows. Expressions and steps run as JavaScript with the host process’s permissions. Context cloning isolates data between containers and leaves process globals and cached ESM module state shared.
 
 ## Runtime primitives
 
@@ -87,6 +89,8 @@ node examples/http-server/run.mjs
 ## Cancellation and cleanup
 
 Pass an `AbortSignal` to `runWorkflow()` to request cancellation. Cancellation is cooperative. The runtime stops new work, cancels active tasks, and runs registered resource cleanup. A retained resource such as an HTTP server keeps the workflow alive until it is released or the workflow enters closing. Cleanup finishes before the workflow reaches a terminal state.
+
+For long-lived workflows, released resources leave the active registry after cleanup. Completed tasks and their results remain available for repeated `wait(taskId)` calls for the lifetime of the container. Memory usage therefore grows with the number and size of retained task results.
 
 ## MVP limits
 

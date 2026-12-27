@@ -1,15 +1,16 @@
+import { once } from "node:events";
+import { connect } from "node:net";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import {
-  access,
   mkdir,
   mkdtemp,
   readFile,
   rm,
   writeFile,
 } from "node:fs/promises";
-import { watch } from "node:fs";
+import { createFileWait, waitForReady } from "../examples/http-server/readiness.mjs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -34,79 +35,6 @@ async function withOutputDirectory(run) {
     }
     await rm(outputDirectory, { recursive: true, force: true });
     await rm(readyDirectory, { recursive: true, force: true });
-  }
-}
-
-async function waitForReady(path, workflow) {
-  const fileWait = createFileWait(path);
-  try {
-    await Promise.race([
-      fileWait.promise,
-      workflow.then(
-        () => {
-          throw new Error("Workflow ended before readiness");
-        },
-        (error) => {
-          throw error;
-        },
-      ),
-    ]);
-  } finally {
-    fileWait.close();
-  }
-}
-
-function createFileWait(path) {
-  let watcher;
-  let closed = false;
-
-  const close = () => {
-    if (closed) return;
-    closed = true;
-    watcher?.close();
-  };
-
-  const promise = (async () => {
-    if (await fileExists(path)) {
-      return;
-    }
-    if (closed) {
-      return;
-    }
-
-    await new Promise((resolve, reject) => {
-      const check = async () => {
-        try {
-          if (await fileExists(path)) {
-            close();
-            resolve();
-          }
-        } catch (error) {
-          close();
-          reject(error);
-        }
-      };
-
-      watcher = watch(dirname(path), () => {
-        void check();
-      });
-      watcher.once("error", (error) => {
-        close();
-        reject(error);
-      });
-      void check();
-    });
-  })();
-
-  return { promise, close };
-}
-
-async function fileExists(path) {
-  try {
-    await access(path);
-    return true;
-  } catch {
-    return false;
   }
 }
 
@@ -170,7 +98,7 @@ function runNodeEval(source) {
       stderr += chunk;
     });
     child.once("error", reject);
-    child.once("exit", (code) => {
+    child.once("close", (code) => {
       if (code === 0) {
         resolve({ stdout, stderr, child });
         return;
@@ -469,5 +397,43 @@ test("executes a generated artifact through native ESM import", async () => {
     const loaded = await import(artifact.entryUrl);
     assert.equal(typeof loaded.default, "function");
     assert.equal(await loaded.default({ number: 4 }), 13);
+  });
+});
+
+test("HTTP cancellation closes an unfinished upload without waiting for the client", async () => {
+  await withOutputDirectory(async ({ outputDirectory, readyDirectory, sessions }) => {
+    const session = await startHttpWorkflow(outputDirectory, readyDirectory, {}, sessions);
+    const client = connect(session.ready.port, "127.0.0.1");
+    let timeout;
+    try {
+      const continued = once(client, "data");
+      client.write([
+        "POST /upload HTTP/1.1", "Host: localhost", "Content-Length: 100",
+        "Expect: 100-continue", "", "partial",
+      ].join("\r\n"));
+      assert.match(String((await continued)[0]), /100 Continue/);
+      await Promise.race([
+        stopHttpWorkflow(session),
+        new Promise((_, reject) => {
+          timeout = setTimeout(() => reject(new Error("shutdown stalled")), 2000);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timeout);
+      client.destroy();
+    }
+  });
+});
+
+test("readiness propagates filesystem errors other than a missing file", async () => {
+  await withOutputDirectory(async ({ readyDirectory }) => {
+    const file = join(readyDirectory, "file");
+    await writeFile(file, "");
+    const waiting = createFileWait(join(file, "ready.json"));
+    try {
+      await assert.rejects(waiting.promise, { code: "ENOTDIR" });
+    } finally {
+      waiting.close();
+    }
   });
 });
