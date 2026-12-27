@@ -19,6 +19,7 @@
     "tests/sequential-scheduler.types.ts",
     "tests/container-lifecycle.types.ts",
     "tests/resource-registry.types.ts",
-    "tests/cancellation.types.ts"
+    "tests/cancellation.types.ts",
+    "tests/runtime-binding.types.ts"
   ]
 }

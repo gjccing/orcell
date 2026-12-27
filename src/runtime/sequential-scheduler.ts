@@ -5,6 +5,11 @@ import {
   type InputValues,
 } from "./input-output.js";
 import type { NodeRegistry, RegisteredNode } from "./node-registry.js";
+import {
+  runWithRuntimeContext,
+  runWithoutRuntimeContext,
+  type RuntimeOwner,
+} from "./runtime-binding.js";
 import type { Task } from "./task.js";
 import type { TaskRegistry } from "./task-registry.js";
 
@@ -21,6 +26,7 @@ export function createSequentialScheduler(
   context: Context,
   nodes: NodeRegistry,
   tasks: TaskRegistry,
+  getOwner?: () => RuntimeOwner,
 ): SequentialScheduler {
   let started = false;
   let admissionClosed = false;
@@ -61,7 +67,7 @@ export function createSequentialScheduler(
           pendingDefault.delete(node.key);
 
           const task = tasks.create(node.key, "default");
-          await executeTask(context, task, node, {}, true);
+          await executeTask(context, task, node, {}, true, getOwner);
         }
       } catch (error) {
         pendingDefault.clear();
@@ -74,7 +80,7 @@ export function createSequentialScheduler(
       const isolatedSupplied = snapshotInputValues(supplied);
       assertAdmissionOpen();
       const task = tasks.create(node.key, "explicit");
-      startManagedExecution(context, task, node, isolatedSupplied);
+      startManagedExecution(context, task, node, isolatedSupplied, getOwner);
       return task.taskId;
     },
     async wait(taskId) {
@@ -124,13 +130,39 @@ function startManagedExecution(
   task: Task,
   node: RegisteredNode,
   supplied: InputValues,
+  getOwner?: () => RuntimeOwner,
 ): void {
   void Promise.resolve()
-    .then(() => executeTask(context, task, node, supplied, false))
+    .then(() => executeTask(context, task, node, supplied, false, getOwner))
     .then(
       () => undefined,
       () => undefined,
     );
+}
+
+function executeNode(
+  task: Task,
+  node: RegisteredNode,
+  supplied: InputValues,
+  getOwner?: () => RuntimeOwner,
+): unknown | Promise<unknown> {
+  const execute = () => node.execute(supplied, task.signal);
+  const owner = getOwner?.();
+  if (owner === undefined) {
+    return runWithoutRuntimeContext(execute);
+  }
+
+  return runWithRuntimeContext(
+    {
+      instanceId: owner.instanceId,
+      scheduler: owner.scheduler,
+      resources: owner.resources,
+      lifecycle: owner.lifecycle,
+      taskId: task.taskId,
+      signal: task.signal,
+    },
+    execute,
+  );
 }
 
 async function executeTask(
@@ -139,6 +171,7 @@ async function executeTask(
   node: RegisteredNode,
   supplied: InputValues,
   publishDefaultResult: boolean,
+  getOwner?: () => RuntimeOwner,
 ): Promise<void> {
   if (task.snapshot().status === "cancelled") {
     return;
@@ -147,7 +180,7 @@ async function executeTask(
   task.start();
 
   try {
-    const result = await node.execute(supplied, task.signal);
+    const result = await executeNode(task, node, supplied, getOwner);
     if (task.signal.aborted) {
       finishCancelledTask(task);
       return;

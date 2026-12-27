@@ -1,0 +1,53 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import type { ContainerLifecycle } from "./container-lifecycle.js";
+import type { ResourceRegistry } from "./resource-registry.js";
+import type { SequentialScheduler } from "./sequential-scheduler.js";
+
+export type RuntimeOwner = {
+  readonly instanceId: string;
+  readonly scheduler: SequentialScheduler;
+  readonly resources: ResourceRegistry;
+  readonly lifecycle: ContainerLifecycle;
+};
+
+export type RuntimeContext = RuntimeOwner & {
+  readonly taskId: string;
+  readonly signal: AbortSignal;
+};
+
+const storage = new AsyncLocalStorage<RuntimeContext>();
+
+export function runWithRuntimeContext<T>(
+  binding: RuntimeContext,
+  callback: () => T,
+): T {
+  return storage.run(binding, callback);
+}
+
+export function runWithoutRuntimeContext<T>(callback: () => T): T {
+  return storage.exit(callback);
+}
+
+export function getRuntimeContext(): RuntimeContext | undefined {
+  return storage.getStore();
+}
+
+export function requireRuntimeContext(): RuntimeContext {
+  const binding = storage.getStore();
+  if (binding === undefined) {
+    throw new Error("Runtime context is not available");
+  }
+  return binding;
+}
+
+export function bindRuntimeCallback<TArgs extends unknown[], TResult>(
+  callback: (this: unknown, ...args: TArgs) => TResult,
+): (this: unknown, ...args: TArgs) => TResult {
+  const binding = storage.getStore();
+  return function (this: unknown, ...args: TArgs): TResult {
+    if (binding === undefined) {
+      return storage.exit(() => callback.apply(this, args));
+    }
+    return storage.run(binding, () => callback.apply(this, args));
+  };
+}

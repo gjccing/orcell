@@ -47,8 +47,20 @@ export function createWorkflowInstance(sourcePath: string): WorkflowInstance {
   const registry = createNodeRegistry();
   const context = createContext();
   const tasks = createTaskRegistry(instanceId, registry);
-  const scheduler = createSequentialScheduler(context, registry, tasks);
   const resources = createResourceRegistry();
+  let lifecycle: ContainerLifecycle;
+  const scheduler = createSequentialScheduler(
+    context,
+    registry,
+    tasks,
+    () => ({
+      instanceId,
+      scheduler,
+      resources,
+      lifecycle,
+    }),
+  );
+  lifecycle = createContainerLifecycle(scheduler, tasks, resources);
 
   return {
     kind: "workflow",
@@ -59,7 +71,7 @@ export function createWorkflowInstance(sourcePath: string): WorkflowInstance {
     tasks,
     scheduler,
     resources,
-    lifecycle: createContainerLifecycle(scheduler, tasks, resources),
+    lifecycle,
   };
 }
 
@@ -71,9 +83,20 @@ export function createScopeInstance(
   const registry = createNodeRegistry();
   const context = createContext();
   const tasks = createTaskRegistry(instanceId, registry);
-  const scheduler = createSequentialScheduler(context, registry, tasks);
   const resources = createResourceRegistry();
-  const lifecycle = createContainerLifecycle(scheduler, tasks, resources);
+  let lifecycle: ContainerLifecycle;
+  const scheduler = createSequentialScheduler(
+    context,
+    registry,
+    tasks,
+    () => ({
+      instanceId,
+      scheduler,
+      resources,
+      lifecycle,
+    }),
+  );
+  lifecycle = createContainerLifecycle(scheduler, tasks, resources);
 
   if (nodeId === undefined) {
     return {
