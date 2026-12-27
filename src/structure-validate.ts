@@ -21,7 +21,10 @@ export type StructureIssueCode =
   | "mixed-outputs"
   | "duplicate-output-name"
   | "missing-step-source"
-  | "conflicting-step-source";
+  | "conflicting-step-source"
+  | "empty-attribute-value"
+  | "unsupported-doctype"
+  | "unsupported-processing-instruction";
 
 export type StructureIssue = {
   code: StructureIssueCode;
@@ -58,6 +61,7 @@ export function validateWorkflowStructure(
   document: XmlDocument,
 ): StructureValidationResult {
   const issues: StructureIssue[] = [];
+  validateDocumentMarkup(document, issues);
   const root = document.root;
 
   if (root.name !== "workflow") {
@@ -96,11 +100,15 @@ function validateContainer(
   const outputs: XmlElement[] = [];
 
   for (const child of element.children) {
-    if (isIgnorableMarkup(child)) {
+    if (child.type === "comment") {
       continue;
     }
 
-    if (child.type === "cdata" || (child.type === "text" && !isXmlWhitespace(child.value))) {
+    if (child.type === "processing-instruction") {
+      continue;
+    }
+
+    if (child.type === "cdata" || (child.type === "text" && !isBlank(child.value))) {
       issues.push({
         code: "unexpected-text",
         message: `${element.name} cannot contain character data outside input, output, or inline step source`,
@@ -172,31 +180,24 @@ function validateContainer(
 
 function validateScope(element: XmlElement, issues: StructureIssue[]): void {
   validateKnownAttributes(element, issues);
+  validateNonBlankAttribute(element, "id", issues);
   validateContainer(element, issues);
 }
 
 function validateStep(element: XmlElement, issues: StructureIssue[]): void {
   validateKnownAttributes(element, issues);
+  validateNonBlankAttribute(element, "id", issues);
+  validateNonBlankAttribute(element, "src", issues);
 
   const seenInputNames = new Set<string>();
-  let hasInlineSource = false;
+  const hasInlineSource = hasSourceContent(element);
 
   for (const child of element.children) {
-    if (isIgnorableMarkup(child)) {
+    if (child.type === "comment" || child.type === "processing-instruction") {
       continue;
     }
 
-    if (child.type === "cdata") {
-      if (child.value.length > 0) {
-        hasInlineSource = true;
-      }
-      continue;
-    }
-
-    if (child.type === "text") {
-      if (!isXmlWhitespace(child.value)) {
-        hasInlineSource = true;
-      }
+    if (child.type === "cdata" || child.type === "text") {
       continue;
     }
 
@@ -281,6 +282,8 @@ function validateInput(
     return;
   }
 
+  validateNonBlankAttribute(element, "name", issues);
+
   if (seenInputNames.has(name)) {
     issues.push({
       code: "duplicate-input-name",
@@ -299,9 +302,10 @@ function validateOutputElement(
   issues: StructureIssue[],
 ): void {
   validateKnownAttributes(element, issues);
+  validateNonBlankAttribute(element, "name", issues);
   validateExpressionContainer(element, issues);
 
-  if (!hasExpressionSource(element)) {
+  if (!hasSourceContent(element)) {
     issues.push({
       code: "missing-output-expression",
       message: "output requires expression source",
@@ -361,7 +365,12 @@ function validateExpressionContainer(
   issues: StructureIssue[],
 ): void {
   for (const child of element.children) {
-    if (isIgnorableMarkup(child) || child.type === "text" || child.type === "cdata") {
+    if (
+      child.type === "comment" ||
+      child.type === "processing-instruction" ||
+      child.type === "text" ||
+      child.type === "cdata"
+    ) {
       continue;
     }
 
@@ -478,12 +487,69 @@ function validateUnknownOrNested(
   }
 }
 
-function hasExpressionSource(element: XmlElement): boolean {
+function validateDocumentMarkup(
+  document: XmlDocument,
+  issues: StructureIssue[],
+): void {
+  if (document.doctype !== undefined) {
+    issues.push({
+      code: "unsupported-doctype",
+      message: "Core workflow XML does not support DOCTYPE",
+      location: document.doctype.location,
+    });
+  }
+
+  for (const child of document.children) {
+    rejectProcessingInstructions(child, issues);
+  }
+}
+
+function rejectProcessingInstructions(
+  node: XmlChild,
+  issues: StructureIssue[],
+): void {
+  if (node.type === "processing-instruction") {
+    issues.push({
+      code: "unsupported-processing-instruction",
+      message: `Processing instruction ${node.target} is not supported`,
+      location: node.location,
+    });
+    return;
+  }
+
+  if (node.type !== "element") {
+    return;
+  }
+
+  for (const child of node.children) {
+    rejectProcessingInstructions(child, issues);
+  }
+}
+
+function validateNonBlankAttribute(
+  element: XmlElement,
+  name: string,
+  issues: StructureIssue[],
+): void {
+  const attribute = element.attributes.find((item) => item.name === name);
+  if (attribute === undefined || !isBlank(attribute.value)) {
+    return;
+  }
+
+  issues.push({
+    code: "empty-attribute-value",
+    message: `${element.name} attribute ${name} must not be empty or whitespace`,
+    location: attribute.location ?? element.location,
+    element: element.name,
+  });
+}
+
+function hasSourceContent(element: XmlElement): boolean {
   for (const child of element.children) {
-    if (child.type === "cdata" && child.value.length > 0) {
-      return true;
-    }
-    if (child.type === "text" && !isXmlWhitespace(child.value)) {
+    if (
+      (child.type === "text" || child.type === "cdata") &&
+      !isBlank(child.value)
+    ) {
       return true;
     }
   }
@@ -494,10 +560,6 @@ function getAttribute(element: XmlElement, name: string): string | undefined {
   return element.attributes.find((attribute) => attribute.name === name)?.value;
 }
 
-function isIgnorableMarkup(child: XmlChild): boolean {
-  return child.type === "comment" || child.type === "processing-instruction";
-}
-
-function isXmlWhitespace(value: string): boolean {
+function isBlank(value: string): boolean {
   return /^[ \t\n\r]*$/.test(value);
 }

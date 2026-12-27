@@ -364,6 +364,145 @@ test("rejects unexpected character data in a container", () => {
   );
 });
 
+test("rejects empty or whitespace-only id, name, and src values", () => {
+  assertInvalid(`<workflow><step src="" /></workflow>`, ["empty-attribute-value"]);
+  assertInvalid(`<workflow><step src="   " /></workflow>`, ["empty-attribute-value"]);
+  assertInvalid(
+    `<workflow><step id="" src="./a.ts" /></workflow>`,
+    ["empty-attribute-value"],
+  );
+  assertInvalid(
+    `<workflow><scope id="  "></scope></workflow>`,
+    ["empty-attribute-value"],
+  );
+  assertInvalid(`<workflow><input name="" /></workflow>`, ["empty-attribute-value"]);
+  assertInvalid(
+    `<workflow><input name=" \t " /></workflow>`,
+    ["empty-attribute-value"],
+  );
+  assertInvalid(
+    `<workflow><output name=""><![CDATA[1]]></output></workflow>`,
+    ["empty-attribute-value"],
+  );
+});
+
+test("keeps missing ids and anonymous outputs valid", () => {
+  assertValid(`<workflow><step src="./a.ts" /></workflow>`);
+  assertValid(`<workflow><scope></scope></workflow>`);
+  assertValid(`<workflow><output><![CDATA[1]]></output></workflow>`);
+});
+
+test("does not treat an explicit empty output name as anonymous", () => {
+  const result = validate(
+    `<workflow>
+      <output name=""><![CDATA[1]]></output>
+      <output><![CDATA[2]]></output>
+    </workflow>`,
+  );
+  assert.equal(result.ok, false);
+  assert.equal(codes(result).includes("empty-attribute-value"), true);
+  assert.equal(codes(result).includes("mixed-outputs"), true);
+});
+
+test("preserves non-empty attribute values exactly", () => {
+  const document = parseXml(
+    `<workflow><step id=" prepare " src=" ./a.ts " /></workflow>`,
+  );
+  const result = validateWorkflowStructure(document);
+  assert.equal(result.ok, true);
+  const step = document.root.children.find(
+    (child) => child.type === "element" && child.name === "step",
+  );
+  assert.equal(
+    step.attributes.find((attribute) => attribute.name === "id")?.value,
+    " prepare ",
+  );
+  assert.equal(
+    step.attributes.find((attribute) => attribute.name === "src")?.value,
+    " ./a.ts ",
+  );
+});
+
+test("treats blank text and CDATA as absent source", () => {
+  assertValid(`<workflow><input name="n"><![CDATA[   ]]></input></workflow>`);
+  assertValid(`<workflow><input name="n">   </input></workflow>`);
+  assertInvalid(
+    `<workflow><output><![CDATA[   ]]></output></workflow>`,
+    ["missing-output-expression"],
+  );
+  assertInvalid(
+    `<workflow><step><![CDATA[   ]]></step></workflow>`,
+    ["missing-step-source"],
+  );
+  assertValid(
+    `<workflow><step src="./a.ts"><![CDATA[   ]]></step></workflow>`,
+  );
+});
+
+test("does not treat comments or input children as step inline source", () => {
+  assertInvalid(
+    `<workflow><step><!-- not source --></step></workflow>`,
+    ["missing-step-source"],
+  );
+  assertInvalid(
+    `<workflow>
+      <step>
+        <input name="n"><![CDATA[1]]></input>
+      </step>
+    </workflow>`,
+    ["missing-step-source"],
+  );
+});
+
+test("preserves original source text while checking blankness", () => {
+  const document = parseXml(
+    `<workflow><output><![CDATA[  nodes.calculate  ]]></output></workflow>`,
+  );
+  const result = validateWorkflowStructure(document);
+  assert.equal(result.ok, true);
+  const output = document.root.children.find(
+    (child) => child.type === "element" && child.name === "output",
+  );
+  assert.equal(
+    output.children.find((child) => child.type === "cdata")?.value,
+    "  nodes.calculate  ",
+  );
+});
+
+test("rejects DOCTYPE and processing instructions", () => {
+  assertInvalid(`<!DOCTYPE workflow><workflow/>`, ["unsupported-doctype"]);
+  assertInvalid(`<?pi before?><workflow/>`, [
+    "unsupported-processing-instruction",
+  ]);
+  assertInvalid(`<workflow/><?pi after?>`, [
+    "unsupported-processing-instruction",
+  ]);
+  assertInvalid(`<workflow><?pi inside?></workflow>`, [
+    "unsupported-processing-instruction",
+  ]);
+  assertInvalid(
+    `<workflow><step src="./a.ts"><?pi step?></step></workflow>`,
+    ["unsupported-processing-instruction"],
+  );
+  assertInvalid(
+    `<workflow><input name="n"><?pi input?><![CDATA[1]]></input></workflow>`,
+    ["unsupported-processing-instruction"],
+  );
+  assertInvalid(
+    `<workflow><output><?pi output?><![CDATA[1]]></output></workflow>`,
+    ["unsupported-processing-instruction"],
+  );
+});
+
+test("accepts XML declaration and comments", () => {
+  assertValid(`<?xml version="1.0"?>
+<!-- before -->
+<workflow>
+  <!-- inside -->
+  <step src="./a.ts" />
+</workflow>`);
+});
+
 test("preserves expression source during validation", () => {
   const document = parseXml(`<workflow>
     <input name="expr">before<![CDATA[ nodes.calculate ]]>after</input>

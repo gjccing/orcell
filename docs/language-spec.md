@@ -18,11 +18,17 @@ Nested workflows, child steps or scopes inside a step, and other core elements o
 
 User IDs are unique among the direct executable children of their container. Anonymous nodes still execute and receive stable internal identities, but cannot be targeted by user-defined IDs. Input names must be unique within their owner. Output names follow the rules below.
 
+If `id`, `name`, or `src` is present, its value must not be empty or whitespace-only. A missing `id` remains valid. A missing output `name` still declares an anonymous output. An output with an explicit empty or whitespace-only `name` is not anonymous. No other character restrictions are defined for these attributes in this phase.
+
+Core workflow XML does not support `DOCTYPE`. Processing instructions are not supported, except for the XML declaration. XML comments are legal. Comments are not function source or expression source.
+
 Physical ordering of input and output elements relative to executable children does not change their phase. Direct executable children retain their relative XML order.
 
 ## Input and output expressions
 
 Input and output contents are single JavaScript expressions, commonly written in CDATA. There are no `from`, `value`, or `expression` attributes and no separate expression DSL.
+
+Source existence is determined only from text and CDATA owned by the element. Empty or whitespace-only text and CDATA do not count as source. Comments do not count as source. Input child content does not count as step inline source. A blank input expression is treated as caller-provided input. A blank output expression is invalid. A step with no `src` and only blank inline source is invalid. A step with a valid `src` and only blank inline source is valid. Source presence checks must not trim or rewrite the original source text.
 
 Expressions may call functions, construct objects and arrays, use IIFEs, and return promises (including async IIFEs). The evaluator awaits the result. Top-level statements and function bodies are not expressions. CDATA does not change JavaScript semantics; XML escaping applies to ordinary XML text. Expressions are executable JavaScript, not a security sandbox.
 
@@ -124,4 +130,4 @@ Only the five specified elements and three attribute names are core syntax. Trig
 
 ## Deferred interface details
 
-Before the relevant phase, confirm input dependency/evaluation order between sibling input expressions, validation of unknown invocation argument names, exact ID lexical rules, and the syntax diagnostics for invalid expressions. These details must not silently create new language features. Package exports and Runtime API signatures are not specified by this document.
+Before the relevant phase, confirm input dependency/evaluation order between sibling input expressions, validation of unknown invocation argument names, exact ID lexical rules beyond the empty and whitespace-only restriction, and the syntax diagnostics for invalid expressions. These details must not silently create new language features. Package exports and Runtime API signatures are not specified by this document.

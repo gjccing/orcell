@@ -112,9 +112,8 @@ export function parseXml(source: string): XmlDocument {
 }
 
 function convertDocument(document: Document): XmlDocument {
-  const result: XmlDocument = {
+  const result: Omit<XmlDocument, "root"> & { root?: XmlElement } = {
     children: [],
-    root: convertElement(document.documentElement as Element),
   };
 
   for (const node of listNodes(document.childNodes)) {
@@ -135,12 +134,31 @@ function convertDocument(document: Document): XmlDocument {
     }
 
     const child = convertChild(node);
-    if (child !== null) {
-      result.children.push(child);
+    if (child === null) {
+      continue;
     }
+
+    if (child.type === "cdata") {
+      throw new XmlParseError(
+        "CDATA is not allowed outside the root element",
+        child.location,
+      );
+    }
+
+    result.children.push(child);
   }
 
-  return result;
+  const root = result.children.find(
+    (child): child is XmlElement => child.type === "element",
+  );
+  if (root === undefined) {
+    throw new XmlParseError("XML document is missing a root element");
+  }
+
+  return {
+    ...result,
+    root,
+  };
 }
 
 function convertElement(element: Element): XmlElement {

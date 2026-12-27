@@ -247,6 +247,48 @@ test("does not resolve external entities or read external resources", () => {
   );
 });
 
+test("uses the same root element object in document.root and document.children", () => {
+  const document = parseXml(`<!-- before --><workflow><step src="./a.ts" /></workflow>`);
+  const rootChild = document.children.find((node) => node.type === "element");
+  assert.strictEqual(document.root, rootChild);
+});
+
+test("rejects CDATA outside the root element", () => {
+  assert.throws(() => parseXml(`<![CDATA[foo]]><workflow/>`), XmlParseError);
+  assert.throws(() => parseXml(`<workflow/><![CDATA[foo]]>`), XmlParseError);
+  assert.throws(() => parseXml(`<workflow/><![CDATA[   ]]>`), XmlParseError);
+});
+
+test("keeps legal CDATA inside the root element", () => {
+  const document = parseXml(
+    `<workflow><input name="n"><![CDATA[1]]></input></workflow>`,
+  );
+  const input = findChild(document.root, "input");
+  assert.equal(input.children.find((child) => child.type === "cdata")?.value, "1");
+});
+
+test("still accepts XML declaration, comments, and formatting whitespace around the root", () => {
+  const document = parseXml(`<?xml version="1.0"?>
+<!-- before -->
+<workflow>
+  <!-- inside -->
+</workflow>
+<!-- after -->`);
+  assert.ok(document.declaration);
+  assert.equal(document.root.name, "workflow");
+  assert.equal(
+    document.children.some((child) => child.type === "comment"),
+    true,
+  );
+});
+
+test("still rejects multiple root elements", () => {
+  assert.throws(
+    () => parseXml(`<workflow></workflow><workflow></workflow>`),
+    XmlParseError,
+  );
+});
+
 test("does not expand internal DTD entities", () => {
   const xml = `<!DOCTYPE workflow [
     <!ENTITY a "AAAA">
