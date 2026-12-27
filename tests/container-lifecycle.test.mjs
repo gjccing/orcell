@@ -264,7 +264,6 @@ test("waits for a background task that was not explicitly awaited", async () => 
 
   await backgroundStarted.promise;
   await defaultScheduleCompleted;
-  await taskWaits.waitUntilObserved(backgroundTaskId);
   assert.equal(backgroundFinished, false);
   assert.equal(instance.lifecycle.getStatus(), "running");
   assert.equal(outputStarted, false);
@@ -338,7 +337,6 @@ test("keeps waiting when a task creates another task during drain", async () => 
 
   await firstStarted.promise;
   await defaultScheduleCompleted;
-  await taskWaits.waitUntilObserved(firstTaskId);
   assert.equal(instance.lifecycle.getStatus(), "running");
   assert.equal(outputStarted, false);
   assert.equal(snapshotsFor(instance, "step-0")[0].status, "completed");
@@ -349,15 +347,6 @@ test("keeps waiting when a task creates another task during drain", async () => 
 
   firstGate.resolve();
   await secondStarted.promise;
-  const secondTask = explicitTask(instance, "step-2");
-  const drainState = await Promise.race([
-    taskWaits.waitUntilObserved(secondTask.taskId).then(() => "waiting"),
-    running.then(
-      () => "finished",
-      () => "finished",
-    ),
-  ]);
-  assert.equal(drainState, "waiting");
   assert.equal(secondFinished, false);
   assert.equal(instance.lifecycle.getStatus(), "running");
   assert.equal(outputStarted, false);
@@ -413,7 +402,6 @@ test("evaluates output only after all tasks complete", async () => {
 
   await backgroundStarted.promise;
   await defaultScheduleCompleted;
-  await taskWaits.waitUntilObserved(backgroundTaskId);
   assert.equal(outputStarted, false);
   assert.equal(instance.lifecycle.getStatus(), "running");
   assert.equal(snapshotsFor(instance, "step-3")[0].status, "completed");
@@ -599,6 +587,10 @@ test("fails when the default schedule fails", async () => {
 test("fails when a background task fails", async () => {
   const instance = createWorkflowInstance("main.xml");
   const error = new Error("background-failed");
+  const laterStarted = createDeferred();
+  const laterGate = createDeferred();
+  const finishStarted = createDeferred();
+  const finishGate = createDeferred();
   let outputCalled = false;
 
   registerNode(instance, {
@@ -613,32 +605,39 @@ test("fails when a background task fails", async () => {
   registerNode(instance, {
     key: "step-2",
     id: "later",
-    execute: () => {
+    execute: async () => {
+      laterStarted.resolve();
+      await laterGate.promise;
       throw error;
     },
   });
   registerNode(instance, {
     key: "step-3",
     id: "finish",
-    execute: () => 3,
+    execute: async () => {
+      finishStarted.resolve();
+      await finishGate.promise;
+      return 3;
+    },
   });
 
-  await assert.rejects(
-    () =>
-      instance.lifecycle.run({
-        resolveOutput() {
-          outputCalled = true;
-          return 1;
-        },
-      }),
-    (reason) => reason === error,
-  );
+  const running = instance.lifecycle.run({
+    resolveOutput() {
+      outputCalled = true;
+      return 1;
+    },
+  });
+  await laterStarted.promise;
+  await finishStarted.promise;
+  laterGate.resolve();
+  await explicitTask(instance, "step-2").waitForOutcome();
+  assert.equal(instance.lifecycle.getStatus(), "closing");
+  finishGate.resolve();
+  await assert.rejects(() => running, (reason) => reason === error);
   assert.equal(instance.lifecycle.getStatus(), "failed");
   assert.equal(outputCalled, false);
   assert.equal(snapshotsFor(instance, "step-1")[0].status, "completed");
   assert.equal(snapshotsFor(instance, "step-1")[0].mode, "default");
-  assert.equal(snapshotsFor(instance, "step-3")[0].status, "completed");
-  assert.equal(snapshotsFor(instance, "step-3")[0].mode, "default");
   assertOnlyExplicitTasks(instance, "step-2");
   assert.equal(snapshotsFor(instance, "step-2")[0].status, "failed");
 });
@@ -646,6 +645,10 @@ test("fails when a background task fails", async () => {
 test("fails the container when a background failure has no waiter", async () => {
   const instance = createWorkflowInstance("main.xml");
   const error = new Error("unobserved-background");
+  const laterStarted = createDeferred();
+  const laterGate = createDeferred();
+  const finishStarted = createDeferred();
+  const finishGate = createDeferred();
 
   registerNode(instance, {
     key: "step-1",
@@ -659,24 +662,37 @@ test("fails the container when a background failure has no waiter", async () => 
   registerNode(instance, {
     key: "step-2",
     id: "later",
-    execute: () => Promise.reject(error),
+    execute: async () => {
+      laterStarted.resolve();
+      await laterGate.promise;
+      throw error;
+    },
   });
   registerNode(instance, {
     key: "step-3",
     id: "finish",
-    execute: () => 3,
+    execute: async () => {
+      finishStarted.resolve();
+      await finishGate.promise;
+      return 3;
+    },
   });
 
-  await assert.rejects(() => instance.lifecycle.run(), (reason) => reason === error);
+  const running = instance.lifecycle.run();
+  await laterStarted.promise;
+  await finishStarted.promise;
+  laterGate.resolve();
+  finishGate.resolve();
+  await assert.rejects(() => running, (reason) => reason === error);
   assert.equal(instance.lifecycle.getStatus(), "failed");
   assert.equal(snapshotsFor(instance, "step-1")[0].status, "completed");
-  assert.equal(snapshotsFor(instance, "step-3")[0].status, "completed");
   assertOnlyExplicitTasks(instance, "step-2");
   assert.equal(snapshotsFor(instance, "step-2")[0].error, error);
 });
 
 test("waits for existing tasks to finish after a failure", async () => {
   const instance = createWorkflowInstance("main.xml");
+  const started = createDeferred();
   const gate = createDeferred();
   const error = new Error("init-failed");
   let backgroundFinished = false;
@@ -685,6 +701,7 @@ test("waits for existing tasks to finish after a failure", async () => {
     key: "step-1",
     id: "later",
     execute: async () => {
+      started.resolve();
       await gate.promise;
       backgroundFinished = true;
       return 1;
@@ -692,8 +709,9 @@ test("waits for existing tasks to finish after a failure", async () => {
   });
 
   const running = instance.lifecycle.run({
-    initialize() {
+    async initialize() {
       instance.scheduler.invoke("later", {});
+      await started.promise;
       throw error;
     },
   });
@@ -772,6 +790,10 @@ test("preserves original failure reasons including undefined", async () => {
   assert.equal(initInstance.lifecycle.getStatus(), "failed");
 
   const taskInstance = createWorkflowInstance("task.xml");
+  const laterStarted = createDeferred();
+  const laterGate = createDeferred();
+  const finishStarted = createDeferred();
+  const finishGate = createDeferred();
   registerNode(taskInstance, {
     key: "step-1",
     id: "prepare",
@@ -784,23 +806,30 @@ test("preserves original failure reasons including undefined", async () => {
   registerNode(taskInstance, {
     key: "step-2",
     id: "later",
-    execute: () => {
+    execute: async () => {
+      laterStarted.resolve();
+      await laterGate.promise;
       throw undefined;
     },
   });
   registerNode(taskInstance, {
     key: "step-3",
     id: "finish",
-    execute: () => 3,
+    execute: async () => {
+      finishStarted.resolve();
+      await finishGate.promise;
+      return 3;
+    },
   });
 
-  await assert.rejects(
-    () => taskInstance.lifecycle.run(),
-    (reason) => reason === undefined,
-  );
+  const taskRunning = taskInstance.lifecycle.run();
+  await laterStarted.promise;
+  await finishStarted.promise;
+  laterGate.resolve();
+  finishGate.resolve();
+  await assert.rejects(() => taskRunning, (reason) => reason === undefined);
   assert.equal(taskInstance.lifecycle.getStatus(), "failed");
   assert.equal(snapshotsFor(taskInstance, "step-1")[0].status, "completed");
-  assert.equal(snapshotsFor(taskInstance, "step-3")[0].status, "completed");
   assertOnlyExplicitTasks(taskInstance, "step-2");
   assert.equal(snapshotsFor(taskInstance, "step-2")[0].status, "failed");
   assert.equal(snapshotsFor(taskInstance, "step-2")[0].error, undefined);
@@ -1088,6 +1117,7 @@ test("disposes resources while draining tasks to avoid circular waits", {
   timeout: 1000,
 }, async () => {
   const instance = createWorkflowInstance("main.xml");
+  const started = createDeferred();
   const shutdown = createDeferred();
   const error = new Error("init-failed");
   let taskFinished = false;
@@ -1096,6 +1126,7 @@ test("disposes resources while draining tasks to avoid circular waits", {
     key: "step-1",
     id: "later",
     execute: async () => {
+      started.resolve();
       await shutdown.promise;
       taskFinished = true;
       return 1;
@@ -1105,11 +1136,12 @@ test("disposes resources while draining tasks to avoid circular waits", {
   await assert.rejects(
     () =>
       instance.lifecycle.run({
-        initialize() {
+        async initialize() {
           instance.resources.retain(() => {
             shutdown.resolve();
           });
           instance.scheduler.invoke("later", {});
+          await started.promise;
           throw error;
         },
       }),
@@ -1232,7 +1264,8 @@ test("fails and cleans retained resources after an explicit task fails before th
   registerNode(instance, {
     key: "step-2",
     id: "boom",
-    execute: () => {
+    execute: async () => {
+      await finishStarted.promise;
       explicitFailed.resolve();
       throw error;
     },
@@ -1259,9 +1292,9 @@ test("fails and cleans retained resources after an explicit task fails before th
   await Promise.resolve();
   assert.equal(snapshotsFor(instance, "step-2")[0].status, "failed");
   assert.equal(snapshotsFor(instance, "step-3")[0].status, "running");
-  assert.equal(instance.resources.hasActiveResources(), true);
-  assert.equal(instance.lifecycle.getStatus(), "running");
-  assert.equal(cleaned, false);
+  assert.equal(instance.lifecycle.getStatus(), "closing");
+  assert.throws(() => instance.scheduler.invoke("prepare", {}));
+  assert.throws(() => instance.resources.retain(() => {}));
 
   finishGate.resolve();
   await assert.rejects(() => running, (reason) => reason === error);

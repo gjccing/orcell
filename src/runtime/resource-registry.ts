@@ -21,6 +21,8 @@ export type ResourceRegistry = {
   closeAdmission(): void;
 
   disposeAll(): Promise<void>;
+
+  subscribe(listener: () => void): () => void;
 };
 
 type ResourceState = "active" | "releasing" | "released" | "failed";
@@ -40,8 +42,13 @@ export function createResourceRegistry(): ResourceRegistry {
   let pendingChange = false;
   let waiters: Array<() => void> = [];
   let disposing: Promise<void> | undefined;
+  const listeners = new Set<() => void>();
 
   function notifyChange(): void {
+    for (const listener of [...listeners]) {
+      listener();
+    }
+
     if (waiters.length === 0) {
       pendingChange = true;
       return;
@@ -163,6 +170,13 @@ export function createResourceRegistry(): ResourceRegistry {
         resources.filter(isActive).map((record) => record.release()),
       ).then(() => undefined);
       return disposing;
+    },
+
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
     },
   };
 }

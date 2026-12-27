@@ -15,6 +15,7 @@ const changed: Promise<void> = registry.waitForChange();
 const failure: { readonly reason: unknown } | undefined = registry.getFailure();
 const closed: void = registry.closeAdmission();
 const disposed: Promise<void> = registry.disposeAll();
+const unsubscribe: () => void = registry.subscribe(() => {});
 
 void outcome;
 void active;
@@ -22,6 +23,7 @@ void changed;
 void failure;
 void closed;
 void disposed;
+void unsubscribe;
 
 const released: ResourceOutcome = { status: "released" };
 const failed: ResourceOutcome = { status: "failed", error: undefined };

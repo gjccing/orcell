@@ -5,6 +5,7 @@ export type TaskRegistry = {
   create(nodeKey: string, mode: TaskMode): Task;
   get(taskId: string): Task | undefined;
   list(): readonly Task[];
+  subscribe(listener: () => void): () => void;
 };
 
 export function createTaskRegistry(
@@ -13,6 +14,13 @@ export function createTaskRegistry(
 ): TaskRegistry {
   const tasks: Task[] = [];
   const tasksById = new Map<string, Task>();
+  const listeners = new Set<() => void>();
+
+  function notify(): void {
+    for (const listener of [...listeners]) {
+      listener();
+    }
+  }
 
   return {
     create(nodeKey, mode) {
@@ -21,9 +29,10 @@ export function createTaskRegistry(
         throw new Error(`Unknown node key: ${nodeKey}`);
       }
 
-      const task = createTask(ownerInstanceId, node, mode);
+      const task = createTask(ownerInstanceId, node, mode, notify);
       tasks.push(task);
       tasksById.set(task.taskId, task);
+      notify();
       return task;
     },
     get(taskId) {
@@ -31,6 +40,12 @@ export function createTaskRegistry(
     },
     list() {
       return [...tasks];
+    },
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
     },
   };
 }

@@ -19,12 +19,14 @@ const node: RegisteredNode = {
 const mode: TaskMode = "default";
 const task: Task = createTask("owner-1", node, mode);
 const snapshot: TaskSnapshot = task.snapshot();
+const currentStatus: TaskStatus = task.getStatus();
 const status: TaskStatus = snapshot.status;
 const identity: TaskIdentity = snapshot;
 const outcome: Promise<TaskOutcome> = task.waitForOutcome();
 const signal: AbortSignal = task.signal;
 const cancelledStatus: TaskStatus = "cancelled";
 
+void currentStatus;
 void status;
 void identity;
 void outcome;

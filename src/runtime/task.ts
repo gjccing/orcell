@@ -46,6 +46,7 @@ export type Task = {
   readonly taskId: string;
   readonly signal: AbortSignal;
 
+  getStatus(): TaskStatus;
   snapshot(): TaskSnapshot;
 
   start(): void;
@@ -61,6 +62,7 @@ export function createTask(
   ownerInstanceId: string,
   node: RegisteredNode,
   mode: TaskMode,
+  onTerminal?: () => void,
 ): Task {
   const identity = createIdentity(ownerInstanceId, node, mode);
   const controller = new AbortController();
@@ -82,11 +84,15 @@ export function createTask(
       waiters,
       createOutcome(status, result, error, cancellation),
     );
+    onTerminal?.();
   }
 
   return {
     taskId: identity.taskId,
     signal: controller.signal,
+    getStatus() {
+      return status;
+    },
     snapshot() {
       return createSnapshot(identity, status, result, error, cancellation);
     },
