@@ -10,6 +10,7 @@ import {
   unschedule,
   wait,
 } from "orcell/runtime";
+import { CancellationError } from "../dist/runtime/cancellation.js";
 import {
   createScopeInstance,
   createWorkflowInstance,
@@ -439,6 +440,7 @@ test("cleanup during closing cannot start new work", async () => {
     id: "prepare",
     execute: async () => {
       invoke("slow");
+      invoke("other");
       retain(async () => {
         try {
           invoke("later");
@@ -456,11 +458,13 @@ test("cleanup during closing cannot start new work", async () => {
           retainError = error;
         }
         const slow = instance.tasks.list().find((task) => task.snapshot().nodeKey === "step-2");
+        const other = instance.tasks.list().find((task) => task.snapshot().nodeKey === "step-4");
         try {
           waited = await wait(slow.taskId);
         } catch (error) {
           waited = error;
         }
+        await cancel(other.taskId, "cleanup-cancel");
       });
       started.resolve();
       await gate.promise;
@@ -482,6 +486,16 @@ test("cleanup during closing cannot start new work", async () => {
     id: "later",
     execute: () => 3,
   });
+  registerNode(instance, {
+    key: "step-4",
+    id: "other",
+    execute: async (_input, signal) => {
+      const aborted = createDeferred();
+      signal.addEventListener("abort", () => aborted.resolve(), { once: true });
+      await aborted.promise;
+      throw signal.reason;
+    },
+  });
 
   const running = instance.lifecycle.run();
   await started.promise;
@@ -492,7 +506,12 @@ test("cleanup during closing cannot start new work", async () => {
   assert.equal(invokeError instanceof Error, true);
   assert.equal(unscheduleError instanceof Error, true);
   assert.equal(retainError instanceof Error, true);
-  assert.notEqual(waited, undefined);
+  assert.equal(waited instanceof CancellationError, true);
+  const slow = instance.tasks.list().find((task) => task.snapshot().nodeKey === "step-2");
+  const other = instance.tasks.list().find((task) => task.snapshot().nodeKey === "step-4");
+  assert.equal(slow.getStatus(), "cancelled");
+  assert.equal(other.getStatus(), "cancelled");
+  assert.equal(waited, slow.snapshot().reason);
 });
 
 test("bindCallback supports an external event emitter", async () => {
@@ -675,16 +694,92 @@ test("public callbacks preserve this, arguments, return values, and errors", asy
   await assert.rejects(() => reject.call(receiver, error), (reason) => reason === error);
 });
 
-test("release handles cannot be transferred as input or output data", async () => {
+test("release handles cannot be transferred as input data", async () => {
   const instance = createWorkflowInstance("main.xml");
+  let isolationError;
+  let targetRan = false;
+  let cleaned = false;
+  let release;
 
   registerNode(instance, {
     key: "step-1",
     id: "prepare",
-    execute: () => retain(() => {}),
+    execute: async () => {
+      release = retain(() => {
+        cleaned = true;
+      });
+      assert.equal(unschedule("target"), true);
+      try {
+        invoke("target", { handle: release });
+      } catch (error) {
+        isolationError = error;
+      }
+      assert.equal(targetRan, false);
+      assert.equal(
+        instance.tasks.list().some((task) => task.snapshot().nodeKey === "step-2"),
+        false,
+      );
+      const outcome = await release();
+      assert.equal(outcome.status, "released");
+      assert.equal(cleaned, true);
+      return 1;
+    },
+  });
+  registerNode(instance, {
+    key: "step-2",
+    id: "target",
+    execute: () => {
+      targetRan = true;
+      return 2;
+    },
+  });
+
+  await instance.lifecycle.run();
+  assert.equal(isolationError instanceof Error, true);
+  assert.equal(isolationError.name, "DataCloneError");
+  assert.equal(targetRan, false);
+  assert.equal(instance.resources.hasActiveResources(), false);
+});
+
+test("release handles cannot be transferred as output data", async () => {
+  const instance = createWorkflowInstance("main.xml");
+  let isolationError;
+  let cleaned = false;
+  let release;
+
+  registerNode(instance, {
+    key: "step-1",
+    id: "prepare",
+    execute: async () => {
+      release = retain(() => {
+        cleaned = true;
+      });
+      assert.equal(unschedule("worker"), true);
+      const taskId = invoke("worker");
+      try {
+        await wait(taskId);
+      } catch (error) {
+        isolationError = error;
+      }
+      const outcome = await release();
+      assert.equal(outcome.status, "released");
+      assert.equal(cleaned, true);
+      return 1;
+    },
+  });
+  registerNode(instance, {
+    key: "step-2",
+    id: "worker",
+    execute: () => release,
   });
 
   await assert.rejects(() => instance.lifecycle.run());
+  assert.equal(isolationError instanceof Error, true);
+  assert.equal(isolationError.name, "DataCloneError");
+  const worker = instance.tasks.list().find((task) => task.snapshot().nodeKey === "step-2");
+  assert.equal(worker.getStatus(), "failed");
+  assert.equal(worker.snapshot().error.name, "DataCloneError");
+  assert.equal(cleaned, true);
 });
 
 test("public runtime API export contains only confirmed functions", async () => {
