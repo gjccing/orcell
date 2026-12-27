@@ -63,10 +63,10 @@ export function createResourceRegistry(): ResourceRegistry {
     let outcome: ResourceOutcome;
     try {
       await record.cleanup();
-      outcome = { status: "released" };
+      outcome = Object.freeze({ status: "released" });
       record.state = "released";
     } catch (error) {
-      outcome = { status: "failed", error };
+      outcome = Object.freeze({ status: "failed", error });
       record.state = "failed";
     }
 

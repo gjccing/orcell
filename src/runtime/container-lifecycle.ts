@@ -65,18 +65,11 @@ export function createContainerLifecycle(
         return failAfterDisposal(primaryFailure.reason);
       }
 
-      await settleManagedWork(tasks, resources, () => {
+      const knownFailure = await settleManagedWork(tasks, resources, () => {
         enterClosing();
       });
-
-      const taskFailure = firstFailedTaskReason(tasks);
-      if (taskFailure !== undefined) {
-        return failAfterDisposal(taskFailure.reason);
-      }
-
-      const cleanupFailure = resources.getFailure();
-      if (cleanupFailure !== undefined) {
-        return failAfterDisposal(cleanupFailure.reason);
+      if (knownFailure !== undefined) {
+        return failAfterDisposal(knownFailure.reason);
       }
 
       let isolated: unknown;
@@ -127,8 +120,18 @@ async function settleManagedWork(
   tasks: TaskRegistry,
   resources: ResourceRegistry,
   onIdle: () => void,
-): Promise<void> {
+): Promise<{ reason: unknown } | undefined> {
   while (true) {
+    const taskFailure = firstFailedTaskReason(tasks);
+    if (taskFailure !== undefined) {
+      return taskFailure;
+    }
+
+    const cleanupFailure = resources.getFailure();
+    if (cleanupFailure !== undefined) {
+      return cleanupFailure;
+    }
+
     const resourceChange = resources.waitForChange();
     const active = activeTasks(tasks);
 
@@ -146,7 +149,7 @@ async function settleManagedWork(
     }
 
     onIdle();
-    return;
+    return undefined;
   }
 }
 

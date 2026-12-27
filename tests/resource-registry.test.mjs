@@ -374,6 +374,47 @@ test("returns the first cleanup failure in registration order", async () => {
   assert.equal(registry.getFailure()?.reason, firstError);
 });
 
+test("does not let callers mutate a release outcome", async () => {
+  const registry = createResourceRegistry();
+  const error = { message: "cleanup-failed" };
+  const release = registry.retain(() => {
+    throw error;
+  });
+
+  const outcome = await release();
+  assert.equal(outcome.status, "failed");
+  assert.equal(outcome.error, error);
+  assert.throws(() => {
+    outcome.status = "released";
+  });
+  assert.throws(() => {
+    outcome.error = new Error("replaced");
+  });
+  error.message = "mutated-reason";
+  assert.equal(outcome.error, error);
+  assert.deepEqual(registry.getFailure(), { reason: error });
+  assert.equal(registry.getFailure()?.reason.message, "mutated-reason");
+});
+
+test("returns a consistent outcome across repeated releases", async () => {
+  const registry = createResourceRegistry();
+  const error = new Error("repeat-failure");
+  let cleanups = 0;
+  const release = registry.retain(() => {
+    cleanups += 1;
+    throw error;
+  });
+
+  const first = await release();
+  const second = await release();
+  assert.equal(cleanups, 1);
+  assert.equal(first.status, "failed");
+  assert.equal(second.status, "failed");
+  assert.equal(first.error, error);
+  assert.equal(second.error, error);
+  assert.deepEqual(registry.getFailure(), { reason: error });
+});
+
 test("distinguishes no cleanup failure from an undefined failure reason", async () => {
   const registry = createResourceRegistry();
   assert.equal(registry.getFailure(), undefined);
