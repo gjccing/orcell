@@ -12,6 +12,7 @@
     "tests/input-output.types.ts",
     "tests/function-loader.types.ts",
     "tests/expression-evaluator.types.ts",
-    "tests/step-executor.types.ts"
+    "tests/step-executor.types.ts",
+    "tests/node-registry.types.ts"
   ]
 }

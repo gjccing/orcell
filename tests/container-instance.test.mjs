@@ -96,6 +96,7 @@ test("does not modify the parent when creating a child instance", () => {
     instanceId: root.instanceId,
     sourcePath: root.sourcePath,
     context: root.context,
+    registry: root.registry,
     snapshot: root.context.snapshot(),
   };
   createScopeInstance(root, "request");
@@ -103,7 +104,21 @@ test("does not modify the parent when creating a child instance", () => {
   assert.equal(root.instanceId, before.instanceId);
   assert.equal(root.sourcePath, before.sourcePath);
   assert.equal(root.context, before.context);
+  assert.equal(root.registry, before.registry);
   assert.deepEqual(root.context.snapshot(), before.snapshot);
+});
+
+test("gives each container instance its own node registry", () => {
+  const root = createWorkflowInstance("main.xml");
+  const child = createScopeInstance(root, "process");
+  const sibling = createScopeInstance(root, "process");
+
+  assert.equal(typeof root.registry.register, "function");
+  assert.equal(typeof child.registry.register, "function");
+  assert.notEqual(root.registry, child.registry);
+  assert.notEqual(child.registry, sibling.registry);
+  assert.deepEqual(root.registry.list(), []);
+  assert.deepEqual(child.registry.list(), []);
 });
 
 test("creates instances without a core model node", () => {

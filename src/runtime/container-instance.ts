@@ -1,11 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { createContext, type Context } from "./context.js";
+import { createNodeRegistry, type NodeRegistry } from "./node-registry.js";
 
 export type WorkflowInstance = {
   readonly kind: "workflow";
   readonly instanceId: string;
   readonly sourcePath: string;
   readonly context: Context;
+  readonly registry: NodeRegistry;
 };
 
 export type ScopeInstance = {
@@ -14,6 +16,7 @@ export type ScopeInstance = {
   readonly nodeId?: string;
   readonly parent: ContainerInstance;
   readonly context: Context;
+  readonly registry: NodeRegistry;
 };
 
 export type ContainerInstance = WorkflowInstance | ScopeInstance;
@@ -24,6 +27,7 @@ export function createWorkflowInstance(sourcePath: string): WorkflowInstance {
     instanceId: randomUUID(),
     sourcePath,
     context: createContext(),
+    registry: createNodeRegistry(),
   };
 }
 
@@ -37,6 +41,7 @@ export function createScopeInstance(
       instanceId: randomUUID(),
       parent,
       context: createContext(),
+      registry: createNodeRegistry(),
     };
   }
 
@@ -46,5 +51,6 @@ export function createScopeInstance(
     nodeId,
     parent,
     context: createContext(),
+    registry: createNodeRegistry(),
   };
 }

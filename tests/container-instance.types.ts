@@ -8,6 +8,8 @@ import {
   createWorkflowInstance,
 } from "../src/runtime/container-instance.js";
 import { createContext } from "../src/runtime/context.js";
+import { createNodeRegistry } from "../src/runtime/node-registry.js";
+import type { NodeRegistry } from "../src/runtime/node-registry.js";
 
 const workflow: WorkflowInstance = createWorkflowInstance("main.xml");
 const scope: ScopeInstance = createScopeInstance(workflow, "request");
@@ -20,7 +22,11 @@ const workflowWithoutParent: WorkflowInstance = {
   instanceId: "workflow-id",
   sourcePath: "main.xml",
   context: createContext(),
+  registry: createNodeRegistry(),
 };
+
+const workflowRegistry: NodeRegistry = workflow.registry;
+const scopeRegistry: NodeRegistry = scope.registry;
 
 function readContainer(instance: ContainerInstance): string {
   if (instance.kind === "workflow") {
@@ -63,9 +69,17 @@ workflow.context = createContext();
 // @ts-expect-error ScopeInstance.context is readonly
 scope.context = createContext();
 
+// @ts-expect-error WorkflowInstance.registry is readonly
+workflow.registry = createNodeRegistry();
+
+// @ts-expect-error ScopeInstance.registry is readonly
+scope.registry = createNodeRegistry();
+
 void nested;
 void containerFromWorkflow;
 void containerFromScope;
 void workflowWithoutParent;
+void workflowRegistry;
+void scopeRegistry;
 void readContainer;
 void scopeWithoutParent;
