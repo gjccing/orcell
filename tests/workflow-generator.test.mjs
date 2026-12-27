@@ -9,12 +9,10 @@ import { parseXml } from "../dist/xml-parse.js";
 import { transformWorkflow } from "../dist/model-transform.js";
 import { CancellationError } from "../dist/runtime/cancellation.js";
 
-const RUNTIME_SPECIFIER = pathToFileURL(
-  new URL("../dist/generated-runtime.js", import.meta.url).pathname,
-).href;
-const PUBLIC_RUNTIME_SPECIFIER = pathToFileURL(
-  new URL("../dist/runtime.js", import.meta.url).pathname,
-).href;
+const RUNTIME_SPECIFIER =
+  new URL("../dist/generated-runtime.js", import.meta.url).href;
+const PUBLIC_RUNTIME_SPECIFIER =
+  new URL("../dist/runtime.js", import.meta.url).href;
 
 function inlineStep(id, code, inputs = []) {
   const step = {
