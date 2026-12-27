@@ -1,10 +1,14 @@
 import { cloneIsolated, type Context } from "./context.js";
+import type { InputValues } from "./input-output.js";
 import type { NodeRegistry, RegisteredNode } from "./node-registry.js";
 import type { Task } from "./task.js";
 import type { TaskRegistry } from "./task-registry.js";
 
 export type SequentialScheduler = {
   run(): Promise<void>;
+  invoke(id: string, supplied: InputValues): string;
+  wait(taskId: string): Promise<unknown>;
+  unschedule(id: string): boolean;
 };
 
 export function createSequentialScheduler(
@@ -13,6 +17,7 @@ export function createSequentialScheduler(
   tasks: TaskRegistry,
 ): SequentialScheduler {
   let started = false;
+  let pendingDefault: Set<string> | undefined;
 
   return {
     async run() {
@@ -22,25 +27,95 @@ export function createSequentialScheduler(
       started = true;
 
       const schedule = nodes.list();
-      for (const node of schedule) {
-        await executeNode(context, tasks, node);
+      pendingDefault = new Set(schedule.map((node) => node.key));
+
+      try {
+        for (const node of schedule) {
+          if (!pendingDefault.has(node.key)) {
+            continue;
+          }
+          pendingDefault.delete(node.key);
+
+          const task = tasks.create(node.key, "default");
+          await executeTask(context, task, node, {}, true);
+        }
+      } catch (error) {
+        pendingDefault.clear();
+        throw error;
       }
+    },
+    invoke(id, supplied) {
+      const node = requireNamedNode(nodes, id);
+      const isolatedSupplied = isolateSupplied(supplied);
+      const task = tasks.create(node.key, "explicit");
+      startManagedExecution(context, task, node, isolatedSupplied);
+      return task.taskId;
+    },
+    async wait(taskId) {
+      const task = tasks.get(taskId);
+      if (task === undefined) {
+        throw new Error(`Unknown task id: ${taskId}`);
+      }
+
+      const outcome = await task.waitForOutcome();
+      if (outcome.status === "failed") {
+        throw outcome.error;
+      }
+      return outcome.result;
+    },
+    unschedule(id) {
+      const node = requireNamedNode(nodes, id);
+      if (pendingDefault === undefined) {
+        return false;
+      }
+      if (!pendingDefault.has(node.key)) {
+        return false;
+      }
+      pendingDefault.delete(node.key);
+      return true;
     },
   };
 }
 
-async function executeNode(
+function requireNamedNode(nodes: NodeRegistry, id: string): RegisteredNode {
+  const node = nodes.getById(id);
+  if (node === undefined) {
+    throw new Error(`Unknown node id: ${id}`);
+  }
+  return node;
+}
+
+function isolateSupplied(supplied: InputValues): InputValues {
+  return cloneIsolated(supplied) as InputValues;
+}
+
+function startManagedExecution(
   context: Context,
-  tasks: TaskRegistry,
+  task: Task,
   node: RegisteredNode,
+  supplied: InputValues,
+): void {
+  void Promise.resolve()
+    .then(() => executeTask(context, task, node, supplied, false))
+    .then(
+      () => undefined,
+      () => undefined,
+    );
+}
+
+async function executeTask(
+  context: Context,
+  task: Task,
+  node: RegisteredNode,
+  supplied: InputValues,
+  publishDefaultResult: boolean,
 ): Promise<void> {
-  const task = tasks.create(node.key, "default");
   task.start();
 
   try {
-    const result = await node.execute({});
+    const result = await node.execute(supplied);
     const isolated = cloneIsolated(result);
-    if (node.id !== undefined) {
+    if (publishDefaultResult && node.id !== undefined) {
       context.setNodeResult(node.id, isolated);
     }
     task.complete(isolated);
