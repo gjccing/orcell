@@ -1052,3 +1052,170 @@ test("parent cancellation signal cancels the child lifecycle", async () => {
   await assert.rejects(() => running, (reason) => reason instanceof CancellationError);
   assert.equal(parent.lifecycle.getStatus(), "cancelled");
 });
+
+test("observes a failed explicit task that existed before lifecycle start", async () => {
+  const instance = createWorkflowInstance("main.xml");
+  const error = new Error("preexisting-task");
+  registerNode(instance, {
+    key: "step-1",
+    id: "prepare",
+    execute: () => {
+      throw error;
+    },
+  });
+
+  const taskId = instance.scheduler.invoke("prepare", {});
+  await assert.rejects(() => instance.scheduler.wait(taskId), (reason) => reason === error);
+  await assert.rejects(() => instance.lifecycle.run(), (reason) => reason === error);
+  assert.equal(instance.lifecycle.getStatus(), "failed");
+});
+
+test("observes a resource cleanup failure that existed before lifecycle start", async () => {
+  const instance = createWorkflowInstance("main.xml");
+  const error = new Error("preexisting-cleanup");
+  const release = instance.resources.retain(() => {
+    throw error;
+  });
+
+  await release();
+  await assert.rejects(() => instance.lifecycle.run(), (reason) => reason === error);
+  assert.equal(instance.lifecycle.getStatus(), "failed");
+});
+
+test("does not run initialization when a failure already exists", async () => {
+  const instance = createWorkflowInstance("main.xml");
+  const error = new Error("skip-init");
+  let initialized = false;
+  registerNode(instance, {
+    key: "step-1",
+    id: "prepare",
+    execute: () => {
+      throw error;
+    },
+  });
+
+  const taskId = instance.scheduler.invoke("prepare", {});
+  await assert.rejects(() => instance.scheduler.wait(taskId), (reason) => reason === error);
+  await assert.rejects(
+    () =>
+      instance.lifecycle.run({
+        initialize() {
+          initialized = true;
+        },
+      }),
+    (reason) => reason === error,
+  );
+  assert.equal(initialized, false);
+  assert.equal(instance.lifecycle.getStatus(), "failed");
+});
+
+test("cleans retained resources when a failure already exists", async () => {
+  const instance = createWorkflowInstance("main.xml");
+  const error = new Error("preexisting-with-retain");
+  let cleaned = false;
+  registerNode(instance, {
+    key: "step-1",
+    id: "prepare",
+    execute: () => {
+      throw error;
+    },
+  });
+
+  instance.resources.retain(() => {
+    cleaned = true;
+  });
+  const taskId = instance.scheduler.invoke("prepare", {});
+  await assert.rejects(() => instance.scheduler.wait(taskId), (reason) => reason === error);
+  await assert.rejects(() => instance.lifecycle.run(), (reason) => reason === error);
+  assert.equal(cleaned, true);
+  assert.equal(instance.resources.hasActiveResources(), false);
+  assert.equal(instance.lifecycle.getStatus(), "failed");
+});
+
+test("task creation listener errors do not affect task execution", async () => {
+  const nodes = createNodeRegistry();
+  nodes.register({
+    key: "step-1",
+    id: "calculate",
+    kind: "step",
+    execute: async () => 1,
+  });
+  const tasks = createTaskRegistry("owner-1", nodes);
+  tasks.subscribe(() => {
+    throw new Error("create-listener");
+  });
+
+  const task = tasks.create("step-1", "explicit");
+  assert.equal(task.getStatus(), "pending");
+  task.start();
+  task.complete(1);
+  const outcome = await task.waitForOutcome();
+  assert.equal(outcome.status, "completed");
+  assert.equal(outcome.result, 1);
+});
+
+test("task terminal listener errors do not change the task outcome", async () => {
+  const nodes = createNodeRegistry();
+  nodes.register({
+    key: "step-1",
+    id: "calculate",
+    kind: "step",
+    execute: async () => 1,
+  });
+  const tasks = createTaskRegistry("owner-1", nodes);
+  const task = tasks.create("step-1", "explicit");
+  tasks.subscribe(() => {
+    throw new Error("terminal-listener");
+  });
+
+  task.start();
+  task.fail("original");
+  const outcome = await task.waitForOutcome();
+  assert.equal(task.getStatus(), "failed");
+  assert.equal(outcome.status, "failed");
+  assert.equal(outcome.error, "original");
+});
+
+test("resource notification listener errors do not change the cleanup outcome", async () => {
+  const resources = createResourceRegistry();
+  resources.subscribe(() => {
+    throw new Error("resource-listener");
+  });
+
+  const release = resources.retain(() => {});
+  const outcome = await release();
+  assert.equal(outcome.status, "released");
+  assert.equal(resources.hasActiveResources(), false);
+  assert.equal(resources.getFailure(), undefined);
+});
+
+test("a throwing earlier listener does not prevent lifecycle failure shutdown", async () => {
+  const instance = createWorkflowInstance("main.xml");
+  const started = createDeferred();
+  const gate = createDeferred();
+  const error = new Error("observed-after-throw");
+
+  instance.tasks.subscribe(() => {
+    throw new Error("earlier-task-listener");
+  });
+  instance.resources.subscribe(() => {
+    throw new Error("earlier-resource-listener");
+  });
+
+  registerNode(instance, {
+    key: "step-1",
+    id: "prepare",
+    execute: async () => {
+      started.resolve();
+      await gate.promise;
+      throw error;
+    },
+  });
+
+  const running = instance.lifecycle.run();
+  await started.promise;
+  gate.resolve();
+  await assert.rejects(() => running, (reason) => reason === error);
+  assert.equal(instance.lifecycle.getStatus(), "failed");
+  assert.throws(() => instance.scheduler.invoke("prepare", {}));
+});

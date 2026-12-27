@@ -18,7 +18,11 @@ export function createTaskRegistry(
 
   function notify(): void {
     for (const listener of [...listeners]) {
-      listener();
+      try {
+        listener();
+      } catch {
+        // Observer errors must not change task outcomes or stop later listeners.
+      }
     }
   }
 

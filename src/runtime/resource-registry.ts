@@ -46,7 +46,11 @@ export function createResourceRegistry(): ResourceRegistry {
 
   function notifyChange(): void {
     for (const listener of [...listeners]) {
-      listener();
+      try {
+        listener();
+      } catch {
+        // Observer errors must not change resource outcomes or stop later listeners.
+      }
     }
 
     if (waiters.length === 0) {

@@ -332,6 +332,7 @@ export function createContainerLifecycle(
       }
       status = "running";
       subscribeRegistries();
+      observeFailures();
 
       const signal = options.signal;
       const onAbort = () => {
