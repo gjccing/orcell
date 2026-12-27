@@ -7,6 +7,7 @@ import {
   createScopeInstance,
   createWorkflowInstance,
 } from "../src/runtime/container-instance.js";
+import { createContext } from "../src/runtime/context.js";
 
 const workflow: WorkflowInstance = createWorkflowInstance("main.xml");
 const scope: ScopeInstance = createScopeInstance(workflow, "request");
@@ -18,6 +19,7 @@ const workflowWithoutParent: WorkflowInstance = {
   kind: "workflow",
   instanceId: "workflow-id",
   sourcePath: "main.xml",
+  context: createContext(),
 };
 
 function readContainer(instance: ContainerInstance): string {
@@ -37,6 +39,7 @@ workflow.nodeId;
 const scopeWithoutParent: ScopeInstance = {
   kind: "scope",
   instanceId: "scope-id",
+  context: createContext(),
 };
 
 // @ts-expect-error WorkflowInstance.instanceId is readonly
@@ -53,6 +56,12 @@ scope.nodeId = "other";
 
 // @ts-expect-error ScopeInstance.parent is readonly
 scope.parent = workflow;
+
+// @ts-expect-error WorkflowInstance.context is readonly
+workflow.context = createContext();
+
+// @ts-expect-error ScopeInstance.context is readonly
+scope.context = createContext();
 
 void nested;
 void containerFromWorkflow;

@@ -91,9 +91,19 @@ test("keeps anonymous scopes without a nodeId", () => {
 
 test("does not modify the parent when creating a child instance", () => {
   const root = createWorkflowInstance("main.xml");
-  const before = structuredClone(root);
+  const before = {
+    kind: root.kind,
+    instanceId: root.instanceId,
+    sourcePath: root.sourcePath,
+    context: root.context,
+    snapshot: root.context.snapshot(),
+  };
   createScopeInstance(root, "request");
-  assert.deepEqual(root, before);
+  assert.equal(root.kind, before.kind);
+  assert.equal(root.instanceId, before.instanceId);
+  assert.equal(root.sourcePath, before.sourcePath);
+  assert.equal(root.context, before.context);
+  assert.deepEqual(root.context.snapshot(), before.snapshot);
 });
 
 test("creates instances without a core model node", () => {
