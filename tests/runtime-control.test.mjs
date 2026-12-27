@@ -715,9 +715,11 @@ test("rejects waiting for or cancelling the current task", async () => {
 test("public runtime API does not expose internal runtime state", async () => {
   const runtime = await import("orcell/runtime");
   assert.deepEqual(Object.keys(runtime).sort(), [
+    "bindCallback",
     "cancel",
     "getSignal",
     "invoke",
+    "retain",
     "unschedule",
     "wait",
   ]);

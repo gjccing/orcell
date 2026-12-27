@@ -21,6 +21,7 @@
     "tests/resource-registry.types.ts",
     "tests/cancellation.types.ts",
     "tests/runtime-binding.types.ts",
-    "tests/runtime-control.types.ts"
+    "tests/runtime-control.types.ts",
+    "tests/runtime-resource.types.ts"
   ]
 }

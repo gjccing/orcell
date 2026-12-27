@@ -1,7 +1,16 @@
 import type { InputValues } from "./runtime/input-output.js";
-import { requireRuntimeContext } from "./runtime/runtime-binding.js";
+import type {
+  ResourceCleanup,
+  ResourceOutcome,
+  ResourceRelease,
+} from "./runtime/resource-registry.js";
+import {
+  bindRuntimeCallback,
+  requireRuntimeContext,
+} from "./runtime/runtime-binding.js";
 
 export type { InputValues };
+export type { ResourceCleanup, ResourceOutcome, ResourceRelease };
 
 function requireRunningBinding() {
   const binding = requireRuntimeContext();
@@ -56,4 +65,22 @@ export function unschedule(id: string): boolean {
 
 export function getSignal(): AbortSignal {
   return requireRuntimeContext().signal;
+}
+
+export function retain(cleanup: ResourceCleanup): ResourceRelease {
+  const binding = requireRuntimeContext();
+  if (binding.lifecycle.getStatus() !== "running") {
+    throw new Error("Cannot retain a resource unless the owner is running");
+  }
+  if (typeof cleanup !== "function") {
+    throw new Error("Resource cleanup must be a function");
+  }
+  return binding.resources.retain(bindRuntimeCallback(cleanup));
+}
+
+export function bindCallback<TThis, TArgs extends unknown[], TResult>(
+  callback: (this: TThis, ...args: TArgs) => TResult,
+): (this: TThis, ...args: TArgs) => TResult {
+  requireRuntimeContext();
+  return bindRuntimeCallback(callback);
 }
