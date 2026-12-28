@@ -11,7 +11,7 @@ Goal: reduce manual handoffs before the full project refactor. Use existing Java
 | 10.5.5 | [Roadmap](../roadmap.md), [checkpoint](../progress.json), active spec | One next phase with an explicit stop condition |
 | [10.5.6](10.5.6.md) | Cursor adapter | Verified local interface, fixture-backed single invocation, no nested paid calls |
 | 10.5.6.1 | Metadata support | `description` and `comment` preserve intent without changing execution |
-| [10.5.7](10.5.7.md) | Codex planner/reviewer adapter | Verify local availability separately. Supply relevant documents, approved spec and exact diff. Test PASS, CHANGES_REQUESTED and BLOCKED. Require usable structured output. No working-tree edits by reviewer |
+| [10.5.7](10.5.7.md) | Codex and Cursor agent adapters | Verify local availability separately. Keep generic adapters separate from planner/reviewer helpers. Test PASS, CHANGES_REQUESTED and BLOCKED. Require usable structured output. No working-tree edits by reviewer |
 | 10.5.8 | Terminal human interaction | Show a focused question and alternatives, wait for an explicit answer, record it and resume the same phase. Cover cancel and EOF. No silent default |
 | 10.5.9 | Development controller and XML entry | Execute one authorized phase. Acquire baseline, plan, clarify, implement, verify candidate, review, repair or pause. Persist run-specific progress outside tracked source. Never trust agent-reported SHAs without checking Git |
 | 10.5.10 | Acceptance | Use an isolated fixture repository. Demonstrate a question, failed review, repair, pass and final notification. Also cover malformed responses, stale base, cancellation, exhausted budget and cleanup. Live execution requires owner approval |

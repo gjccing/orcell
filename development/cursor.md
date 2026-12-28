@@ -20,26 +20,68 @@ Checked on this machine without launching a model:
 The step spawns a fixed argument vector with `shell: false`:
 
 ```text
-cursor-agent --print --output-format text --workspace <cwd>
+cursor-agent --print --output-format json --workspace <cwd> [--model <model>] [--resume <sessionId>]
 ```
 
 - `--print` is the verified non-interactive mode. It still has write and shell tools.
-- `--output-format text` is the verified plain-text format. `json` and `stream-json` also exist; this adapter uses text.
+- `--output-format json` is the verified structured format. Local CLI source writes one success object with `type: "result"`, `subtype: "success"`, `is_error: false`, `result` and `session_id`.
 - `--workspace` is the verified project directory option. The child `cwd` is the same absolute path.
-- Workspace Trust is not bypassed. The adapter does not pass `--trust`, `--force` or `--yolo`. An untrusted workspace is left for the Cursor CLI to reject.
-- The prompt is written to stdin and stdin is closed. Local CLI source reads stdin only when no prompt argument is present and stdin is not a TTY, then trims the result. Stdin keeps the prompt out of the process argument list. A prompt passed on argv would be visible to other local processes.
+- `--model` is a verified flag and is passed only when the caller supplies `model`.
+- `--resume [chatId]` is a verified flag. The adapter passes `--resume <sessionId>` only when the caller supplies `sessionId`. A local probe showed the CLI requires that chat ID to be a UUID. A non-UUID resume request is rejected before spawn.
+- Workspace Trust is not bypassed. The adapter does not pass `--trust`, `--force` or `--yolo`.
+- The prompt is written to stdin and stdin is closed. When a schema is supplied, the adapter appends that schema to the prompt and later parses `result` as JSON.
 - No workflow input can add flags. There is no retry.
-
-Success returns a cloneable `{ text, exitCode: 0 }`. `text` is captured stdout.
 
 ## Step input
 
-Default export accepts one object:
+```json
+{
+  "prompt": "string",
+  "cwd": "string",
+  "schema": {},
+  "model": "string",
+  "sessionId": "string"
+}
+```
 
-- `prompt`: nonblank string
-- `cwd`: absolute path of an existing project directory
+`prompt` and `cwd` are required. Invalid input is rejected before spawn. An illegal or unsupported schema is rejected before spawn. A resume `sessionId` that is not a UUID is rejected before spawn.
 
-Invalid input is rejected before spawn. Process handles, streams, signals and credentials stay outside workflow data.
+## Structured result
+
+Success:
+
+```json
+{ "ok": true, "text": "...", "output": {}, "sessionId": "..." }
+```
+
+`text` is the JSON `result` string. If a schema is supplied, `output` is the validated JSON value. Otherwise `output` is that text. `sessionId` is the verified `session_id` or `null`.
+
+Failure:
+
+```json
+{
+  "ok": false,
+  "failure": {
+    "kind": "unknown_failure",
+    "detail": "nonzero_exit",
+    "retryAt": null
+  },
+  "sessionId": null
+}
+```
+
+The current Cursor CLI help exposes no quota, rate-limit or reset-time contract. Recoverable process failures therefore use `unknown_failure` with a sanitized detail. Schema validation uses Ajv with no type coercion, default filling or unknown-field removal. A schema or response failure does not rerun the agent.
+
+Cancellation still throws the runtime cancellation reason.
+
+## Record capture for 10.5.9
+
+This phase does not persist run records. A later controller can save:
+
+- the complete prompt written to stdin, including any appended schema
+- the raw JSON stdout
+- `sessionId` from the JSON `session_id` field
+- the caller `model`, or the CLI default when `model` is omitted
 
 ## Permissions and authentication
 
@@ -47,21 +89,15 @@ A live run needs a previously authenticated Cursor Agent CLI (`cursor-agent logi
 
 `--print` can edit files and run commands under the CLI's normal approval rules. The caller must use a workspace the local CLI already trusts, or complete trust through the CLI itself.
 
-Invoking the real CLI from an existing Cursor/Grok agent session can start a nested agent. This environment has `CURSOR_AGENT` set. Tests use a local fixture only.
+## Output limits and cancellation
 
-## Output limits
-
-Stdout and stderr are drained and captured up to 1,048,576 bytes each. Overflow fails the step with an explicit limit error. A stream read failure also fails the step and does not return partial output as success. Stdin write failures, including asynchronous `EPIPE`, fail the step after the child is stopped and reaped. Errors do not include the prompt, raw stderr or environment values. Stderr is drained and discarded.
-
-## Cancellation
+Stdout and stderr are drained and captured up to 1,048,576 bytes each. Overflow, stream read failure, stdin failure, spawn failure and abnormal termination return sanitized `unknown_failure` details. Errors and results do not include the prompt, raw stderr or environment values.
 
 A running step reads `getSignal()` from `orcell/runtime`. Pre-abort skips spawn. Mid-run abort sends `SIGTERM`, then `SIGKILL` after 2 seconds if needed, waits for close, and rethrows `signal.reason`. Cancellation keeps that identity even if stdin or output streams also fail while the child is stopping.
 
 Limitations: cancellation stops the direct child. Nested tool processes depend on the CLI's own cleanup. Live cancel behaviour is unverified.
 
 ## Example
-
-`src` is resolved from the XML file:
 
 ```xml
 <workflow>

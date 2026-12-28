@@ -60,14 +60,41 @@ if (mode === "hang") {
   process.exit(7);
 } else if (mode === "stderr-ok") {
   process.stderr.write("fixture-secret-stderr\n");
-  process.stdout.write(stdin);
+  writeResult(callerPrompt(stdin));
 } else if (mode === "overflow-stdout") {
   process.stdout.write("x".repeat(1_048_577));
 } else if (mode === "overflow-stderr") {
   process.stderr.write("e".repeat(1_048_577));
-  process.stdout.write(stdin);
+  writeResult(callerPrompt(stdin));
 } else if (mode === "crash") {
   process.kill(process.pid, "SIGKILL");
+} else if (mode === "invalid-json") {
+  process.stdout.write("{not-json\n");
+} else if (mode === "schema-mismatch") {
+  writeResult(JSON.stringify({ extra: true }));
+} else if (mode === "schema-success") {
+  writeResult(process.env.ORCELL_CURSOR_FIXTURE_OUTPUT ?? '{"answer":"ok"}');
 } else {
-  process.stdout.write(stdin);
+  writeResult(callerPrompt(stdin));
+}
+
+function callerPrompt(stdinText) {
+  const marker = "\nReturn only JSON that matches this JSON Schema.\n";
+  const index = stdinText.indexOf(marker);
+  return index === -1 ? stdinText : stdinText.slice(0, index);
+}
+
+function writeResult(result) {
+  process.stdout.write(
+    `${JSON.stringify({
+      type: "result",
+      subtype: "success",
+      is_error: false,
+      duration_ms: 1,
+      duration_api_ms: 1,
+      result,
+      session_id: "11111111-1111-4111-8111-111111111111",
+      request_id: "cursor-fixture-request",
+    })}\n`,
+  );
 }

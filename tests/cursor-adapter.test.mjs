@@ -18,6 +18,15 @@ const { collectBounded } = await import(adapterUrl);
 
 await chmod(fixturePath, 0o755);
 
+const ARBITRARY_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["answer"],
+  properties: {
+    answer: { type: "string" },
+  },
+};
+
 async function withWorkspace(run) {
   await mkdir(join(process.cwd(), ".workflow"), { recursive: true });
   const sourceDirectory = await mkdtemp(
@@ -29,6 +38,7 @@ async function withWorkspace(run) {
   const previous = {
     dir: process.env.ORCELL_CURSOR_FIXTURE_DIR,
     mode: process.env.ORCELL_CURSOR_FIXTURE_MODE,
+    output: process.env.ORCELL_CURSOR_FIXTURE_OUTPUT,
   };
   process.env.ORCELL_CURSOR_FIXTURE_DIR = fixtureDirectory;
   process.env.ORCELL_CURSOR_FIXTURE_MODE = "success";
@@ -48,6 +58,7 @@ async function withWorkspace(run) {
     adapter.setCursorAdapterExecutableForTest(null);
     restoreEnv("ORCELL_CURSOR_FIXTURE_DIR", previous.dir);
     restoreEnv("ORCELL_CURSOR_FIXTURE_MODE", previous.mode);
+    restoreEnv("ORCELL_CURSOR_FIXTURE_OUTPUT", previous.output);
     await rm(sourceDirectory, { recursive: true, force: true });
     await rm(outputDirectory, { recursive: true, force: true });
     await rm(projectDirectory, { recursive: true, force: true });
@@ -74,9 +85,15 @@ function cursorWorkflowXml() {
   return `<workflow>
     <input name="prompt"/>
     <input name="cwd"/>
+    <input name="schema"/>
+    <input name="model"/>
+    <input name="sessionId"/>
     <step id="cursor" src=${JSON.stringify(adapterPath)}>
       <input name="prompt"><![CDATA[input.prompt]]></input>
       <input name="cwd"><![CDATA[input.cwd]]></input>
+      <input name="schema"><![CDATA[input.schema]]></input>
+      <input name="model"><![CDATA[input.model]]></input>
+      <input name="sessionId"><![CDATA[input.sessionId]]></input>
     </step>
     <output><![CDATA[nodes.cursor]]></output>
   </workflow>`;
@@ -120,13 +137,6 @@ async function waitForStarted(fixtureDirectory, timeoutMs = 5_000) {
   throw new Error("fixture did not start");
 }
 
-function assertSafeError(error, forbidden) {
-  const text = `${error?.message ?? ""}\n${error?.stack ?? ""}`;
-  for (const value of forbidden) {
-    assert.equal(text.includes(value), false, text);
-  }
-}
-
 function isProcessAlive(pid) {
   try {
     process.kill(pid, 0);
@@ -156,6 +166,15 @@ async function readFixturePid(fixtureDirectory) {
   return pid;
 }
 
+function successResult(text) {
+  return {
+    ok: true,
+    text,
+    output: text,
+    sessionId: "11111111-1111-4111-8111-111111111111",
+  };
+}
+
 test("runs the cursor adapter through Orcell and returns cloneable text", async () => {
   await withWorkspace(async ({
     sourceDirectory,
@@ -168,9 +187,12 @@ test("runs the cursor adapter through Orcell and returns cloneable text", async 
     const result = await runWorkflow(artifact.entryPath, {
       prompt,
       cwd: projectDirectory,
+      schema: undefined,
+      model: undefined,
+      sessionId: undefined,
     });
 
-    assert.deepEqual(result, { text: prompt, exitCode: 0 });
+    assert.deepEqual(result, successResult(prompt));
     assert.deepEqual(structuredClone(result), result);
 
     const launch = await readLaunch(fixtureDirectory);
@@ -179,7 +201,7 @@ test("runs the cursor adapter through Orcell and returns cloneable text", async 
     assert.deepEqual(launch.argv, [
       "--print",
       "--output-format",
-      "text",
+      "json",
       "--workspace",
       projectDirectory,
     ]);
@@ -202,6 +224,9 @@ test("preserves prompt quotes, Unicode, newlines and shell metacharacters", asyn
     const result = await runWorkflow(artifact.entryPath, {
       prompt,
       cwd: projectDirectory,
+      schema: undefined,
+      model: undefined,
+      sessionId: undefined,
     });
 
     assert.equal(result.text, prompt);
@@ -221,16 +246,33 @@ test("rejects invalid input before spawn", async () => {
     const artifact = await buildCursorWorkflow(sourceDirectory, outputDirectory);
 
     await assert.rejects(
-      () => runWorkflow(artifact.entryPath, { prompt: "   ", cwd: projectDirectory }),
+      () =>
+        runWorkflow(artifact.entryPath, {
+          prompt: "   ",
+          cwd: projectDirectory,
+          schema: undefined,
+          model: undefined,
+          sessionId: undefined,
+        }),
     );
     await assert.rejects(
-      () => runWorkflow(artifact.entryPath, { prompt: "ok", cwd: "relative" }),
+      () =>
+        runWorkflow(artifact.entryPath, {
+          prompt: "ok",
+          cwd: "relative",
+          schema: undefined,
+          model: undefined,
+          sessionId: undefined,
+        }),
     );
     await assert.rejects(
       () =>
         runWorkflow(artifact.entryPath, {
           prompt: "ok",
           cwd: join(projectDirectory, "missing"),
+          schema: undefined,
+          model: undefined,
+          sessionId: undefined,
         }),
     );
     assert.equal(await launchCount(fixtureDirectory), 0);
@@ -250,14 +292,16 @@ test("reports a missing executable without echoing the prompt", async () => {
     );
     const artifact = await buildCursorWorkflow(sourceDirectory, outputDirectory);
     const prompt = "secret-prompt-value";
-
-    await assert.rejects(
-      () => runWorkflow(artifact.entryPath, { prompt, cwd: projectDirectory }),
-      (error) => {
-        assertSafeError(error, [prompt, "CURSOR_API_KEY"]);
-        return true;
-      },
-    );
+    const result = await runWorkflow(artifact.entryPath, {
+      prompt,
+      cwd: projectDirectory,
+      schema: undefined,
+      model: undefined,
+      sessionId: undefined,
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.failure.detail, "spawn_failed");
+    assert.equal(JSON.stringify(result).includes(prompt), false);
     assert.equal(await launchCount(fixtureDirectory), 0);
   });
 });
@@ -272,15 +316,17 @@ test("fails on nonzero exit without echoing stderr or the prompt", async () => {
     process.env.ORCELL_CURSOR_FIXTURE_MODE = "fail";
     const artifact = await buildCursorWorkflow(sourceDirectory, outputDirectory);
     const prompt = "secret-prompt-value";
-
-    await assert.rejects(
-      () => runWorkflow(artifact.entryPath, { prompt, cwd: projectDirectory }),
-      (error) => {
-        assert.match(String(error?.message ?? error), /code 7/);
-        assertSafeError(error, [prompt, "fixture-secret-stderr"]);
-        return true;
-      },
-    );
+    const result = await runWorkflow(artifact.entryPath, {
+      prompt,
+      cwd: projectDirectory,
+      schema: undefined,
+      model: undefined,
+      sessionId: undefined,
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.failure.detail, "nonzero_exit");
+    assert.equal(JSON.stringify(result).includes(prompt), false);
+    assert.equal(JSON.stringify(result).includes("fixture-secret-stderr"), false);
     assert.equal(await launchCount(fixtureDirectory), 1);
   });
 });
@@ -296,8 +342,11 @@ test("drains stderr on success without putting it in the result", async () => {
     const result = await runWorkflow(artifact.entryPath, {
       prompt: "hello",
       cwd: projectDirectory,
+      schema: undefined,
+      model: undefined,
+      sessionId: undefined,
     });
-    assert.deepEqual(result, { text: "hello", exitCode: 0 });
+    assert.deepEqual(result, successResult("hello"));
   });
 });
 
@@ -309,17 +358,15 @@ test("fails explicitly when captured stdout exceeds the bound", async () => {
   }) => {
     process.env.ORCELL_CURSOR_FIXTURE_MODE = "overflow-stdout";
     const artifact = await buildCursorWorkflow(sourceDirectory, outputDirectory);
-    await assert.rejects(
-      () =>
-        runWorkflow(artifact.entryPath, {
-          prompt: "hello",
-          cwd: projectDirectory,
-        }),
-      (error) => {
-        assert.match(String(error?.message ?? error), /capture limit/);
-        return true;
-      },
-    );
+    const result = await runWorkflow(artifact.entryPath, {
+      prompt: "hello",
+      cwd: projectDirectory,
+      schema: undefined,
+      model: undefined,
+      sessionId: undefined,
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.failure.detail, "output_limit");
   });
 });
 
@@ -331,18 +378,16 @@ test("fails explicitly when captured stderr exceeds the bound", async () => {
   }) => {
     process.env.ORCELL_CURSOR_FIXTURE_MODE = "overflow-stderr";
     const artifact = await buildCursorWorkflow(sourceDirectory, outputDirectory);
-    await assert.rejects(
-      () =>
-        runWorkflow(artifact.entryPath, {
-          prompt: "hello",
-          cwd: projectDirectory,
-        }),
-      (error) => {
-        assert.match(String(error?.message ?? error), /capture limit/);
-        assertSafeError(error, ["hello", "eeee"]);
-        return true;
-      },
-    );
+    const result = await runWorkflow(artifact.entryPath, {
+      prompt: "hello",
+      cwd: projectDirectory,
+      schema: undefined,
+      model: undefined,
+      sessionId: undefined,
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.failure.detail, "output_limit");
+    assert.equal(JSON.stringify(result).includes("eeee"), false);
   });
 });
 
@@ -363,14 +408,15 @@ test("fails when the child closes stdin before a large prompt is written", async
     process.on("uncaughtException", onUncaught);
 
     try {
-      await assert.rejects(
-        () => runWorkflow(artifact.entryPath, { prompt, cwd: projectDirectory }),
-        (error) => {
-          assert.equal(error instanceof CancellationError, false);
-          assertSafeError(error, [prompt, "secret-prompt-"]);
-          return true;
-        },
-      );
+      const result = await runWorkflow(artifact.entryPath, {
+        prompt,
+        cwd: projectDirectory,
+        schema: undefined,
+        model: undefined,
+        sessionId: undefined,
+      });
+      assert.equal(result.ok, false);
+      assert.equal(JSON.stringify(result).includes("secret-prompt-"), false);
       await new Promise((resolve) => setImmediate(resolve));
       assert.equal(uncaught, null);
     } finally {
@@ -418,16 +464,19 @@ test("fails on abnormal termination", async () => {
   }) => {
     process.env.ORCELL_CURSOR_FIXTURE_MODE = "crash";
     const artifact = await buildCursorWorkflow(sourceDirectory, outputDirectory);
-    await assert.rejects(
-      () =>
-        runWorkflow(artifact.entryPath, {
-          prompt: "hello",
-          cwd: projectDirectory,
-        }),
-      (error) => {
-        assert.match(String(error?.message ?? error), /terminated abnormally|failed to start|exited/);
-        return true;
-      },
+    const result = await runWorkflow(artifact.entryPath, {
+      prompt: "hello",
+      cwd: projectDirectory,
+      schema: undefined,
+      model: undefined,
+      sessionId: undefined,
+    });
+    assert.equal(result.ok, false);
+    assert.equal(
+      ["abnormal_termination", "spawn_failed", "nonzero_exit"].includes(
+        result.failure.detail,
+      ),
+      true,
     );
   });
 });
@@ -444,7 +493,13 @@ test("cancels a running fixture without leaving an orphan", async () => {
     const controller = new AbortController();
     const running = runWorkflow(
       artifact.entryPath,
-      { prompt: "wait", cwd: projectDirectory },
+      {
+        prompt: "wait",
+        cwd: projectDirectory,
+        schema: undefined,
+        model: undefined,
+        sessionId: undefined,
+      },
       { signal: controller.signal },
     );
 
@@ -470,11 +525,106 @@ test("rejects a pre-aborted signal without launching the fixture", async () => {
       () =>
         runWorkflow(
           artifact.entryPath,
-          { prompt: "wait", cwd: projectDirectory },
+          {
+            prompt: "wait",
+            cwd: projectDirectory,
+            schema: undefined,
+            model: undefined,
+            sessionId: undefined,
+          },
           { signal: AbortSignal.abort("already") },
         ),
       (error) => error instanceof CancellationError,
     );
     assert.equal(await launchCount(fixtureDirectory), 0);
+  });
+});
+
+test("validates an arbitrary caller schema and does not retry a mismatch", async () => {
+  await withWorkspace(async ({
+    sourceDirectory,
+    outputDirectory,
+    projectDirectory,
+    fixtureDirectory,
+  }) => {
+    const artifact = await buildCursorWorkflow(sourceDirectory, outputDirectory);
+    process.env.ORCELL_CURSOR_FIXTURE_MODE = "schema-success";
+    process.env.ORCELL_CURSOR_FIXTURE_OUTPUT = '{"answer":"ok"}';
+    const passed = await runWorkflow(artifact.entryPath, {
+      prompt: "Return a short answer.",
+      cwd: projectDirectory,
+      schema: ARBITRARY_SCHEMA,
+      model: undefined,
+      sessionId: undefined,
+    });
+    assert.equal(passed.ok, true);
+    assert.deepEqual(passed.output, { answer: "ok" });
+    const launch = await readLaunch(fixtureDirectory);
+    assert.equal(launch.stdin.includes("BEGIN OUTPUT SCHEMA"), true);
+    assert.equal(launch.stdin.includes('"answer"'), true);
+
+    process.env.ORCELL_CURSOR_FIXTURE_MODE = "schema-mismatch";
+    const failed = await runWorkflow(artifact.entryPath, {
+      prompt: "Return a short answer.",
+      cwd: projectDirectory,
+      schema: ARBITRARY_SCHEMA,
+      model: undefined,
+      sessionId: undefined,
+    });
+    assert.equal(failed.ok, false);
+    assert.equal(failed.failure.detail, "invalid_structured_output");
+    assert.equal(await launchCount(fixtureDirectory), 2);
+  });
+});
+
+test("rejects an illegal schema before spawn and passes model or resume flags", async () => {
+  await withWorkspace(async ({
+    sourceDirectory,
+    outputDirectory,
+    projectDirectory,
+    fixtureDirectory,
+  }) => {
+    const artifact = await buildCursorWorkflow(sourceDirectory, outputDirectory);
+    const illegal = await runWorkflow(artifact.entryPath, {
+      prompt: "hello",
+      cwd: projectDirectory,
+      schema: { type: "object", unknownKeyword: true },
+      model: undefined,
+      sessionId: undefined,
+    });
+    assert.equal(illegal.ok, false);
+    assert.equal(
+      ["invalid_schema", "unsupported_schema"].includes(illegal.failure.detail),
+      true,
+    );
+    assert.equal(await launchCount(fixtureDirectory), 0);
+
+    const resumed = await runWorkflow(artifact.entryPath, {
+      prompt: "hello",
+      cwd: projectDirectory,
+      schema: undefined,
+      model: "sonnet-4",
+      sessionId: "11111111-1111-4111-8111-111111111111",
+    });
+    assert.equal(resumed.ok, true);
+    const launch = await readLaunch(fixtureDirectory);
+    assert.equal(launch.argv.includes("--model"), true);
+    assert.equal(launch.argv[launch.argv.indexOf("--model") + 1], "sonnet-4");
+    assert.equal(launch.argv.includes("--resume"), true);
+    assert.equal(
+      launch.argv[launch.argv.indexOf("--resume") + 1],
+      "11111111-1111-4111-8111-111111111111",
+    );
+
+    const unsupported = await runWorkflow(artifact.entryPath, {
+      prompt: "hello",
+      cwd: projectDirectory,
+      schema: undefined,
+      model: undefined,
+      sessionId: "not-a-uuid",
+    });
+    assert.equal(unsupported.ok, false);
+    assert.equal(unsupported.failure.detail, "unsupported_resume");
+    assert.equal(await launchCount(fixtureDirectory), 1);
   });
 });

@@ -264,8 +264,48 @@ if (mode === "hang") {
     },
   });
   process.exit(1);
-} else {
+} else if (mode === "previous-turn-complete") {
+  writeEvent({ type: "thread.started", thread_id: "fixture-session" });
+  writeEvent({ type: "turn.started" });
+  writeEvent({
+    type: "item.completed",
+    item: {
+      id: "item_1",
+      type: "agent_message",
+      text: JSON.stringify({ answer: "previous" }),
+    },
+  });
+  writeEvent({ type: "turn.completed", usage: { input_tokens: 1, output_tokens: 1 } });
+  writeEvent({ type: "turn.started" });
+  writeEvent({ type: "turn.completed", usage: { input_tokens: 1, output_tokens: 1 } });
+} else if (mode === "retry-seconds-overflow") {
+  writeEvent({
+    type: "error",
+    code: "rate_limit_exceeded",
+    retry_after_seconds: 1e20,
+  });
+  process.exit(1);
+} else if (mode === "illegal-utc-date") {
+  writeEvent({
+    type: "turn.failed",
+    error: {
+      code: "usage_limit_exceeded",
+      reset_at: "2026-02-31T00:00:00Z",
+    },
+  });
+  process.exit(1);
+} else if (mode === "text-success") {
+  writeJsonlText(process.env.ORCELL_CODEX_FIXTURE_OUTPUT ?? "plain agent text");
+} else if (mode === "schema-success") {
+  writeJsonlText(process.env.ORCELL_CODEX_FIXTURE_OUTPUT ?? '{"answer":"ok"}');
+} else if (mode === "schema-mismatch") {
+  writeJsonl({ extra: true });
+} else if (stdin.includes("Role: reviewer")) {
+  writeJsonl(successReview(stdin, "PASS"));
+} else if (stdin.includes("Role: planner")) {
   writeJsonl(successPlanner(stdin));
+} else {
+  writeJsonlText(process.env.ORCELL_CODEX_FIXTURE_OUTPUT ?? "plain agent text");
 }
 
 function successPlanner(stdinText) {
@@ -301,7 +341,7 @@ function writeJsonl(output) {
 }
 
 function writeJsonlText(text) {
-  writeEvent({ type: "thread.started", thread_id: "fixture" });
+  writeEvent({ type: "thread.started", thread_id: "codex-fixture-session" });
   writeEvent({ type: "turn.started" });
   writeEvent({
     type: "item.completed",
