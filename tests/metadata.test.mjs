@@ -61,21 +61,14 @@ function stripLocations(value) {
   return value;
 }
 
-function stripMetadata(value) {
-  if (Array.isArray(value)) {
-    return value.map(stripMetadata);
-  }
-  if (value !== null && typeof value === "object") {
-    const result = {};
-    for (const [key, item] of Object.entries(value)) {
-      if (key === "metadata") {
-        continue;
-      }
-      result[key] = stripMetadata(item);
-    }
-    return result;
-  }
-  return value;
+function elementChildren(node) {
+  return node.children.filter((child) => child.type === "element");
+}
+
+function contentKinds(content) {
+  return content.map((item) =>
+    item.kind === "element" ? `element:${item.name}` : item.kind,
+  );
 }
 
 const INLINE_STEP = `<step id="calc"><![CDATA[export default function () { return 3; }]]></step>`;
@@ -307,21 +300,149 @@ test("detects duplicate ids and names across comments", () => {
 });
 
 test("preserves metadata on the core model", () => {
-  const model = stripLocations(
-    assertTransformed(`<workflow>
+  const model = assertTransformed(`<workflow>
       <description>workflow note</description>
       <comment type="intent" text="avoid double charge">
         <step id="calc" src="./calc.ts" />
       </comment>
-    </workflow>`),
+    </workflow>`);
+  const stripped = stripLocations(model);
+  assert.equal(stripped.metadata[0].kind, "description");
+  assert.equal(stripped.metadata[0].text, "workflow note");
+  assert.equal(stripped.metadata[1].kind, "comment");
+  assert.equal(stripped.metadata[1].text, "avoid double charge");
+  assert.equal(stripped.metadata[1].type, "intent");
+  assert.equal(
+    stripped.metadata[1].content.some(
+      (item) => item.kind === "element" && item.name === "step",
+    ),
+    true,
   );
-  assert.equal(model.metadata[0].kind, "description");
-  assert.equal(model.metadata[0].text, "workflow note");
-  assert.equal(model.metadata[1].kind, "comment");
-  assert.equal(model.metadata[1].text, "avoid double charge");
-  assert.equal(model.metadata[1].type, "intent");
-  assert.equal(model.metadata[1].content[1].name, "step");
-  assert.equal("metadata" in stripMetadata(model).children[0], false);
+  assert.equal("metadata" in model.children[0], false);
+});
+
+test("preserves content order and locations for comments wrapping steps", () => {
+  const xml = `<workflow>
+    <comment text="pair">
+      <step id="a" src="./a.ts" />
+      <step id="b" src="./b.ts" />
+    </comment>
+  </workflow>`;
+  const document = parseXml(xml);
+  const model = transformWorkflow(document, "workflow.xml").model;
+  const comment = elementChildren(document.root)[0];
+  const steps = elementChildren(comment);
+  const contentSteps = model.metadata[0].content.filter(
+    (item) => item.kind === "element" && item.name === "step",
+  );
+
+  assert.deepEqual(
+    contentSteps.map((item) => item.location),
+    steps.map((step) => step.location),
+  );
+  assert.deepEqual(
+    model.metadata[0].content.map((item) => item.location),
+    comment.children.map((child) => child.location),
+  );
+  assert.deepEqual(
+    contentKinds(model.metadata[0].content).filter((kind) => kind === "element:step"),
+    ["element:step", "element:step"],
+  );
+  assert.equal("metadata" in model.children[0], false);
+  assert.equal("metadata" in model.children[1], false);
+});
+
+test("preserves mixed text, CDATA, XML comment, and element content order", () => {
+  const xml = `<workflow>
+    <step id="calc">
+      <comment text="mix">prefix<![CDATA[export default function () { return 1; }]]><!-- note --><input name="n"><![CDATA[1]]></input></comment>
+    </step>
+  </workflow>`;
+  const document = parseXml(xml);
+  const model = transformWorkflow(document, "workflow.xml").model;
+  const comment = elementChildren(elementChildren(document.root)[0])[0];
+
+  assert.deepEqual(contentKinds(model.children[0].metadata[0].content), [
+    "text",
+    "cdata",
+    "xml-comment",
+    "element:input",
+  ]);
+  assert.deepEqual(
+    model.children[0].metadata[0].content.map((item) => item.location),
+    comment.children.map((child) => child.location),
+  );
+  assert.equal(model.children[0].metadata[0].content[0].value, "prefix");
+  assert.equal(
+    model.children[0].metadata[0].content[1].value,
+    "export default function () { return 1; }",
+  );
+  assert.equal(model.children[0].metadata[0].content[2].value, " note ");
+  assert.equal(model.children[0].metadata[0].content[3].name, "input");
+});
+
+test("preserves nested comment children and content correspondence", () => {
+  const xml = `<workflow>
+    <comment text="outer">
+      <step id="a" src="./a.ts" />
+      <comment text="inner">
+        <step id="b" src="./b.ts" />
+      </comment>
+      <step id="c" src="./c.ts" />
+    </comment>
+  </workflow>`;
+  const document = parseXml(xml);
+  const model = transformWorkflow(document, "workflow.xml").model;
+  const outer = elementChildren(document.root)[0];
+  const inner = elementChildren(outer).find((child) => child.name === "comment");
+  const outerComment = model.metadata[0];
+
+  assert.equal(outerComment.children.length, 1);
+  assert.equal(outerComment.children[0].kind, "comment");
+  assert.equal(outerComment.children[0].text, "inner");
+  assert.deepEqual(outerComment.children[0].location, inner.location);
+  assert.deepEqual(
+    outerComment.content
+      .filter((item) => item.kind === "element")
+      .map((item) => [item.name, item.location]),
+    elementChildren(outer).map((child) => [child.name, child.location]),
+  );
+  assert.deepEqual(
+    outerComment.children[0].content
+      .filter((item) => item.kind === "element")
+      .map((item) => [item.name, item.location]),
+    elementChildren(inner).map((child) => [child.name, child.location]),
+  );
+  assert.equal(
+    outerComment.content.find((item) => item.kind === "element" && item.name === "comment")
+      .location.line,
+    outerComment.children[0].location.line,
+  );
+});
+
+test("attributes metadata to the owning step, scope, input, and output", () => {
+  const model = assertTransformed(`<workflow>
+    <input name="n"><comment text="input-meta"><![CDATA[1]]></comment></input>
+    <step id="s" src="./s.ts">
+      <comment text="step-meta" />
+      <input name="x"><comment text="step-input-meta"><![CDATA[input.n]]></comment></input>
+    </step>
+    <scope id="g">
+      <comment text="scope-meta" />
+      <step id="inner" src="./i.ts" />
+      <output name="out"><comment text="scope-output-meta"><![CDATA[nodes.inner]]></comment></output>
+    </scope>
+    <output><comment text="workflow-output-meta"><![CDATA[nodes.g]]></comment></output>
+  </workflow>`);
+
+  assert.equal("metadata" in model, false);
+  assert.equal(model.inputs[0].metadata[0].text, "input-meta");
+  assert.equal(model.children[0].metadata[0].text, "step-meta");
+  assert.equal(model.children[0].inputs[0].metadata[0].text, "step-input-meta");
+  assert.equal(model.children[1].metadata[0].text, "scope-meta");
+  assert.equal("metadata" in model.children[1].children[0], false);
+  assert.equal(model.children[1].outputs[0].metadata[0].text, "scope-output-meta");
+  assert.equal(model.outputs[0].metadata[0].text, "workflow-output-meta");
 });
 
 test("preserves metadata source locations", () => {
