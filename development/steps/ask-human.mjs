@@ -8,10 +8,15 @@ const UTC_INSTANT =
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
 
 let ioForTests = null;
+let persistForTests = null;
 let questionInProgress = false;
 
 export function setAskHumanIoForTest(io) {
   ioForTests = io;
+}
+
+export function setAskHumanPersistForTest(hooks) {
+  persistForTests = hooks;
 }
 
 export function isAskHumanBusyForTest() {
@@ -36,8 +41,8 @@ export default async function askHuman(input) {
       return blocked(request, "persist_failed");
     }
 
-    if (existing !== null) {
-      const checked = validateRecord(existing);
+    if (existing.present) {
+      const checked = validateRecord(existing.value);
       if (!checked.ok) {
         return blocked(request, "invalid_record");
       }
@@ -49,10 +54,9 @@ export default async function askHuman(input) {
       }
     }
 
-    const pendingRecord =
-      existing === null
-        ? pendingFromRequest(request)
-        : validateRecord(existing).record;
+    const pendingRecord = existing.present
+      ? validateRecord(existing.value).record
+      : pendingFromRequest(request);
     try {
       await writeRecord(request.statePath, pendingRecord);
     } catch {
@@ -171,13 +175,13 @@ async function readRecord(statePath) {
   try {
     const text = await readFile(statePath, "utf8");
     try {
-      return JSON.parse(text);
+      return { present: true, value: JSON.parse(text) };
     } catch {
-      return { invalid: true };
+      return { present: true, value: { invalid: true } };
     }
   } catch (error) {
     if (error && typeof error === "object" && error.code === "ENOENT") {
-      return null;
+      return { present: false };
     }
     throw error;
   }
@@ -285,16 +289,29 @@ function pendingFromRequest(request) {
   };
 }
 
+function currentPersist() {
+  if (persistForTests !== null) {
+    return persistForTests;
+  }
+  return {
+    writeFile: (handle, contents) => handle.writeFile(contents, "utf8"),
+    rename,
+  };
+}
+
 async function writeRecord(statePath, record) {
   await mkdir(dirname(statePath), { recursive: true });
   const temporaryPath = `${statePath}.${process.pid}.${randomBytes(16).toString("hex")}.tmp`;
+  const persist = currentPersist();
   let handle = null;
+  let created = false;
   try {
     handle = await open(temporaryPath, "wx", 0o600);
-    await handle.writeFile(`${JSON.stringify(record, null, 2)}\n`, "utf8");
+    created = true;
+    await persist.writeFile(handle, `${JSON.stringify(record, null, 2)}\n`);
     await handle.close();
     handle = null;
-    await rename(temporaryPath, statePath);
+    await persist.rename(temporaryPath, statePath);
   } catch (error) {
     if (handle !== null) {
       try {
@@ -303,10 +320,12 @@ async function writeRecord(statePath, record) {
         // The handle may already be closed.
       }
     }
-    try {
-      await unlink(temporaryPath);
-    } catch {
-      // The temporary file may not exist.
+    if (created) {
+      try {
+        await unlink(temporaryPath);
+      } catch {
+        // The temporary file may already have been moved or removed.
+      }
     }
     throw error;
   }

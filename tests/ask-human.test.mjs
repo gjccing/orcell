@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { access, chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -46,6 +46,7 @@ async function withWorkspace(run) {
     });
   } finally {
     step.setAskHumanIoForTest(null);
+    step.setAskHumanPersistForTest(null);
     stdin.end();
     stderr.end();
     await rm(sourceDirectory, { recursive: true, force: true });
@@ -488,6 +489,16 @@ test("blocks corrupt or contradictory persisted records without overwriting them
     assert.equal(broken.status, "blocked");
     assert.equal(broken.reason, "invalid_record");
     assert.equal(await readFile(brokenPath, "utf8"), "{not-json");
+
+    const nullPath = join(stateDirectory, "null.json");
+    await writeFile(nullPath, "null\n");
+    const nullRecord = await runWorkflow(
+      artifact.entryPath,
+      askInput(stateDirectory, { statePath: nullPath }),
+    );
+    assert.equal(nullRecord.status, "blocked");
+    assert.equal(nullRecord.reason, "invalid_record");
+    assert.equal(await readFile(nullPath, "utf8"), "null\n");
   });
 });
 
@@ -566,35 +577,58 @@ test("cleans a failed temporary write and keeps the previous decision record", a
     stateDirectory,
     stdin,
     stderrText,
+    step,
   }) => {
+    step.setAskHumanIoForTest({
+      stdin,
+      stderr: new PassThrough(),
+      interactive: false,
+    });
     const artifact = await buildAskWorkflow(sourceDirectory, outputDirectory);
-    const statePath = join(stateDirectory, "decision.json");
-    const first = runWorkflow(artifact.entryPath, askInput(stateDirectory));
-    await waitForPrompt(stderrText);
-    stdin.write("1\n");
-    await first;
-    const original = await readFile(statePath, "utf8");
-
     const pendingPath = join(stateDirectory, "rewrite.json");
     const pendingBody = `${JSON.stringify(savedRecord(), null, 2)}\n`;
     await writeFile(pendingPath, pendingBody);
-    await chmod(stateDirectory, 0o555);
-    try {
-      const failed = await runWorkflow(
-        artifact.entryPath,
-        askInput(stateDirectory, { statePath: pendingPath }),
-      );
-      assert.equal(failed.status, "blocked");
-      assert.equal(failed.reason, "persist_failed");
-    } finally {
-      await chmod(stateDirectory, 0o755);
-    }
+
+    step.setAskHumanPersistForTest({
+      writeFile: async () => {
+        throw new Error("fixture write failure");
+      },
+      rename: async () => {
+        throw new Error("rename must not run after a write failure");
+      },
+    });
+    const writeFailed = await runWorkflow(
+      artifact.entryPath,
+      askInput(stateDirectory, { statePath: pendingPath }),
+    );
+    assert.equal(writeFailed.status, "blocked");
+    assert.equal(writeFailed.reason, "persist_failed");
     assert.equal(await readFile(pendingPath, "utf8"), pendingBody);
     assert.equal(
       (await readdir(stateDirectory)).some((name) => name.endsWith(".tmp")),
       false,
     );
-    assert.equal(await readFile(statePath, "utf8"), original);
+    assert.equal(stderrText().includes("Answer:"), false);
+
+    step.setAskHumanPersistForTest({
+      writeFile: (handle, contents) => handle.writeFile(contents, "utf8"),
+      rename: async () => {
+        throw new Error("fixture rename failure");
+      },
+    });
+    const renameFailed = await runWorkflow(
+      artifact.entryPath,
+      askInput(stateDirectory, { statePath: pendingPath }),
+    );
+    assert.equal(renameFailed.status, "blocked");
+    assert.equal(renameFailed.reason, "persist_failed");
+    assert.equal(await readFile(pendingPath, "utf8"), pendingBody);
+    assert.equal(
+      (await readdir(stateDirectory)).some((name) => name.endsWith(".tmp")),
+      false,
+    );
+    assert.equal(stderrText().includes("Answer:"), false);
+    assert.equal(step.isAskHumanBusyForTest(), false);
   });
 });
 

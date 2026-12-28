@@ -36,6 +36,7 @@ If the same decision runs again:
 - an answered record returns the saved answer
 - a pending record resumes the question
 - a different decision id, phase or question returns `blocked` and leaves the existing record unchanged
+- a missing file is the only case treated as no record; JSON `null` or any other illegal record returns `blocked` and leaves the original file unchanged
 - a corrupt or contradictory record returns `blocked` and is not treated as a human decision
 
 ## Wait, EOF and cancellation
@@ -46,7 +47,7 @@ Only one question may hold the process lock. The lock is taken before any decisi
 
 After input arrives, the step checks `AbortSignal` again before accepting the answer. A cancelled unanswered reply is not written as `answered`. A stdin stream error ends the wait without an uncaught exception.
 
-Decision records are written through a unique exclusive temporary file with mode `0600`. A failed write or rename removes the temporary file and keeps the previous record.
+Decision records are written through a unique exclusive temporary file with mode `0600`. A failed write or rename removes that temporary file only after this call created it, and keeps the previous record.
 
 ## Result
 
