@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { PassThrough } from "node:stream";
 import { pathToFileURL } from "node:url";
 import {
   CancellationError,
@@ -13,6 +14,7 @@ import {
 const adapterPath = join(process.cwd(), "development/steps/cursor.mjs");
 const adapterUrl = pathToFileURL(adapterPath).href;
 const fixturePath = join(process.cwd(), "tests/fixtures/cursor-agent.mjs");
+const { collectBounded } = await import(adapterUrl);
 
 await chmod(fixturePath, 0o755);
 
@@ -123,6 +125,35 @@ function assertSafeError(error, forbidden) {
   for (const value of forbidden) {
     assert.equal(text.includes(value), false, text);
   }
+}
+
+function isProcessAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    if (error && typeof error === "object" && error.code === "ESRCH") {
+      return false;
+    }
+    throw error;
+  }
+}
+
+async function waitForProcessExit(pid, timeoutMs = 3_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!isProcessAlive(pid)) {
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(isProcessAlive(pid), false);
+}
+
+async function readFixturePid(fixtureDirectory) {
+  const pid = Number(await readFile(join(fixtureDirectory, "pid"), "utf8"));
+  assert.equal(Number.isInteger(pid) && pid > 0, true);
+  return pid;
 }
 
 test("runs the cursor adapter through Orcell and returns cloneable text", async () => {
@@ -346,20 +377,37 @@ test("fails when the child closes stdin before a large prompt is written", async
       process.off("uncaughtException", onUncaught);
     }
 
-    const pidPath = join(fixtureDirectory, "pid");
-    try {
-      const pid = Number(await readFile(pidPath, "utf8"));
-      let alive = true;
-      try {
-        process.kill(pid, 0);
-      } catch {
-        alive = false;
-      }
-      assert.equal(alive, false);
-    } catch {
-      // The fixture may exit before writing a pid if spawn failed first.
-    }
+    const pid = await readFixturePid(fixtureDirectory);
+    assert.equal(await launchCount(fixtureDirectory), 1);
+    await waitForProcessExit(pid);
   });
+});
+
+test("collectBounded resolves after a normal stream end", async () => {
+  const stream = new PassThrough();
+  const collected = collectBounded(stream, 1024);
+  stream.end("complete output");
+  await collected.done;
+  assert.equal(collected.text, "complete output");
+  assert.equal(collected.overflow, false);
+});
+
+test("collectBounded rejects a close before normal read completion", async () => {
+  const stream = new PassThrough();
+  const collected = collectBounded(stream, 1024);
+  stream.write("partial output");
+  stream.destroy();
+  await assert.rejects(() => collected.done);
+  assert.equal(collected.text, "partial output");
+});
+
+test("collectBounded rejects a stream read error", async () => {
+  const stream = new PassThrough();
+  const collected = collectBounded(stream, 1024);
+  stream.write("partial output");
+  stream.destroy(new Error("fixture read failure"));
+  await assert.rejects(() => collected.done);
+  assert.equal(collected.text, "partial output");
 });
 
 test("fails on abnormal termination", async () => {
@@ -401,23 +449,12 @@ test("cancels a running fixture without leaving an orphan", async () => {
     );
 
     await waitForStarted(fixtureDirectory);
-    const pid = Number(await readFile(join(fixtureDirectory, "pid"), "utf8"));
+    const pid = await readFixturePid(fixtureDirectory);
     controller.abort("stop-cursor");
 
     await assert.rejects(running, (error) => error instanceof CancellationError);
-
-    const deadline = Date.now() + 3_000;
-    let alive = true;
-    while (Date.now() < deadline) {
-      try {
-        process.kill(pid, 0);
-        await new Promise((resolve) => setTimeout(resolve, 20));
-      } catch {
-        alive = false;
-        break;
-      }
-    }
-    assert.equal(alive, false);
+    assert.equal(await launchCount(fixtureDirectory), 1);
+    await waitForProcessExit(pid);
   });
 });
 

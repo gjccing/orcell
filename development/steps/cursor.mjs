@@ -209,7 +209,7 @@ async function runCursorAgent({ executable, args, cwd, prompt, signal }) {
   }
 }
 
-function collectBounded(stream, limit) {
+export function collectBounded(stream, limit) {
   const chunks = [];
   let captured = 0;
   let total = 0;
@@ -261,11 +261,20 @@ function collectBounded(stream, limit) {
       callback();
     };
 
+    let ended = false;
+
     const onEnd = () => {
+      ended = true;
       settle(resolve);
     };
     const onClose = () => {
-      settle(resolve);
+      if (ended || stream.readableEnded) {
+        settle(resolve);
+        return;
+      }
+      settle(() => {
+        reject(new Error("stream closed before reading completed"));
+      });
     };
     const onError = () => {
       settle(() => {
