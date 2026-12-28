@@ -6,13 +6,17 @@ Phase 1 review draft. This document defines the new language, not the legacy imp
 
 One XML file defines exactly one workflow. Element names are case-sensitive. The root is `workflow`, not `wf`. Its name is derived from the filename; its definition identity distinguishes source paths. Runtime instance IDs are separate from source names.
 
+The language has five core execution elements and two metadata elements.
+
 | Element | Parent | Attributes | Content |
 | --- | --- | --- | --- |
-| `workflow` | document root only | none | input, scope, step, output |
-| `scope` | workflow, scope | id (optional) | input, scope, step, output |
+| `workflow` | document root only | none | input, scope, step, output, description |
+| `scope` | workflow, scope | id (optional) | input, scope, step, output, description |
 | `step` | workflow, scope | id (optional), src (optional) | input and inline function source if src is absent |
 | `input` | workflow, scope, step | name (required) | optional JavaScript expression |
 | `output` | workflow, scope | name (optional) | JavaScript expression |
+| `description` | logical child of workflow or scope | none | text, CDATA, XML comments |
+| `comment` | any element content except the document root | text (required), type (optional) | transparent wrapper around parent content |
 
 Nested workflows, child steps or scopes inside a step, and other core elements or attributes are not supported. An externally invoked workflow is a separate root execution, not an XML child workflow.
 
@@ -20,15 +24,70 @@ User IDs are unique among the direct executable children of their container. Ano
 
 If `id`, `name`, or `src` is present, its value must not be empty or whitespace-only. A missing `id` remains valid. A missing output `name` still declares an anonymous output. An output with an explicit empty or whitespace-only `name` is not anonymous. No other character restrictions are defined for these attributes in this phase.
 
-Core workflow XML does not support `DOCTYPE`. Processing instructions are not supported, except for the XML declaration. XML comments are legal. Comments are not function source or expression source.
+Core workflow XML does not support `DOCTYPE`. Processing instructions are not supported, except for the XML declaration. XML comments are legal. XML comments are not function source or expression source.
 
 Physical ordering of input and output elements relative to executable children does not change their phase. Direct executable children retain their relative XML order.
+
+## Metadata
+
+`description` and `comment` record design intent. They do not create executable nodes, evaluate JavaScript, or change workflow execution.
+
+### description
+
+```xml
+<description>
+  此流程負責處理訂單。
+</description>
+```
+
+`description` accepts no attributes. It may appear only as a logical child of `workflow` or `scope`. A container may contain more than one `description`. Content may include text, CDATA and XML comments. The original text and whitespace are preserved. `description` is not JavaScript source.
+
+### comment
+
+```xml
+<comment type="intent" text="避免重複扣款">
+  <step id="check" src="./check.mjs" />
+</comment>
+```
+
+`text` is required and must not be empty or whitespace-only. `type` is optional; when present it must be a non-empty, non-whitespace string and is not limited to an enumeration. No other attributes are accepted. Empty `comment` tags are legal. `comment` elements may nest. A `comment` may appear in any element content position. It cannot replace the `workflow` root. `comment-start` and `comment-end` are not supported.
+
+`comment` is a transparent metadata wrapper. After the opening and closing tags are removed, the inner content is treated as direct content of the original parent. Validation and transformation share that expansion.
+
+```xml
+<workflow>
+  <comment text="處理訂單">
+    <step id="a" src="./a.mjs" />
+    <step id="b" src="./b.mjs" />
+  </comment>
+</workflow>
+```
+
+This has the same execution semantics as:
+
+```xml
+<workflow>
+  <step id="a" src="./a.mjs" />
+  <step id="b" src="./b.mjs" />
+</workflow>
+```
+
+A `comment` may wrap part of inline source or an input/output expression. After expansion, the source is concatenated in document order with no extra whitespace, newlines or separators, and without trimming or reformatting:
+
+```xml
+<input name="price"><![CDATA[input.price]]><comment
+  text="九折優惠"><![CDATA[ * 0.9]]></comment></input>
+```
+
+The restored expression is `input.price * 0.9`. XML comments keep their existing ignore semantics. Tag-like text inside CDATA remains ordinary text.
+
+Existing structural rules still apply after expansion, including duplicate IDs and names, illegal parent/child relationships, nested workflows, step source conflicts, missing source, unknown elements or attributes, `DOCTYPE` and processing instructions. `comment` cannot be used to bypass those rules. Original source locations are preserved.
 
 ## Input and output expressions
 
 Input and output contents are single JavaScript expressions, commonly written in CDATA. There are no `from`, `value`, or `expression` attributes and no separate expression DSL.
 
-Source existence is determined only from text and CDATA owned by the element. Empty or whitespace-only text and CDATA do not count as source. Comments do not count as source. Input child content does not count as step inline source. A blank input expression is treated as caller-provided input. A blank output expression is invalid. A step with no `src` and only blank inline source is invalid. A step with a valid `src` and only blank inline source is valid. Source presence checks must not trim or rewrite the original source text.
+Source existence is determined only from text and CDATA owned by the element after `comment` wrappers are expanded. Empty or whitespace-only text and CDATA do not count as source. XML comments do not count as source. Input child content does not count as step inline source. A blank input expression is treated as caller-provided input. A blank output expression is invalid. A step with no `src` and only blank inline source is invalid. A step with a valid `src` and only blank inline source is valid. Source presence checks must not trim or rewrite the original source text.
 
 Expressions may call functions, construct objects and arrays, use IIFEs, and return promises (including async IIFEs). The evaluator awaits the result. Top-level statements and function bodies are not expressions. CDATA does not change JavaScript semantics; XML escaping applies to ordinary XML text. Expressions are executable JavaScript, not a security sandbox.
 
@@ -130,7 +189,7 @@ Invoked without an explicit number, the result is `25`.
 
 ## Extensions
 
-Only the five specified elements and three attribute names are core syntax. Trigger, parallel, background, await, cancel, conditional control, and similar surface syntax are future macros over the core and runtime operations. A macro must preserve data, scheduling, failure, scope and resource semantics. Retry and recoverable workflow failure are not supported by the MVP. No macro engine or additional core syntax is implemented in Phase 1.
+The five core execution elements are `workflow`, `scope`, `step`, `input` and `output`. The two metadata elements are `description` and `comment`. Trigger, parallel, background, await, cancel, conditional control, and similar surface syntax are future macros over the core and runtime operations. A macro must preserve data, scheduling, failure, scope and resource semantics. Retry and recoverable workflow failure are not supported by the MVP. No macro engine is implemented in Phase 1.
 
 ## Deferred interface details
 

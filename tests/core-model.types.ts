@@ -1,4 +1,5 @@
 import type {
+  DescriptionMetadata,
   ExecutableNode,
   InputDefinition,
   OutputDefinition,
@@ -188,6 +189,11 @@ const externalWithoutSrc: StepSource = {
   kind: "external",
 };
 
+const descriptionMetadata: DescriptionMetadata = {
+  kind: "description",
+  text: "note",
+};
+
 const executableChildren: ExecutableNode[] = [
   inlineStep,
   anonymousScope,
@@ -195,6 +201,8 @@ const executableChildren: ExecutableNode[] = [
   callerProvidedInput,
   // @ts-expect-error OutputDefinition is not an ExecutableNode
   anonymousOutput,
+  // @ts-expect-error DescriptionMetadata is not an ExecutableNode
+  descriptionMetadata,
 ];
 
 void workflowWithStep;
@@ -209,3 +217,4 @@ void inlineWithoutCode;
 void externalWithoutSrc;
 void namedOutput;
 void executableChildren;
+void descriptionMetadata;

@@ -1,3 +1,8 @@
+import {
+  COMMENT_ELEMENT,
+  DESCRIPTION_ELEMENT,
+  unwrapComments,
+} from "./metadata.js";
 import type {
   SourceLocation,
   XmlChild,
@@ -23,6 +28,7 @@ export type StructureIssueCode =
   | "missing-step-source"
   | "conflicting-step-source"
   | "empty-attribute-value"
+  | "missing-comment-text"
   | "unsupported-doctype"
   | "unsupported-processing-instruction";
 
@@ -46,6 +52,8 @@ const CORE_ELEMENTS = new Set([
   "output",
 ]);
 
+const METADATA_ELEMENTS = new Set([COMMENT_ELEMENT, DESCRIPTION_ELEMENT]);
+
 const CONTAINER_CHILDREN = new Set(["input", "scope", "step", "output"]);
 const STEP_CHILDREN = new Set(["input"]);
 
@@ -55,6 +63,8 @@ const ALLOWED_ATTRIBUTES: Record<string, ReadonlySet<string>> = {
   step: new Set(["id", "src"]),
   input: new Set(["name"]),
   output: new Set(["name"]),
+  description: new Set(),
+  comment: new Set(["text", "type"]),
 };
 
 export function validateWorkflowStructure(
@@ -74,7 +84,8 @@ export function validateWorkflowStructure(
     return { ok: false, issues };
   }
 
-  validateWorkflow(root, issues);
+  validateMetadataTree(root, issues);
+  validateWorkflow(unwrapComments(root), issues);
   return { ok: issues.length === 0, issues };
 }
 
@@ -130,6 +141,11 @@ function validateContainer(
         element: "workflow",
       });
       validateUnknownOrNested(child, issues);
+      continue;
+    }
+
+    if (child.name === DESCRIPTION_ELEMENT) {
+      validateDescription(child, issues);
       continue;
     }
 
@@ -213,6 +229,17 @@ function validateStep(element: XmlElement, issues: StructureIssue[]): void {
         element: "workflow",
       });
       validateUnknownOrNested(child, issues);
+      continue;
+    }
+
+    if (child.name === DESCRIPTION_ELEMENT) {
+      issues.push({
+        code: "illegal-child",
+        message: `${child.name} is not allowed inside step`,
+        location: child.location,
+        element: child.name,
+      });
+      validateDescription(child, issues);
       continue;
     }
 
@@ -385,17 +412,63 @@ function validateExpressionContainer(
         location: child.location,
         element: "workflow",
       });
-    } else if (!CORE_ELEMENTS.has(child.name)) {
+    } else if (child.name === DESCRIPTION_ELEMENT || CORE_ELEMENTS.has(child.name)) {
+      issues.push({
+        code: "illegal-child",
+        message: `${child.name} is not allowed inside ${element.name}`,
+        location: child.location,
+        element: child.name,
+      });
+    } else {
       issues.push({
         code: "unknown-element",
         message: `Unknown element ${child.name}`,
         location: child.location,
         element: child.name,
       });
-    } else {
+    }
+
+    if (child.name === DESCRIPTION_ELEMENT) {
+      validateDescription(child, issues);
+      continue;
+    }
+
+    validateUnknownOrNested(child, issues);
+  }
+}
+
+function validateDescription(
+  element: XmlElement,
+  issues: StructureIssue[],
+): void {
+  validateKnownAttributes(element, issues);
+
+  for (const child of element.children) {
+    if (child.type !== "element") {
+      continue;
+    }
+
+    if (child.name === "workflow") {
+      issues.push({
+        code: "nested-workflow",
+        message: "Nested workflow elements are not allowed",
+        location: child.location,
+        element: "workflow",
+      });
+    } else if (
+      CORE_ELEMENTS.has(child.name) ||
+      child.name === DESCRIPTION_ELEMENT
+    ) {
       issues.push({
         code: "illegal-child",
-        message: `${child.name} is not allowed inside ${element.name}`,
+        message: `${child.name} is not allowed inside description`,
+        location: child.location,
+        element: child.name,
+      });
+    } else {
+      issues.push({
+        code: "unknown-element",
+        message: `Unknown element ${child.name}`,
         location: child.location,
         element: child.name,
       });
@@ -475,7 +548,10 @@ function validateUnknownOrNested(
         location: child.location,
         element: "workflow",
       });
-    } else if (!CORE_ELEMENTS.has(child.name)) {
+    } else if (
+      !CORE_ELEMENTS.has(child.name) &&
+      !METADATA_ELEMENTS.has(child.name)
+    ) {
       issues.push({
         code: "unknown-element",
         message: `Unknown element ${child.name}`,
@@ -485,6 +561,39 @@ function validateUnknownOrNested(
     }
     validateUnknownOrNested(child, issues);
   }
+}
+
+function validateMetadataTree(
+  element: XmlElement,
+  issues: StructureIssue[],
+): void {
+  if (element.name === COMMENT_ELEMENT) {
+    validateComment(element, issues);
+  }
+
+  for (const child of element.children) {
+    if (child.type === "element") {
+      validateMetadataTree(child, issues);
+    }
+  }
+}
+
+function validateComment(element: XmlElement, issues: StructureIssue[]): void {
+  validateKnownAttributes(element, issues);
+
+  const text = element.attributes.find((attribute) => attribute.name === "text");
+  if (text === undefined) {
+    issues.push({
+      code: "missing-comment-text",
+      message: "comment requires a text attribute",
+      location: element.location,
+      element: "comment",
+    });
+  } else {
+    validateNonBlankAttribute(element, "text", issues);
+  }
+
+  validateNonBlankAttribute(element, "type", issues);
 }
 
 function validateDocumentMarkup(
