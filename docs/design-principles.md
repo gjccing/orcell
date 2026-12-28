@@ -14,3 +14,13 @@ Phase 1 review draft.
 10. **Small, verified phases.** Follow the verification, commit authorization and phase gates in [AGENTS.md](../AGENTS.md). Review new public interfaces before implementation.
 
 The goal is a small, programmable execution model that can eventually express richer workflow behaviors using its own building blocks. Self-hosting and a public macro facility are future work, not prerequisites for MVP acceptance.
+
+## Development workflow direction
+
+This direction guides later development automation. It does not add core syntax, runtime features or public contracts.
+
+- Move programmable agent duties into the workflow over time.
+- Prefer programs for flow control, data transfer, validation, retry and recovery.
+- Keep LLM work on tasks that need reasoning, judgment or generation.
+- Leave flow control and model replacement with the user.
+- Balance cost, quality, speed and context continuity across the whole task.

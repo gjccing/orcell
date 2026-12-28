@@ -19,3 +19,7 @@ The rewrite followed a problem with scope. Engine features and generated code ha
 **Compiler self-hosting** succeeds when a bootstrap compiler builds the workflow-based compiler, which rebuilds itself from the same sources, with equivalent artifacts and behavior under documented reproducibility rules. It does not require an AI agent. Running tests via XML alone does not prove self-hosting.
 
 These goals share a preference for explicit inputs, inspectable outputs and a small native kernel. Neither requires restoring the old engine.
+
+## Workflow and agent direction
+
+Programmable agent duties should move into the workflow over time. Flow control, data transfer, validation, retry and recovery should prefer ordinary programs. An LLM should focus on tasks that need reasoning, judgment or generation. The user keeps control of the flow and the ability to replace models. Cost, quality, speed and context continuity are balanced across the whole task. This is design direction. It does not enlarge the core language or runtime.
