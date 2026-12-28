@@ -33,7 +33,15 @@ codex exec - --sandbox read-only -c approval_policy=never --output-schema <schem
 - `codex exec review` exists, but this installed version does not accept `--sandbox` on that subcommand. The adapter uses `codex exec` for both roles so the read-only sandbox and output schema stay explicit.
 - No workflow input can add flags. There is no retry and no provider switch.
 
-The adapter writes a temporary schema file, supplies the caller prompt unchanged between markers, and for reviewer also includes `git diff base candidate`.
+The adapter writes a temporary schema file, supplies the caller prompt unchanged between markers, and for reviewer also includes the candidate diff. Reviewer prompts require reading `development/roles/reviewer.md`, static review only, and no execution of project code or tests.
+
+Reviewer Git access resolves `baseSha` and `candidateSha` as commits, then requires `HEAD` to equal the candidate and a clean working tree. A mismatch returns failure. The adapter does not checkout, reset or edit files. The diff command is:
+
+```text
+git -C <cwd> diff --no-ext-diff --no-textconv --no-color --end-of-options <base> <candidate> --
+```
+
+`--end-of-options` and the trailing `--` keep revisions separate from pathspecs. `--no-textconv` prevents repository textconv programs from running.
 
 ## Step input
 
@@ -55,7 +63,9 @@ Success:
 { "ok": true, "role": "planner", "phase": "10.5.7", "output": { } }
 ```
 
-Planner `output.status` is `ready` or `decision_request`. Reviewer `output.verdict` is `PASS`, `CHANGES_REQUESTED` or `BLOCKED`. The adapter checks role, phase and SHAs against the request.
+Planner `output.status` is `ready` or `decision_request`. Reviewer `output.verdict` is `PASS`, `CHANGES_REQUESTED` or `BLOCKED`. Local validation requires every schema field, rejects unknown fields and wrong types, and does not coerce SHAs with `String()`. Output SHAs must be 40-character hex strings. `PASS` requires an empty findings list and null `fixPrompt` and `reason`. `CHANGES_REQUESTED` requires valid findings and a nonblank `fixPrompt`. `BLOCKED` requires a nonblank `reason`. Planner `ready` requires a nonblank prompt and a null decision. Planner `decision_request` requires a null prompt and a complete decision object. The adapter checks role, phase and SHAs against the request.
+
+A success result also requires a normally completed turn. The last valid agent message must belong to a turn that emitted `turn.completed`. Exit code 0, partial JSONL, a missing completion event, or an agent message after a failure is not PASS.
 
 Failure:
 
@@ -78,7 +88,11 @@ Cancellation still throws the runtime cancellation reason.
 
 ## Recovery contract
 
-The installed Codex binary contains error codes including `usage_limit_exceeded`, `session_budget_exceeded`, `rate_limit_exceeded`, `http_connection_failed`, `response_stream_connection_failed` and `response_stream_disconnected`. Official `codex exec --json` docs name `error` and `turn.failed` events but do not publish the live field layout. Classification therefore uses only structured `code` fields on those events. A generic nonzero exit is `unknown_failure`. Reset or retry time is kept only when a structured `retryAt`, `retry_after` or `reset_at` value is present; otherwise it stays unknown.
+The installed Codex binary contains error codes including `usage_limit_exceeded`, `session_budget_exceeded`, `rate_limit_exceeded`, `http_connection_failed`, `response_stream_connection_failed` and `response_stream_disconnected`. Official `codex exec --json` docs name `error` and `turn.failed` events but do not publish the live field layout. Classification therefore uses only structured `code` fields on those events. The adapter scans every failure event so an earlier generic error cannot hide a later quota, rate-limit or network code. A generic nonzero exit is `unknown_failure`.
+
+`failure.retryAt` is either a UTC ISO 8601 instant ending in `Z` or `null`. Absolute values are accepted only from structured `retryAt` or `reset_at` fields that already use that form. A relative wait is converted only from a confirmed seconds field such as `retry_after_seconds`. Values such as `retry_after: "30"`, unknown units, offsets and illegal timestamps become `null`. Failure details keep a known code or a sanitized adapter reason. Raw error messages and arbitrary error fields are not returned.
+
+Live Codex JSONL field layout is still unverified. The recovery parser therefore stays conservative until a live event sample is confirmed.
 
 The current Cursor CLI help exposes no quota, rate-limit or reset-time contract. The Cursor adapter still throws generic process errors and needs a later compatible structured-failure change. This phase does not modify that adapter.
 
@@ -90,7 +104,7 @@ Stdout and stderr are drained and captured up to 1,048,576 bytes each. Overflow,
 
 A running step reads `getSignal()` from `orcell/runtime`. Pre-abort skips spawn. Mid-run abort sends `SIGTERM`, then `SIGKILL` after 2 seconds if needed, waits for close, and rethrows `signal.reason`.
 
-Live Codex integration, live quota events and live cancel behaviour are unverified. Fixture tests prove process handling and result validation only.
+Live Codex integration, live quota events and live cancel behaviour are unverified. Fixture tests prove process handling and result validation only. Those tests use an independent temporary Git repository with known base and candidate commits. They do not depend on this repository's `HEAD~1`.
 
 ## Example
 

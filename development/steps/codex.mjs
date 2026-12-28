@@ -163,8 +163,10 @@ async function buildPrompt(request, signal) {
       return diff;
     }
     lines.push(
-      "Perform a static review of the supplied base..candidate diff.",
-      "Do not run tests and do not edit files.",
+      "Read development/roles/reviewer.md and follow that reviewer role.",
+      "Perform only a static review of the supplied base..candidate diff.",
+      "Do not execute project code or tests.",
+      "Do not edit files.",
       `Base SHA: ${request.baseSha}`,
       `Candidate SHA: ${request.candidateSha}`,
       "----- BEGIN DIFF -----",
@@ -178,45 +180,88 @@ async function buildPrompt(request, signal) {
 }
 
 async function readDiff(request, signal) {
+  const baseCommit = await resolveCommit(request.cwd, request.baseSha, signal);
+  const candidateCommit = await resolveCommit(
+    request.cwd,
+    request.candidateSha,
+    signal,
+  );
+  if (baseCommit === null || candidateCommit === null) {
+    return diffFailure("diff_unavailable");
+  }
+
+  const head = await resolveCommit(request.cwd, "HEAD", signal);
+  if (head !== candidateCommit) {
+    return diffFailure("worktree_mismatch");
+  }
+
+  const status = await runGit(request.cwd, [
+    "status",
+    "--porcelain",
+    "--untracked-files=all",
+  ], signal);
+  if (!status.ok || status.stdout.trim() !== "") {
+    return diffFailure("worktree_mismatch");
+  }
+
+  return runGit(request.cwd, [
+    "diff",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-color",
+    "--end-of-options",
+    baseCommit,
+    candidateCommit,
+    "--",
+  ], signal);
+}
+
+function diffFailure(detail) {
+  return {
+    ok: false,
+    failure: {
+      kind: "unknown_failure",
+      retryAt: null,
+      detail,
+    },
+  };
+}
+
+async function resolveCommit(cwd, revision, signal) {
+  const result = await runGit(cwd, [
+    "rev-parse",
+    "--verify",
+    "--end-of-options",
+    `${revision}^{commit}`,
+  ], signal);
+  if (!result.ok) {
+    return null;
+  }
+  const resolved = result.stdout.trim().toLowerCase();
+  if (!SHA_PATTERN.test(resolved)) {
+    return null;
+  }
+  if (revision !== "HEAD" && resolved !== revision.toLowerCase()) {
+    return null;
+  }
+  return resolved;
+}
+
+async function runGit(cwd, args, signal) {
   const result = await runCommand({
     executable: "git",
-    args: [
-      "-C",
-      request.cwd,
-      "diff",
-      "--no-ext-diff",
-      "--no-color",
-      request.baseSha,
-      request.candidateSha,
-    ],
-    cwd: request.cwd,
+    args: ["-C", cwd, ...args],
+    cwd,
     prompt: null,
     signal,
   });
-
   if (!result.ok) {
     throwIfAborted(signal);
-    return {
-      ok: false,
-      failure: {
-        kind: "unknown_failure",
-        retryAt: null,
-        detail: "diff_unavailable",
-      },
-    };
+    return diffFailure("diff_unavailable");
   }
-
   if (result.exitCode !== 0) {
-    return {
-      ok: false,
-      failure: {
-        kind: "unknown_failure",
-        retryAt: null,
-        detail: "diff_unavailable",
-      },
-    };
+    return diffFailure("diff_unavailable");
   }
-
   return result;
 }
 
@@ -319,7 +364,7 @@ function parseStructuredOutput(stdout, request) {
     return { ok: false, failure: classified };
   }
 
-  const text = lastAgentMessage(events);
+  const text = completedAgentMessage(events);
   if (typeof text !== "string" || text.trim() === "") {
     return invalidOutput();
   }
@@ -363,24 +408,43 @@ function parseJsonl(stdout) {
 }
 
 function classifyEvents(events) {
+  let selected = null;
   for (const event of events) {
     if (event.type !== "error" && event.type !== "turn.failed") {
       continue;
     }
-    const code = readErrorCode(event);
-    const retryAt = readRetryAt(event);
-    if (code !== null && QUOTA_CODES.has(code)) {
-      return { kind: "quota_exhausted", retryAt, detail: code };
+    const next = classifyFailure(readErrorCode(event), readRetryAt(event));
+    if (selected === null || failureRank(next.kind) > failureRank(selected.kind)) {
+      selected = next;
     }
-    if (code !== null && RATE_LIMIT_CODES.has(code)) {
-      return { kind: "rate_limited", retryAt, detail: code };
-    }
-    if (code !== null && NETWORK_CODES.has(code)) {
-      return { kind: "network_error", retryAt, detail: code };
-    }
-    return { kind: "unknown_failure", retryAt: null, detail: "turn_failed" };
   }
-  return null;
+  return selected;
+}
+
+function classifyFailure(code, retryAt) {
+  if (code !== null && QUOTA_CODES.has(code)) {
+    return { kind: "quota_exhausted", retryAt, detail: code };
+  }
+  if (code !== null && RATE_LIMIT_CODES.has(code)) {
+    return { kind: "rate_limited", retryAt, detail: code };
+  }
+  if (code !== null && NETWORK_CODES.has(code)) {
+    return { kind: "network_error", retryAt, detail: code };
+  }
+  return { kind: "unknown_failure", retryAt: null, detail: "turn_failed" };
+}
+
+function failureRank(kind) {
+  if (kind === "quota_exhausted") {
+    return 3;
+  }
+  if (kind === "rate_limited") {
+    return 2;
+  }
+  if (kind === "network_error") {
+    return 1;
+  }
+  return 0;
 }
 
 function readErrorCode(event) {
@@ -394,49 +458,98 @@ function readErrorCode(event) {
 }
 
 function readRetryAt(event) {
-  const candidates = [
+  const error = isPlainObject(event.error) ? event.error : null;
+  const instants = [
     event.retryAt,
-    event.retry_after,
     event.reset_at,
-    isPlainObject(event.error) ? event.error.retryAt : undefined,
-    isPlainObject(event.error) ? event.error.retry_after : undefined,
-    isPlainObject(event.error) ? event.error.reset_at : undefined,
+    error?.retryAt,
+    error?.reset_at,
   ];
-  for (const value of candidates) {
-    if (typeof value === "string" && value.trim() !== "") {
-      return value;
+  for (const value of instants) {
+    const parsed = parseUtcInstant(value);
+    if (parsed !== null) {
+      return parsed;
     }
   }
+
+  const seconds = [event.retry_after_seconds, error?.retry_after_seconds];
+  for (const value of seconds) {
+    if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
+      return new Date(Date.now() + value * 1000).toISOString();
+    }
+  }
+
   return null;
 }
 
-function lastAgentMessage(events) {
-  let text = null;
+function parseUtcInstant(value) {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/.test(value)) {
+    return null;
+  }
+  const parsed = Date.parse(value);
+  if (Number.isNaN(parsed)) {
+    return null;
+  }
+  return value;
+}
+
+function completedAgentMessage(events) {
+  let failed = false;
+  let messageAfterFailure = false;
+  let lastMessage = null;
+  let lastMessageCompleted = false;
+
   for (const event of events) {
+    if (event.type === "error" || event.type === "turn.failed") {
+      failed = true;
+      lastMessageCompleted = false;
+      continue;
+    }
     if (
       event.type === "item.completed" &&
       isPlainObject(event.item) &&
       event.item.type === "agent_message" &&
       typeof event.item.text === "string"
     ) {
-      text = event.item.text;
+      lastMessage = event.item.text;
+      lastMessageCompleted = false;
+      if (failed) {
+        messageAfterFailure = true;
+      }
+      continue;
+    }
+    if (event.type === "turn.completed" && lastMessage !== null) {
+      lastMessageCompleted = true;
     }
   }
-  return text;
+
+  if (!lastMessageCompleted || messageAfterFailure) {
+    return null;
+  }
+  return lastMessage;
 }
 
 function validatePlanner(output, request) {
-  if (output.role !== "planner" || output.phase !== request.phase) {
-    return mismatch();
+  if (
+    !hasExactKeys(output, ["role", "phase", "status", "prompt", "decision"]) ||
+    output.role !== "planner" ||
+    output.phase !== request.phase
+  ) {
+    return output.role === "planner" && output.phase === request.phase
+      ? invalidOutput()
+      : mismatch();
   }
+
+  const readyPrompt = isNonblankString(output.prompt);
+  const decision = isDecision(output.decision);
   if (output.status === "ready") {
-    if (typeof output.prompt !== "string" || output.prompt.trim() === "") {
+    if (!readyPrompt || output.decision !== null) {
       return invalidOutput();
     }
     return { ok: true, output };
   }
   if (output.status === "decision_request") {
-    if (!isDecision(output.decision)) {
+    if (output.prompt !== null || !decision) {
       return invalidOutput();
     }
     return { ok: true, output };
@@ -447,47 +560,84 @@ function validatePlanner(output, request) {
 function isDecision(decision) {
   return (
     isPlainObject(decision) &&
-    typeof decision.question === "string" &&
-    decision.question.trim() !== "" &&
+    hasExactKeys(decision, [
+      "question",
+      "options",
+      "recommendation",
+      "evidence",
+      "independentWork",
+    ]) &&
+    isNonblankString(decision.question) &&
     Array.isArray(decision.options) &&
     decision.options.length >= 2 &&
-    decision.options.every((option) => typeof option === "string" && option.trim() !== "") &&
-    typeof decision.recommendation === "string" &&
-    decision.recommendation.trim() !== "" &&
+    decision.options.every((option) => isNonblankString(option)) &&
+    isNonblankString(decision.recommendation) &&
     typeof decision.evidence === "string" &&
     typeof decision.independentWork === "string"
   );
 }
 
 function validateReviewer(output, request) {
+  if (output.role !== "reviewer" || output.phase !== request.phase) {
+    return mismatch();
+  }
+
   if (
-    output.role !== "reviewer" ||
-    output.phase !== request.phase ||
-    String(output.baseSha).toLowerCase() !== request.baseSha ||
-    String(output.candidateSha).toLowerCase() !== request.candidateSha
+    isSha(output.baseSha) &&
+    isSha(output.candidateSha) &&
+    (output.baseSha.toLowerCase() !== request.baseSha ||
+      output.candidateSha.toLowerCase() !== request.candidateSha)
   ) {
     return mismatch();
   }
 
+  if (
+    !hasExactKeys(output, [
+      "role",
+      "phase",
+      "baseSha",
+      "candidateSha",
+      "verdict",
+      "findings",
+      "fixPrompt",
+      "reason",
+    ]) ||
+    !isSha(output.baseSha) ||
+    !isSha(output.candidateSha)
+  ) {
+    return invalidOutput();
+  }
+
+  const findings = output.findings;
+  const findingsValid = Array.isArray(findings) && findings.every(isFinding);
+  if (!findingsValid) {
+    return invalidOutput();
+  }
+
   if (output.verdict === "PASS") {
+    if (findings.length !== 0 || output.fixPrompt !== null || output.reason !== null) {
+      return invalidOutput();
+    }
     return { ok: true, output };
   }
 
   if (output.verdict === "CHANGES_REQUESTED") {
-    if (!Array.isArray(output.findings) || output.findings.length === 0) {
-      return invalidOutput();
-    }
-    if (!output.findings.every(isFinding)) {
-      return invalidOutput();
-    }
-    if (typeof output.fixPrompt !== "string" || output.fixPrompt.trim() === "") {
+    if (
+      findings.length === 0 ||
+      !isNonblankString(output.fixPrompt) ||
+      output.reason !== null
+    ) {
       return invalidOutput();
     }
     return { ok: true, output };
   }
 
   if (output.verdict === "BLOCKED") {
-    if (typeof output.reason !== "string" || output.reason.trim() === "") {
+    if (
+      !isNonblankString(output.reason) ||
+      findings.length !== 0 ||
+      output.fixPrompt !== null
+    ) {
       return invalidOutput();
     }
     return { ok: true, output };
@@ -496,17 +646,32 @@ function validateReviewer(output, request) {
   return invalidOutput();
 }
 
+function isSha(value) {
+  return typeof value === "string" && SHA_PATTERN.test(value);
+}
+
+function isNonblankString(value) {
+  return typeof value === "string" && value.trim() !== "";
+}
+
+function hasExactKeys(value, keys) {
+  const actual = Object.keys(value);
+  return actual.length === keys.length && keys.every((key) => actual.includes(key));
+}
+
 function isFinding(finding) {
   return (
     isPlainObject(finding) &&
-    typeof finding.location === "string" &&
-    finding.location.trim() !== "" &&
-    typeof finding.evidence === "string" &&
-    finding.evidence.trim() !== "" &&
-    typeof finding.impact === "string" &&
-    finding.impact.trim() !== "" &&
-    typeof finding.regressionTest === "string" &&
-    finding.regressionTest.trim() !== ""
+    hasExactKeys(finding, [
+      "location",
+      "evidence",
+      "impact",
+      "regressionTest",
+    ]) &&
+    isNonblankString(finding.location) &&
+    isNonblankString(finding.evidence) &&
+    isNonblankString(finding.impact) &&
+    isNonblankString(finding.regressionTest)
   );
 }
 

@@ -19,12 +19,40 @@ const { collectBounded } = await import(adapterUrl);
 
 await chmod(fixturePath, 0o755);
 
-const BASE_SHA = execFileSync("git", ["rev-parse", "HEAD~1"], {
-  encoding: "utf8",
-}).trim();
-const CANDIDATE_SHA = execFileSync("git", ["rev-parse", "HEAD"], {
-  encoding: "utf8",
-}).trim();
+const DIFF_MARKER = "candidate-marker-10.5.7-boundary";
+
+function git(cwd, args) {
+  return execFileSync(
+    "git",
+    ["-C", cwd, "-c", "commit.gpgsign=false", ...args],
+    { encoding: "utf8" },
+  ).trim();
+}
+
+function commitAll(cwd, message) {
+  git(cwd, ["add", "--", "."]);
+  git(cwd, [
+    "-c",
+    "user.name=Codex Fixture",
+    "-c",
+    "user.email=codex-fixture@example.test",
+    "commit",
+    "-m",
+    message,
+  ]);
+}
+
+async function createReviewRepo() {
+  const dir = await mkdtemp(join(tmpdir(), "orcell-codex-repo-"));
+  git(dir, ["init"]);
+  await writeFile(join(dir, "review.txt"), "base-line\n");
+  commitAll(dir, "base");
+  const baseSha = git(dir, ["rev-parse", "HEAD"]);
+  await writeFile(join(dir, "review.txt"), `${DIFF_MARKER}\n`);
+  commitAll(dir, "candidate");
+  const candidateSha = git(dir, ["rev-parse", "HEAD"]);
+  return { dir, baseSha, candidateSha, marker: DIFF_MARKER };
+}
 
 async function withWorkspace(run) {
   await mkdir(join(process.cwd(), ".workflow"), { recursive: true });
@@ -33,6 +61,7 @@ async function withWorkspace(run) {
   );
   const outputDirectory = await mkdtemp(join(tmpdir(), "orcell-codex-out-"));
   const fixtureDirectory = await mkdtemp(join(tmpdir(), "orcell-codex-fix-"));
+  const reviewRepo = await createReviewRepo();
   const previous = {
     dir: process.env.ORCELL_CODEX_FIXTURE_DIR,
     mode: process.env.ORCELL_CODEX_FIXTURE_MODE,
@@ -48,6 +77,7 @@ async function withWorkspace(run) {
       sourceDirectory,
       outputDirectory,
       fixtureDirectory,
+      reviewRepo,
       adapter,
     });
   } finally {
@@ -57,6 +87,7 @@ async function withWorkspace(run) {
     await rm(sourceDirectory, { recursive: true, force: true });
     await rm(outputDirectory, { recursive: true, force: true });
     await rm(fixtureDirectory, { recursive: true, force: true });
+    await rm(reviewRepo.dir, { recursive: true, force: true });
   }
 }
 
@@ -183,14 +214,14 @@ function plannerInput(prompt = "Plan the assigned phase.") {
   };
 }
 
-function reviewerInput() {
+function reviewerInput(reviewRepo) {
   return {
     role: "reviewer",
     phase: "10.5.7",
     prompt: "Review the supplied candidate.",
-    cwd: process.cwd(),
-    baseSha: BASE_SHA,
-    candidateSha: CANDIDATE_SHA,
+    cwd: reviewRepo.dir,
+    baseSha: reviewRepo.baseSha,
+    candidateSha: reviewRepo.candidateSha,
   };
 }
 
@@ -252,29 +283,38 @@ test("returns PASS, CHANGES_REQUESTED and BLOCKED reviewer verdicts", async () =
   await withWorkspace(async ({
     sourceDirectory,
     outputDirectory,
+    fixtureDirectory,
+    reviewRepo,
   }) => {
     const artifact = await buildWorkflowFile(
       sourceDirectory,
       outputDirectory,
       reviewerWorkflowXml(),
     );
+    const input = reviewerInput(reviewRepo);
 
     process.env.ORCELL_CODEX_FIXTURE_MODE = "review-pass";
-    const passed = await runWorkflow(artifact.entryPath, reviewerInput());
+    const passed = await runWorkflow(artifact.entryPath, input);
     assert.equal(passed.ok, true);
     assert.equal(passed.output.verdict, "PASS");
-    assert.equal(passed.output.baseSha, BASE_SHA);
-    assert.equal(passed.output.candidateSha, CANDIDATE_SHA);
+    assert.equal(passed.output.baseSha, reviewRepo.baseSha);
+    assert.equal(passed.output.candidateSha, reviewRepo.candidateSha);
+
+    const launch = await readLaunch(fixtureDirectory);
+    assert.equal(launch.stdin.includes(reviewRepo.marker), true);
+    assert.equal(launch.stdin.includes("development/roles/reviewer.md"), true);
+    assert.equal(launch.stdin.includes("Do not execute project code or tests."), true);
+    assert.equal(launch.cwd, await realpath(reviewRepo.dir));
 
     process.env.ORCELL_CODEX_FIXTURE_MODE = "review-changes";
-    const changes = await runWorkflow(artifact.entryPath, reviewerInput());
+    const changes = await runWorkflow(artifact.entryPath, input);
     assert.equal(changes.ok, true);
     assert.equal(changes.output.verdict, "CHANGES_REQUESTED");
     assert.equal(changes.output.findings[0].location.includes("codex.mjs"), true);
     assert.equal(typeof changes.output.fixPrompt, "string");
 
     process.env.ORCELL_CODEX_FIXTURE_MODE = "review-blocked";
-    const blocked = await runWorkflow(artifact.entryPath, reviewerInput());
+    const blocked = await runWorkflow(artifact.entryPath, input);
     assert.equal(blocked.ok, true);
     assert.equal(blocked.output.verdict, "BLOCKED");
     assert.equal(blocked.output.reason.includes("unavailable"), true);
@@ -285,6 +325,7 @@ test("rejects illegal structured output, plain text and empty responses", async 
   await withWorkspace(async ({
     sourceDirectory,
     outputDirectory,
+    reviewRepo,
   }) => {
     const artifact = await buildWorkflowFile(
       sourceDirectory,
@@ -294,7 +335,7 @@ test("rejects illegal structured output, plain text and empty responses", async 
 
     for (const mode of ["illegal-verdict", "plain-text", "empty", "invalid-json"]) {
       process.env.ORCELL_CODEX_FIXTURE_MODE = mode;
-      const result = await runWorkflow(artifact.entryPath, reviewerInput());
+      const result = await runWorkflow(artifact.entryPath, reviewerInput(reviewRepo));
       assert.equal(result.ok, false);
       assert.equal(result.failure.kind, "unknown_failure");
       assert.notEqual(result.output?.verdict, "PASS");
@@ -306,6 +347,7 @@ test("rejects planner phase mismatch and reviewer SHA mismatch", async () => {
   await withWorkspace(async ({
     sourceDirectory,
     outputDirectory,
+    reviewRepo,
   }) => {
     process.env.ORCELL_CODEX_FIXTURE_MODE = "phase-mismatch";
     const planner = await buildWorkflowFile(
@@ -323,7 +365,7 @@ test("rejects planner phase mismatch and reviewer SHA mismatch", async () => {
       outputDirectory,
       reviewerWorkflowXml(),
     );
-    const shaResult = await runWorkflow(reviewer.entryPath, reviewerInput());
+    const shaResult = await runWorkflow(reviewer.entryPath, reviewerInput(reviewRepo));
     assert.equal(shaResult.ok, false);
     assert.equal(shaResult.failure.detail, "scope_mismatch");
   });
@@ -370,7 +412,7 @@ test("classifies quota, rate-limit, network and unknown failures", async () => {
     const rate = await runWorkflow(artifact.entryPath, plannerInput());
     assert.equal(rate.ok, false);
     assert.equal(rate.failure.kind, "rate_limited");
-    assert.equal(rate.failure.retryAt, "30");
+    assert.equal(rate.failure.retryAt, null);
 
     process.env.ORCELL_CODEX_FIXTURE_MODE = "network";
     const network = await runWorkflow(artifact.entryPath, plannerInput());
@@ -511,5 +553,256 @@ test("rejects a pre-aborted signal without launching the fixture", async () => {
       (error) => error instanceof CancellationError,
     );
     assert.equal(await launchCount(fixtureDirectory), 0);
+  });
+});
+
+test("rejects missing fields, extra fields, wrong types and SHA coercion", async () => {
+  await withWorkspace(async ({
+    sourceDirectory,
+    outputDirectory,
+    reviewRepo,
+  }) => {
+    const artifact = await buildWorkflowFile(
+      sourceDirectory,
+      outputDirectory,
+      reviewerWorkflowXml(),
+    );
+    const input = reviewerInput(reviewRepo);
+
+    for (const mode of ["missing-field", "extra-field", "wrong-type", "sha-number"]) {
+      process.env.ORCELL_CODEX_FIXTURE_MODE = mode;
+      const result = await runWorkflow(artifact.entryPath, input);
+      assert.equal(result.ok, false);
+      assert.equal(result.failure.detail, "invalid_structured_output");
+      assert.notEqual(result.output?.verdict, "PASS");
+    }
+  });
+});
+
+test("rejects contradictory PASS, CHANGES_REQUESTED and planner states", async () => {
+  await withWorkspace(async ({
+    sourceDirectory,
+    outputDirectory,
+    reviewRepo,
+  }) => {
+    const reviewer = await buildWorkflowFile(
+      sourceDirectory,
+      outputDirectory,
+      reviewerWorkflowXml(),
+    );
+    const planner = await buildWorkflowFile(
+      sourceDirectory,
+      outputDirectory,
+      plannerWorkflowXml(),
+    );
+
+    for (const mode of [
+      "pass-with-findings",
+      "pass-with-fix-prompt",
+      "pass-with-reason",
+      "changes-without-findings",
+    ]) {
+      process.env.ORCELL_CODEX_FIXTURE_MODE = mode;
+      const result = await runWorkflow(reviewer.entryPath, reviewerInput(reviewRepo));
+      assert.equal(result.ok, false);
+      assert.equal(result.failure.detail, "invalid_structured_output");
+    }
+
+    for (const mode of ["planner-ready-with-decision", "planner-decision-with-prompt"]) {
+      process.env.ORCELL_CODEX_FIXTURE_MODE = mode;
+      const result = await runWorkflow(planner.entryPath, plannerInput());
+      assert.equal(result.ok, false);
+      assert.equal(result.failure.detail, "invalid_structured_output");
+    }
+  });
+});
+
+test("does not treat incomplete JSONL or an unfinished turn as PASS", async () => {
+  await withWorkspace(async ({
+    sourceDirectory,
+    outputDirectory,
+    reviewRepo,
+  }) => {
+    const artifact = await buildWorkflowFile(
+      sourceDirectory,
+      outputDirectory,
+      reviewerWorkflowXml(),
+    );
+    const input = reviewerInput(reviewRepo);
+
+    for (const mode of ["no-turn-completed", "partial-jsonl", "message-after-failure"]) {
+      process.env.ORCELL_CODEX_FIXTURE_MODE = mode;
+      const result = await runWorkflow(artifact.entryPath, input);
+      assert.equal(result.ok, false);
+      assert.notEqual(result.output?.verdict, "PASS");
+    }
+  });
+});
+
+test("does not execute git textconv and reviews the isolated candidate diff", async () => {
+  await withWorkspace(async ({
+    sourceDirectory,
+    outputDirectory,
+    fixtureDirectory,
+  }) => {
+    const dir = await mkdtemp(join(tmpdir(), "orcell-codex-textconv-"));
+    try {
+      git(dir, ["init"]);
+      await writeFile(join(dir, ".gitattributes"), "*.txt diff=probe\n");
+      await writeFile(join(dir, "review.txt"), "base-line\n");
+      commitAll(dir, "base");
+      const baseSha = git(dir, ["rev-parse", "HEAD"]);
+      await writeFile(join(dir, "review.txt"), `${DIFF_MARKER}\n`);
+      commitAll(dir, "candidate");
+      const candidateSha = git(dir, ["rev-parse", "HEAD"]);
+
+      const markerPath = join(fixtureDirectory, "textconv-ran");
+      const scriptPath = join(fixtureDirectory, "textconv.sh");
+      await writeFile(
+        scriptPath,
+        `#!/bin/sh\nprintf ran > ${JSON.stringify(markerPath)}\ncat "$1"\n`,
+      );
+      await chmod(scriptPath, 0o755);
+      git(dir, ["config", "diff.probe.textconv", scriptPath]);
+
+      process.env.ORCELL_CODEX_FIXTURE_MODE = "review-pass";
+      const artifact = await buildWorkflowFile(
+        sourceDirectory,
+        outputDirectory,
+        reviewerWorkflowXml(),
+      );
+      const result = await runWorkflow(artifact.entryPath, {
+        role: "reviewer",
+        phase: "10.5.7",
+        prompt: "Review the supplied candidate.",
+        cwd: dir,
+        baseSha,
+        candidateSha,
+      });
+      assert.equal(result.ok, true);
+      assert.equal(result.output.verdict, "PASS");
+
+      const launch = await readLaunch(fixtureDirectory);
+      assert.equal(launch.stdin.includes(DIFF_MARKER), true);
+      await assert.rejects(() => readFile(markerPath));
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+test("fails when the worktree or requested SHA does not match the candidate", async () => {
+  await withWorkspace(async ({
+    sourceDirectory,
+    outputDirectory,
+    fixtureDirectory,
+    reviewRepo,
+  }) => {
+    const artifact = await buildWorkflowFile(
+      sourceDirectory,
+      outputDirectory,
+      reviewerWorkflowXml(),
+    );
+
+    await writeFile(join(reviewRepo.dir, "dirty.txt"), "uncommitted\n");
+    process.env.ORCELL_CODEX_FIXTURE_MODE = "review-pass";
+    const dirty = await runWorkflow(artifact.entryPath, reviewerInput(reviewRepo));
+    assert.equal(dirty.ok, false);
+    assert.equal(dirty.failure.detail, "worktree_mismatch");
+    assert.equal(await launchCount(fixtureDirectory), 0);
+    assert.equal(await readFile(join(reviewRepo.dir, "dirty.txt"), "utf8"), "uncommitted\n");
+
+    await rm(join(reviewRepo.dir, "dirty.txt"));
+    git(reviewRepo.dir, ["checkout", "--detach", reviewRepo.baseSha]);
+    const moved = await runWorkflow(artifact.entryPath, reviewerInput(reviewRepo));
+    assert.equal(moved.ok, false);
+    assert.equal(moved.failure.detail, "worktree_mismatch");
+    assert.equal(await launchCount(fixtureDirectory), 0);
+    assert.equal(git(reviewRepo.dir, ["rev-parse", "HEAD"]), reviewRepo.baseSha);
+
+    git(reviewRepo.dir, ["checkout", "--detach", reviewRepo.candidateSha]);
+    const missing = await runWorkflow(artifact.entryPath, {
+      ...reviewerInput(reviewRepo),
+      baseSha: "cccccccccccccccccccccccccccccccccccccccc",
+    });
+    assert.equal(missing.ok, false);
+    assert.equal(missing.failure.detail, "diff_unavailable");
+    assert.equal(await launchCount(fixtureDirectory), 0);
+  });
+});
+
+test("keeps retryAt as UTC ISO time or null and prefers a later quota failure", async () => {
+  await withWorkspace(async ({
+    sourceDirectory,
+    outputDirectory,
+  }) => {
+    const artifact = await buildWorkflowFile(
+      sourceDirectory,
+      outputDirectory,
+      plannerWorkflowXml(),
+    );
+
+    process.env.ORCELL_CODEX_FIXTURE_MODE = "retry-seconds";
+    const before = Date.now();
+    const seconds = await runWorkflow(artifact.entryPath, plannerInput());
+    assert.equal(seconds.ok, false);
+    assert.equal(seconds.failure.kind, "rate_limited");
+    assert.match(
+      seconds.failure.retryAt,
+      /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/,
+    );
+    const delta = Date.parse(seconds.failure.retryAt) - before;
+    assert.equal(delta >= 25_000 && delta <= 40_000, true);
+
+    process.env.ORCELL_CODEX_FIXTURE_MODE = "illegal-retry";
+    const illegal = await runWorkflow(artifact.entryPath, plannerInput());
+    assert.equal(illegal.ok, false);
+    assert.equal(illegal.failure.kind, "quota_exhausted");
+    assert.equal(illegal.failure.retryAt, null);
+    assert.equal(JSON.stringify(illegal).includes("+00:00"), false);
+    assert.equal(illegal.failure.detail, "usage_limit_exceeded");
+
+    process.env.ORCELL_CODEX_FIXTURE_MODE = "generic-then-quota";
+    const quota = await runWorkflow(artifact.entryPath, plannerInput());
+    assert.equal(quota.ok, false);
+    assert.equal(quota.failure.kind, "quota_exhausted");
+    assert.equal(quota.failure.retryAt, "2026-12-29T00:00:00Z");
+    assert.equal(JSON.stringify(quota).includes("temporary fixture error"), false);
+  });
+});
+
+test("fails when the child closes stdin before a large prompt is written", async () => {
+  await withWorkspace(async ({
+    sourceDirectory,
+    outputDirectory,
+    fixtureDirectory,
+  }) => {
+    process.env.ORCELL_CODEX_FIXTURE_MODE = "close-stdin";
+    const artifact = await buildWorkflowFile(
+      sourceDirectory,
+      outputDirectory,
+      plannerWorkflowXml(),
+    );
+    const prompt = `secret-prompt-${"x".repeat(512 * 1024)}`;
+    let uncaught = null;
+    const onUncaught = (error) => {
+      uncaught = error;
+    };
+    process.on("uncaughtException", onUncaught);
+
+    try {
+      const result = await runWorkflow(artifact.entryPath, plannerInput(prompt));
+      assert.equal(result.ok, false);
+      assert.equal(result.failure.kind, "unknown_failure");
+      assert.equal(JSON.stringify(result).includes("secret-prompt-"), false);
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(uncaught, null);
+    } finally {
+      process.off("uncaughtException", onUncaught);
+    }
+
+    const pid = await readFixturePid(fixtureDirectory);
+    assert.equal(await launchCount(fixtureDirectory), 1);
+    await waitForProcessExit(pid);
   });
 });

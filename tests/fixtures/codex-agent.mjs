@@ -69,7 +69,7 @@ if (mode === "hang") {
 } else if (mode === "empty") {
   process.stdout.write("");
 } else if (mode === "invalid-json") {
-  writeEvent({ type: "item.completed", item: { type: "agent_message", text: "{not-json" } });
+  writeJsonlText("{not-json");
 } else if (mode === "quota") {
   writeEvent({
     type: "turn.failed",
@@ -142,6 +142,128 @@ if (mode === "hang") {
     ...successReview(stdin, "BLOCKED"),
     reason: "The candidate SHA is unavailable.",
   });
+} else if (mode === "missing-field") {
+  const output = successReview(stdin, "PASS");
+  delete output.findings;
+  writeJsonl(output);
+} else if (mode === "extra-field") {
+  writeJsonl({
+    ...successReview(stdin, "PASS"),
+    extra: true,
+  });
+} else if (mode === "wrong-type") {
+  writeJsonl({
+    ...successReview(stdin, "PASS"),
+    findings: "none",
+  });
+} else if (mode === "sha-number") {
+  writeJsonl({
+    ...successReview(stdin, "PASS"),
+    baseSha: 1,
+  });
+} else if (mode === "pass-with-findings") {
+  writeJsonl({
+    ...successReview(stdin, "PASS"),
+    findings: [
+      {
+        location: "development/steps/codex.mjs:1",
+        evidence: "PASS must not carry findings",
+        impact: "Contradictory verdict",
+        regressionTest: "tests/codex-adapter.test.mjs",
+      },
+    ],
+  });
+} else if (mode === "pass-with-fix-prompt") {
+  writeJsonl({
+    ...successReview(stdin, "PASS"),
+    fixPrompt: "This must not be present on PASS.",
+  });
+} else if (mode === "pass-with-reason") {
+  writeJsonl({
+    ...successReview(stdin, "PASS"),
+    reason: "This must not be present on PASS.",
+  });
+} else if (mode === "changes-without-findings") {
+  writeJsonl({
+    ...successReview(stdin, "CHANGES_REQUESTED"),
+    findings: [],
+    fixPrompt: "Repair the candidate.",
+  });
+} else if (mode === "planner-ready-with-decision") {
+  writeJsonl({
+    ...successPlanner(stdin),
+    decision: {
+      question: "Which sandbox should the adapter use?",
+      options: ["read-only", "workspace-write"],
+      recommendation: "read-only",
+      evidence: "Planner and reviewer must not edit the tree.",
+      independentWork: "CLI verification is complete.",
+    },
+  });
+} else if (mode === "planner-decision-with-prompt") {
+  writeJsonl({
+    role: "planner",
+    phase: readField(stdin, "Phase"),
+    status: "decision_request",
+    prompt: "Implement the assigned phase.",
+    decision: {
+      question: "Which sandbox should the adapter use?",
+      options: ["read-only", "workspace-write"],
+      recommendation: "read-only",
+      evidence: "Planner and reviewer must not edit the tree.",
+      independentWork: "CLI verification is complete.",
+    },
+  });
+} else if (mode === "no-turn-completed") {
+  writeEvent({ type: "thread.started", thread_id: "fixture" });
+  writeEvent({ type: "turn.started" });
+  writeEvent({
+    type: "item.completed",
+    item: {
+      id: "item_1",
+      type: "agent_message",
+      text: JSON.stringify(successReview(stdin, "PASS")),
+    },
+  });
+} else if (mode === "partial-jsonl") {
+  process.stdout.write('{"type":"thread.started"}\n{"type":"item.completed"');
+} else if (mode === "message-after-failure") {
+  writeEvent({ type: "thread.started", thread_id: "fixture" });
+  writeEvent({ type: "turn.started" });
+  writeEvent({ type: "turn.failed", error: { message: "fixture turn failed" } });
+  writeEvent({
+    type: "item.completed",
+    item: {
+      id: "item_1",
+      type: "agent_message",
+      text: JSON.stringify(successReview(stdin, "PASS")),
+    },
+  });
+  writeEvent({ type: "turn.completed", usage: { input_tokens: 1, output_tokens: 1 } });
+} else if (mode === "generic-then-quota") {
+  writeEvent({ type: "error", message: "temporary fixture error" });
+  writeEvent({
+    type: "turn.failed",
+    error: { code: "usage_limit_exceeded", reset_at: "2026-12-29T00:00:00Z" },
+  });
+  process.exit(1);
+} else if (mode === "retry-seconds") {
+  writeEvent({
+    type: "error",
+    code: "rate_limit_exceeded",
+    retry_after_seconds: 30,
+  });
+  process.exit(1);
+} else if (mode === "illegal-retry") {
+  writeEvent({
+    type: "turn.failed",
+    error: {
+      code: "usage_limit_exceeded",
+      reset_at: "2026-12-29T00:00:00+00:00",
+      retry_after: "30",
+    },
+  });
+  process.exit(1);
 } else {
   writeJsonl(successPlanner(stdin));
 }
@@ -175,11 +297,15 @@ function readField(text, label) {
 }
 
 function writeJsonl(output) {
+  writeJsonlText(JSON.stringify(output));
+}
+
+function writeJsonlText(text) {
   writeEvent({ type: "thread.started", thread_id: "fixture" });
   writeEvent({ type: "turn.started" });
   writeEvent({
     type: "item.completed",
-    item: { id: "item_1", type: "agent_message", text: JSON.stringify(output) },
+    item: { id: "item_1", type: "agent_message", text },
   });
   writeEvent({ type: "turn.completed", usage: { input_tokens: 1, output_tokens: 1 } });
 }
