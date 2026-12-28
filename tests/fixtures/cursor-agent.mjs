@@ -12,6 +12,23 @@ if (!fixtureDirectory) {
 
 mkdirSync(fixtureDirectory, { recursive: true });
 
+if (mode === "close-stdin") {
+  writeFileSync(join(fixtureDirectory, "pid"), String(process.pid));
+  writeFileSync(join(fixtureDirectory, "started"), "1");
+  appendFileSync(join(fixtureDirectory, "launches.log"), `${process.pid}\n`);
+  writeFileSync(
+    join(fixtureDirectory, "last-launch.json"),
+    JSON.stringify({
+      argv: process.argv.slice(2),
+      cwd: process.cwd(),
+      pid: process.pid,
+      stdin: "",
+    }),
+  );
+  process.stdin.destroy();
+  process.exit(0);
+}
+
 const chunks = [];
 for await (const chunk of process.stdin) {
   chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));

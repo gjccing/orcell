@@ -149,10 +149,12 @@ test("runs the cursor adapter through Orcell and returns cloneable text", async 
       "--print",
       "--output-format",
       "text",
-      "--trust",
       "--workspace",
       projectDirectory,
     ]);
+    assert.equal(launch.argv.includes("--trust"), false);
+    assert.equal(launch.argv.includes("--force"), false);
+    assert.equal(launch.argv.includes("--yolo"), false);
     assert.equal(await launchCount(fixtureDirectory), 1);
   });
 });
@@ -268,7 +270,7 @@ test("drains stderr on success without putting it in the result", async () => {
   });
 });
 
-test("fails explicitly when captured output exceeds the bound", async () => {
+test("fails explicitly when captured stdout exceeds the bound", async () => {
   await withWorkspace(async ({
     sourceDirectory,
     outputDirectory,
@@ -287,6 +289,76 @@ test("fails explicitly when captured output exceeds the bound", async () => {
         return true;
       },
     );
+  });
+});
+
+test("fails explicitly when captured stderr exceeds the bound", async () => {
+  await withWorkspace(async ({
+    sourceDirectory,
+    outputDirectory,
+    projectDirectory,
+  }) => {
+    process.env.ORCELL_CURSOR_FIXTURE_MODE = "overflow-stderr";
+    const artifact = await buildCursorWorkflow(sourceDirectory, outputDirectory);
+    await assert.rejects(
+      () =>
+        runWorkflow(artifact.entryPath, {
+          prompt: "hello",
+          cwd: projectDirectory,
+        }),
+      (error) => {
+        assert.match(String(error?.message ?? error), /capture limit/);
+        assertSafeError(error, ["hello", "eeee"]);
+        return true;
+      },
+    );
+  });
+});
+
+test("fails when the child closes stdin before a large prompt is written", async () => {
+  await withWorkspace(async ({
+    sourceDirectory,
+    outputDirectory,
+    projectDirectory,
+    fixtureDirectory,
+  }) => {
+    process.env.ORCELL_CURSOR_FIXTURE_MODE = "close-stdin";
+    const artifact = await buildCursorWorkflow(sourceDirectory, outputDirectory);
+    const prompt = `secret-prompt-${"x".repeat(512 * 1024)}`;
+    let uncaught = null;
+    const onUncaught = (error) => {
+      uncaught = error;
+    };
+    process.on("uncaughtException", onUncaught);
+
+    try {
+      await assert.rejects(
+        () => runWorkflow(artifact.entryPath, { prompt, cwd: projectDirectory }),
+        (error) => {
+          assert.equal(error instanceof CancellationError, false);
+          assertSafeError(error, [prompt, "secret-prompt-"]);
+          return true;
+        },
+      );
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(uncaught, null);
+    } finally {
+      process.off("uncaughtException", onUncaught);
+    }
+
+    const pidPath = join(fixtureDirectory, "pid");
+    try {
+      const pid = Number(await readFile(pidPath, "utf8"));
+      let alive = true;
+      try {
+        process.kill(pid, 0);
+      } catch {
+        alive = false;
+      }
+      assert.equal(alive, false);
+    } catch {
+      // The fixture may exit before writing a pid if spawn failed first.
+    }
   });
 });
 

@@ -20,14 +20,13 @@ Checked on this machine without launching a model:
 The step spawns a fixed argument vector with `shell: false`:
 
 ```text
-cursor-agent --print --output-format text --trust --workspace <cwd>
+cursor-agent --print --output-format text --workspace <cwd>
 ```
 
 - `--print` is the verified non-interactive mode. It still has write and shell tools.
 - `--output-format text` is the verified plain-text format. `json` and `stream-json` also exist; this adapter uses text.
 - `--workspace` is the verified project directory option. The child `cwd` is the same absolute path.
-- `--trust` skips the workspace-trust prompt. Headless runs otherwise exit `1` with `Workspace Trust Required` when the directory is not already trusted.
-- `--force` / `--yolo` are not used. They force-allow commands and are treated as a permission bypass.
+- Workspace Trust is not bypassed. The adapter does not pass `--trust`, `--force` or `--yolo`. An untrusted workspace is left for the Cursor CLI to reject.
 - The prompt is written to stdin and stdin is closed. Local CLI source reads stdin only when no prompt argument is present and stdin is not a TTY, then trims the result. Stdin keeps the prompt out of the process argument list. A prompt passed on argv would be visible to other local processes.
 - No workflow input can add flags. There is no retry.
 
@@ -46,17 +45,17 @@ Invalid input is rejected before spawn. Process handles, streams, signals and cr
 
 A live run needs a previously authenticated Cursor Agent CLI (`cursor-agent login` or `CURSOR_API_KEY`). This phase does not install tools or change credentials.
 
-`--print` can edit files and run commands under the CLI's normal approval rules. Callers must treat the given `cwd` as trusted for that invocation.
+`--print` can edit files and run commands under the CLI's normal approval rules. The caller must use a workspace the local CLI already trusts, or complete trust through the CLI itself.
 
 Invoking the real CLI from an existing Cursor/Grok agent session can start a nested agent. This environment has `CURSOR_AGENT` set. Tests use a local fixture only.
 
 ## Output limits
 
-Stdout and stderr are drained and captured up to 1,048,576 bytes each. Overflow fails the step with an explicit limit error. Errors do not include the prompt, raw stderr or environment values. Stderr is drained and discarded.
+Stdout and stderr are drained and captured up to 1,048,576 bytes each. Overflow fails the step with an explicit limit error. A stream read failure also fails the step and does not return partial output as success. Stdin write failures, including asynchronous `EPIPE`, fail the step after the child is stopped and reaped. Errors do not include the prompt, raw stderr or environment values. Stderr is drained and discarded.
 
 ## Cancellation
 
-A running step reads `getSignal()` from `orcell/runtime`. Pre-abort skips spawn. Mid-run abort sends `SIGTERM`, then `SIGKILL` after 2 seconds if needed, waits for close, and rethrows `signal.reason`.
+A running step reads `getSignal()` from `orcell/runtime`. Pre-abort skips spawn. Mid-run abort sends `SIGTERM`, then `SIGKILL` after 2 seconds if needed, waits for close, and rethrows `signal.reason`. Cancellation keeps that identity even if stdin or output streams also fail while the child is stopping.
 
 Limitations: cancellation stops the direct child. Nested tool processes depend on the CLI's own cleanup. Live cancel behaviour is unverified.
 

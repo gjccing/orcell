@@ -11,7 +11,6 @@ const FIXED_ARGS_PREFIX = Object.freeze([
   "--print",
   "--output-format",
   "text",
-  "--trust",
   "--workspace",
 ]);
 
@@ -125,10 +124,29 @@ async function runCursorAgent({ executable, args, cwd, prompt, signal }) {
     });
   };
 
+  let stdinFailed = false;
+  const onStdinError = () => {
+    stdinFailed = true;
+    if (!signal.aborted) {
+      stopChild();
+    }
+  };
+  child.stdin?.on("error", onStdinError);
+
   const onAbort = () => {
     stopChild();
   };
   signal.addEventListener("abort", onAbort, { once: true });
+
+  const streamsDone = Promise.all([stdout.done, stderr.done]).then(
+    () => true,
+    () => {
+      if (!signal.aborted) {
+        stopChild();
+      }
+      return false;
+    },
+  );
 
   try {
     if (signal.aborted) {
@@ -137,12 +155,13 @@ async function runCursorAgent({ executable, args, cwd, prompt, signal }) {
       try {
         child.stdin.end(prompt, "utf8");
       } catch {
+        stdinFailed = true;
         stopChild();
       }
     }
 
     const outcome = await closed;
-    await Promise.all([stdout.done, stderr.done]);
+    const streamsOk = await streamsDone;
 
     if (signal.aborted) {
       throw signal.reason;
@@ -150,6 +169,14 @@ async function runCursorAgent({ executable, args, cwd, prompt, signal }) {
 
     if (spawnError) {
       throw new Error("Cursor agent failed to start");
+    }
+
+    if (!streamsOk) {
+      throw new Error("Cursor agent output could not be read");
+    }
+
+    if (stdinFailed) {
+      throw new Error("Cursor agent input could not be written");
     }
 
     if (stdout.overflow || stderr.overflow) {
@@ -174,6 +201,7 @@ async function runCursorAgent({ executable, args, cwd, prompt, signal }) {
     };
   } finally {
     signal.removeEventListener("abort", onAbort);
+    child.stdin?.off("error", onStdinError);
     child.stdin?.removeAllListeners();
     child.stdout?.removeAllListeners();
     child.stderr?.removeAllListeners();
@@ -186,6 +214,18 @@ function collectBounded(stream, limit) {
   let captured = 0;
   let total = 0;
   let overflow = false;
+
+  if (stream === null) {
+    return {
+      done: Promise.reject(new Error("stream read failed")),
+      get overflow() {
+        return overflow;
+      },
+      get text() {
+        return "";
+      },
+    };
+  }
 
   const onData = (chunk) => {
     const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
@@ -202,14 +242,40 @@ function collectBounded(stream, limit) {
 
   stream.on("data", onData);
 
-  const done = new Promise((resolve) => {
-    const finish = () => {
+  const done = new Promise((resolve, reject) => {
+    let settled = false;
+
+    const cleanup = () => {
       stream.off("data", onData);
-      resolve();
+      stream.off("end", onEnd);
+      stream.off("close", onClose);
+      stream.off("error", onError);
     };
-    stream.once("end", finish);
-    stream.once("close", finish);
-    stream.once("error", finish);
+
+    const settle = (callback) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      callback();
+    };
+
+    const onEnd = () => {
+      settle(resolve);
+    };
+    const onClose = () => {
+      settle(resolve);
+    };
+    const onError = () => {
+      settle(() => {
+        reject(new Error("stream read failed"));
+      });
+    };
+
+    stream.once("end", onEnd);
+    stream.once("close", onClose);
+    stream.once("error", onError);
   });
 
   return {

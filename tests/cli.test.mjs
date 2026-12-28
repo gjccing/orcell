@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -45,7 +45,10 @@ test("validate and build do not evaluate steps, expressions or external imports"
   const build = run("build", file);
   assert.equal(build.status, 0, build.stderr);
   const path = build.stdout.trim();
-  assert.equal(dirname(dirname(path)), join(cwd, ".workflow"));
+  assert.equal(
+    await realpath(dirname(dirname(path))),
+    await realpath(join(cwd, ".workflow")),
+  );
   assert.match(await readFile(path, "utf8"), /export default async function/);
   assert.deepEqual((await readdir(cwd)).sort(), [".workflow", file]);
 });
