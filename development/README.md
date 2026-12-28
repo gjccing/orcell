@@ -1,6 +1,6 @@
 # Development handoff
 
-Read [AGENTS.md](../AGENTS.md), [progress.json](progress.json), the assigned role and the active spec. Confirm the actual remote branch and commit before acting. No prior chat is required. For this handoff the next task is [10.5.6](phases/10.5.6.md).
+Read [AGENTS.md](../AGENTS.md), [progress.json](progress.json), the assigned role and the active spec. Confirm the actual remote branch and commit before acting. No prior chat is required. For this handoff the next task is [10.5.7](phases/10.5.7.md), which is waiting for independent review.
 
 ## Current baseline
 
