@@ -1,7 +1,11 @@
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
+import { mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import { dirname, isAbsolute } from "node:path";
 import { createInterface } from "node:readline";
 import { getSignal } from "orcell/runtime";
+
+const UTC_INSTANT =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
 
 let ioForTests = null;
 let questionInProgress = false;
@@ -19,44 +23,61 @@ export default async function askHuman(input) {
   const signal = getSignal();
   throwIfAborted(signal);
 
-  let existing;
-  try {
-    existing = await readRecord(request.statePath);
-  } catch {
-    return blocked(request, "persist_failed");
-  }
-  if (existing !== null) {
-    if (!sameDecision(existing, request)) {
-      return blocked(request, "identity_mismatch");
-    }
-    if (existing.status === "answered") {
-      return answered(existing);
-    }
-    if (existing.status !== "pending") {
-      return blocked(request, "identity_mismatch");
-    }
-  }
-
   if (questionInProgress) {
     return blocked(request, "concurrent_question");
   }
-
-  const pendingRecord = existing ?? pendingFromRequest(request);
-  try {
-    await writeRecord(request.statePath, pendingRecord);
-  } catch {
-    return blocked(request, "persist_failed");
-  }
-
-  const io = currentIo();
-  if (!io.interactive) {
-    return pending(request, "noninteractive");
-  }
-
   questionInProgress = true;
+
   try {
+    let existing;
+    try {
+      existing = await readRecord(request.statePath);
+    } catch {
+      return blocked(request, "persist_failed");
+    }
+
+    if (existing !== null) {
+      const checked = validateRecord(existing);
+      if (!checked.ok) {
+        return blocked(request, "invalid_record");
+      }
+      if (!sameDecision(checked.record, request)) {
+        return blocked(request, "identity_mismatch");
+      }
+      if (checked.record.status === "answered") {
+        return answered(checked.record);
+      }
+    }
+
+    const pendingRecord =
+      existing === null
+        ? pendingFromRequest(request)
+        : validateRecord(existing).record;
+    try {
+      await writeRecord(request.statePath, pendingRecord);
+    } catch {
+      return blocked(request, "persist_failed");
+    }
+
+    const io = currentIo();
+    if (!io.interactive) {
+      return pending(request, "noninteractive");
+    }
+
     throwIfAborted(signal);
-    const answer = await waitForAnswer(request, io, signal);
+    let answer;
+    try {
+      answer = await waitForAnswer(request, io, signal);
+    } catch (error) {
+      if (signal.aborted) {
+        throw signal.reason;
+      }
+      if (error && typeof error === "object" && error.code === "stdin_error") {
+        return blocked(request, "stdin_error");
+      }
+      throw error;
+    }
+    throwIfAborted(signal);
     if (answer === null) {
       return pending(request, "eof");
     }
@@ -149,17 +170,81 @@ function currentIo() {
 async function readRecord(statePath) {
   try {
     const text = await readFile(statePath, "utf8");
-    const value = JSON.parse(text);
-    if (value === null || typeof value !== "object" || Array.isArray(value)) {
-      throw new Error("invalid");
+    try {
+      return JSON.parse(text);
+    } catch {
+      return { invalid: true };
     }
-    return value;
   } catch (error) {
     if (error && typeof error === "object" && error.code === "ENOENT") {
       return null;
     }
     throw error;
   }
+}
+
+function validateRecord(value) {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return { ok: false };
+  }
+  if (
+    typeof value.decisionId !== "string" ||
+    value.decisionId.trim() === "" ||
+    typeof value.phase !== "string" ||
+    value.phase.trim() === "" ||
+    typeof value.question !== "string" ||
+    value.question.trim() === "" ||
+    !Array.isArray(value.options) ||
+    !value.options.every((option) => typeof option === "string" && option.trim() !== "") ||
+    !isOptionalStoredText(value.recommendation) ||
+    !isOptionalStoredText(value.evidence) ||
+    !isOptionalStoredText(value.independentWork) ||
+    !isUtcInstant(value.createdAt) ||
+    !isUtcInstant(value.updatedAt)
+  ) {
+    return { ok: false };
+  }
+
+  if (value.status === "pending") {
+    if (value.answer !== null || value.answeredAt !== null) {
+      return { ok: false };
+    }
+    return { ok: true, record: value };
+  }
+
+  if (value.status === "answered") {
+    if (
+      typeof value.answer !== "string" ||
+      value.answer.trim() === "" ||
+      !isUtcInstant(value.answeredAt)
+    ) {
+      return { ok: false };
+    }
+    return { ok: true, record: value };
+  }
+
+  return { ok: false };
+}
+
+function isOptionalStoredText(value) {
+  return value === null || typeof value === "string";
+}
+
+function isUtcInstant(value) {
+  if (typeof value !== "string" || !UTC_INSTANT.test(value)) {
+    return false;
+  }
+  const parsed = Date.parse(value);
+  if (!Number.isFinite(parsed)) {
+    return false;
+  }
+  const date = new Date(parsed);
+  const [year, month, day] = value.slice(0, 10).split("-").map(Number);
+  return (
+    date.getUTCFullYear() === year &&
+    date.getUTCMonth() + 1 === month &&
+    date.getUTCDate() === day
+  );
 }
 
 function sameDecision(record, request) {
@@ -202,9 +287,29 @@ function pendingFromRequest(request) {
 
 async function writeRecord(statePath, record) {
   await mkdir(dirname(statePath), { recursive: true });
-  const temporaryPath = `${statePath}.${process.pid}.${Date.now()}.tmp`;
-  await writeFile(temporaryPath, `${JSON.stringify(record, null, 2)}\n`, "utf8");
-  await rename(temporaryPath, statePath);
+  const temporaryPath = `${statePath}.${process.pid}.${randomBytes(16).toString("hex")}.tmp`;
+  let handle = null;
+  try {
+    handle = await open(temporaryPath, "wx", 0o600);
+    await handle.writeFile(`${JSON.stringify(record, null, 2)}\n`, "utf8");
+    await handle.close();
+    handle = null;
+    await rename(temporaryPath, statePath);
+  } catch (error) {
+    if (handle !== null) {
+      try {
+        await handle.close();
+      } catch {
+        // The handle may already be closed.
+      }
+    }
+    try {
+      await unlink(temporaryPath);
+    } catch {
+      // The temporary file may not exist.
+    }
+    throw error;
+  }
 }
 
 function displayQuestion(request, stderr) {
@@ -255,7 +360,7 @@ async function waitForAnswer(request, io, signal) {
     output: io.stderr,
     terminal: false,
   });
-  const lines = createLineQueue(readline);
+  const lines = createLineQueue(readline, io.stdin);
 
   const onAbort = () => {
     readline.close();
@@ -266,11 +371,12 @@ async function waitForAnswer(request, io, signal) {
     while (true) {
       throwIfAborted(signal);
       const raw = await lines.next(signal);
+      throwIfAborted(signal);
       if (raw === null) {
-        throwIfAborted(signal);
         return null;
       }
       const parsed = interpretAnswer(raw, request.options);
+      throwIfAborted(signal);
       if (parsed.ok) {
         return parsed.answer;
       }
@@ -284,45 +390,58 @@ async function waitForAnswer(request, io, signal) {
   }
 }
 
-function createLineQueue(readline) {
+function createLineQueue(readline, stdin) {
   const queued = [];
   let closed = false;
+  let failure = null;
   let waiter = null;
+
+  const settleWaiter = (callback) => {
+    if (waiter === null) {
+      return;
+    }
+    const current = waiter;
+    waiter = null;
+    callback(current);
+  };
 
   const onLine = (line) => {
     if (waiter !== null) {
-      const current = waiter;
-      waiter = null;
-      current.resolve(line);
+      settleWaiter((current) => current.resolve(line));
       return;
     }
     queued.push(line);
   };
   const onClose = () => {
     closed = true;
-    if (waiter !== null) {
-      const current = waiter;
-      waiter = null;
-      current.resolve(null);
-    }
+    settleWaiter((current) => current.resolve(null));
+  };
+  const onError = () => {
+    failure = stdinError();
+    closed = true;
+    settleWaiter((current) => current.reject(failure));
   };
 
   readline.on("line", onLine);
   readline.on("close", onClose);
+  readline.on("error", onError);
+  stdin.on("error", onError);
 
   return {
     next(signal) {
       return new Promise((resolve, reject) => {
         const onAbort = () => {
-          if (waiter !== null) {
-            waiter = null;
-          }
+          waiter = null;
           signal.removeEventListener("abort", onAbort);
           reject(signal.reason);
         };
 
         if (signal.aborted) {
           reject(signal.reason);
+          return;
+        }
+        if (failure !== null) {
+          reject(failure);
           return;
         }
         if (queued.length > 0) {
@@ -339,6 +458,10 @@ function createLineQueue(readline) {
             signal.removeEventListener("abort", onAbort);
             resolve(value);
           },
+          reject: (error) => {
+            signal.removeEventListener("abort", onAbort);
+            reject(error);
+          },
         };
         signal.addEventListener("abort", onAbort, { once: true });
       });
@@ -346,13 +469,17 @@ function createLineQueue(readline) {
     close() {
       readline.off("line", onLine);
       readline.off("close", onClose);
-      if (waiter !== null) {
-        const current = waiter;
-        waiter = null;
-        current.resolve(null);
-      }
+      readline.off("error", onError);
+      stdin.off("error", onError);
+      settleWaiter((current) => current.resolve(null));
     },
   };
+}
+
+function stdinError() {
+  const error = new Error("stdin_error");
+  error.code = "stdin_error";
+  return error;
 }
 
 function answered(record) {

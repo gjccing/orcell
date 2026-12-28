@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -370,5 +370,247 @@ test("blocks a mismatched decision and a persistence write failure", async () =>
     );
     assert.equal(persist.status, "blocked");
     assert.equal(persist.reason, "persist_failed");
+    assert.equal(
+      (await readdir(stateDirectory)).some((name) => name.endsWith(".tmp")),
+      false,
+    );
   });
 });
+
+test("rejects a second simultaneously started question without writing state or reading stdin", async () => {
+  await withWorkspace(async ({
+    sourceDirectory,
+    outputDirectory,
+    stateDirectory,
+    stdin,
+    stderrText,
+  }) => {
+    const artifact = await buildAskWorkflow(sourceDirectory, outputDirectory);
+    const firstPath = join(stateDirectory, "first.json");
+    const secondPath = join(stateDirectory, "second.json");
+    const first = runWorkflow(
+      artifact.entryPath,
+      askInput(stateDirectory, { statePath: firstPath }),
+    );
+    const second = runWorkflow(
+      artifact.entryPath,
+      askInput(stateDirectory, {
+        decisionId: "second-decision",
+        statePath: secondPath,
+      }),
+    );
+
+    const early = await Promise.race([
+      first.then((value) => ({ which: "first", value })),
+      second.then((value) => ({ which: "second", value })),
+    ]);
+    assert.equal(early.value.status, "blocked");
+    assert.equal(early.value.reason, "concurrent_question");
+
+    const blockedPath = early.which === "first" ? firstPath : secondPath;
+    const waitingPath = early.which === "first" ? secondPath : firstPath;
+    await assert.rejects(() => access(blockedPath));
+    await waitForPrompt(stderrText);
+    stdin.write("1\n");
+    const answered = early.which === "first" ? await second : await first;
+    assert.equal(answered.status, "answered");
+    assert.equal((await readRecord(waitingPath)).status, "answered");
+    assert.equal(stdin.listenerCount("data"), 0);
+  });
+});
+
+test("blocks corrupt or contradictory persisted records without overwriting them", async () => {
+  await withWorkspace(async ({
+    sourceDirectory,
+    outputDirectory,
+    stateDirectory,
+  }) => {
+    const artifact = await buildAskWorkflow(sourceDirectory, outputDirectory);
+    const cases = [
+      {
+        name: "missing-answer.json",
+        body: {
+          ...savedRecord(),
+          status: "answered",
+          answer: null,
+          answeredAt: "2026-12-28T00:00:00.000Z",
+        },
+      },
+      {
+        name: "empty-answer.json",
+        body: {
+          ...savedRecord(),
+          status: "answered",
+          answer: "   ",
+          answeredAt: "2026-12-28T00:00:00.000Z",
+        },
+      },
+      {
+        name: "pending-with-answer.json",
+        body: {
+          ...savedRecord(),
+          status: "pending",
+          answer: "read-only",
+          answeredAt: null,
+        },
+      },
+      {
+        name: "bad-time.json",
+        body: {
+          ...savedRecord(),
+          status: "answered",
+          answer: "read-only",
+          createdAt: "not-a-time",
+          answeredAt: "2026-12-28T00:00:00.000Z",
+        },
+      },
+    ];
+
+    for (const entry of cases) {
+      const statePath = join(stateDirectory, entry.name);
+      const original = `${JSON.stringify(entry.body, null, 2)}\n`;
+      await writeFile(statePath, original);
+      const result = await runWorkflow(
+        artifact.entryPath,
+        askInput(stateDirectory, { statePath }),
+      );
+      assert.equal(result.status, "blocked");
+      assert.equal(result.reason, "invalid_record");
+      assert.equal(await readFile(statePath, "utf8"), original);
+    }
+
+    const brokenPath = join(stateDirectory, "broken.json");
+    await writeFile(brokenPath, "{not-json");
+    const broken = await runWorkflow(
+      artifact.entryPath,
+      askInput(stateDirectory, { statePath: brokenPath }),
+    );
+    assert.equal(broken.status, "blocked");
+    assert.equal(broken.reason, "invalid_record");
+    assert.equal(await readFile(brokenPath, "utf8"), "{not-json");
+  });
+});
+
+test("does not accept an answer after cancellation and handles stdin errors", async () => {
+  await withWorkspace(async ({
+    sourceDirectory,
+    outputDirectory,
+    stateDirectory,
+    stdin,
+    stderrText,
+    step,
+  }) => {
+    const artifact = await buildAskWorkflow(sourceDirectory, outputDirectory);
+    const controller = new AbortController();
+    const waiting = runWorkflow(
+      artifact.entryPath,
+      askInput(stateDirectory, { statePath: join(stateDirectory, "late-cancel.json") }),
+      { signal: controller.signal },
+    );
+    await waitForPrompt(stderrText);
+    stdin.write("1\n");
+    controller.abort("late-cancel");
+    await assert.rejects(waiting, (error) => error instanceof CancellationError);
+    assert.equal(
+      (await readRecord(join(stateDirectory, "late-cancel.json"))).status,
+      "pending",
+    );
+    assert.equal(step.isAskHumanBusyForTest(), false);
+
+    const errorStdin = new PassThrough();
+    const errorStderr = new PassThrough();
+    const chunks = [];
+    errorStderr.on("data", (chunk) => {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    });
+    step.setAskHumanIoForTest({
+      stdin: errorStdin,
+      stderr: errorStderr,
+      interactive: true,
+    });
+
+    let uncaught = null;
+    const onUncaught = (error) => {
+      uncaught = error;
+    };
+    process.on("uncaughtException", onUncaught);
+    try {
+      const failing = runWorkflow(
+        artifact.entryPath,
+        askInput(stateDirectory, { statePath: join(stateDirectory, "stdin-error.json") }),
+      );
+      await waitForPrompt(() => Buffer.concat(chunks).toString("utf8"));
+      errorStdin.destroy(new Error("fixture stdin failure"));
+      const failed = await failing;
+      assert.equal(failed.status, "blocked");
+      assert.equal(failed.reason, "stdin_error");
+      assert.equal(
+        (await readRecord(join(stateDirectory, "stdin-error.json"))).status,
+        "pending",
+      );
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(uncaught, null);
+      assert.equal(step.isAskHumanBusyForTest(), false);
+    } finally {
+      process.off("uncaughtException", onUncaught);
+      errorStdin.end();
+      errorStderr.end();
+    }
+  });
+});
+
+test("cleans a failed temporary write and keeps the previous decision record", async () => {
+  await withWorkspace(async ({
+    sourceDirectory,
+    outputDirectory,
+    stateDirectory,
+    stdin,
+    stderrText,
+  }) => {
+    const artifact = await buildAskWorkflow(sourceDirectory, outputDirectory);
+    const statePath = join(stateDirectory, "decision.json");
+    const first = runWorkflow(artifact.entryPath, askInput(stateDirectory));
+    await waitForPrompt(stderrText);
+    stdin.write("1\n");
+    await first;
+    const original = await readFile(statePath, "utf8");
+
+    const pendingPath = join(stateDirectory, "rewrite.json");
+    const pendingBody = `${JSON.stringify(savedRecord(), null, 2)}\n`;
+    await writeFile(pendingPath, pendingBody);
+    await chmod(stateDirectory, 0o555);
+    try {
+      const failed = await runWorkflow(
+        artifact.entryPath,
+        askInput(stateDirectory, { statePath: pendingPath }),
+      );
+      assert.equal(failed.status, "blocked");
+      assert.equal(failed.reason, "persist_failed");
+    } finally {
+      await chmod(stateDirectory, 0o755);
+    }
+    assert.equal(await readFile(pendingPath, "utf8"), pendingBody);
+    assert.equal(
+      (await readdir(stateDirectory)).some((name) => name.endsWith(".tmp")),
+      false,
+    );
+    assert.equal(await readFile(statePath, "utf8"), original);
+  });
+});
+
+function savedRecord() {
+  return {
+    decisionId: "sandbox-choice",
+    phase: "10.5.8",
+    question: "Which sandbox should the adapter use?",
+    options: ["read-only", "workspace-write"],
+    recommendation: "read-only",
+    evidence: "Planner and reviewer must not edit the tree.",
+    independentWork: "CLI verification is complete.",
+    status: "pending",
+    answer: null,
+    createdAt: "2026-12-28T00:00:00.000Z",
+    updatedAt: "2026-12-28T00:00:00.000Z",
+    answeredAt: null,
+  };
+}

@@ -36,12 +36,17 @@ If the same decision runs again:
 - an answered record returns the saved answer
 - a pending record resumes the question
 - a different decision id, phase or question returns `blocked` and leaves the existing record unchanged
+- a corrupt or contradictory record returns `blocked` and is not treated as a human decision
 
 ## Wait, EOF and cancellation
 
 A non-interactive stdin saves `pending` and returns. EOF saves `pending` and ends the wait. Ctrl+C and `AbortSignal` follow existing Orcell cancellation. The step does not swallow cancellation and does not call `process.exit`. Readline handles and listeners are released after the wait.
 
-Only one interactive question may run in the same process.
+Only one question may hold the process lock. The lock is taken before any decision-state read or write and released on every exit path. A rejected concurrent question does not write state or read stdin.
+
+After input arrives, the step checks `AbortSignal` again before accepting the answer. A cancelled unanswered reply is not written as `answered`. A stdin stream error ends the wait without an uncaught exception.
+
+Decision records are written through a unique exclusive temporary file with mode `0600`. A failed write or rename removes the temporary file and keeps the previous record.
 
 ## Result
 
