@@ -2,6 +2,8 @@
 
 Orcell compiles a core XML workflow into executable JavaScript and runs it on a shared runtime. Use the CLI or import the Node.js library.
 
+For development and review, start with the [project handoff](development/README.md).
+
 ## Requirements
 
 - Node.js 22.15.0+

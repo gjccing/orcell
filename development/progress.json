@@ -1,0 +1,15 @@
+{
+  "repository": "gjccing/orcell",
+  "branch": "rewrite/clean-restart",
+  "codeBaseline": "324ab776ad921359cb243c0d4a3d4a78f7345d60",
+  "completed": ["10.5.1", "10.5.2", "10.5.3", "10.5.4", "10.5.5"],
+  "phase": "10.5.6",
+  "spec": "development/phases/10.5.6.md",
+  "state": "ready",
+  "mode": "manual",
+  "base": null,
+  "candidate": null,
+  "reviewRound": 0,
+  "checks": [],
+  "decision": null
+}

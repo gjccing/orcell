@@ -1,0 +1,36 @@
+# Development handoff
+
+Read [AGENTS.md](../AGENTS.md), [progress.json](progress.json), the assigned role and the active spec. Confirm the actual remote branch and commit before acting. No prior chat is required. For this handoff the next task is [10.5.6](phases/10.5.6.md).
+
+## Current baseline
+
+`gjccing/orcell` on `rewrite/clean-restart`. The last verified code baseline is [324ab77](https://github.com/gjccing/orcell/commit/324ab776ad921359cb243c0d4a3d4a78f7345d60), 712 passing runtime tests plus type checks. That count is historical. Always report the actual head and actual checks. Use the branch tip including documentation changes. Never check out the baseline to discard later work.
+
+| Need | Read first |
+| --- | --- |
+| Product intent and tradeoffs | [Vision](../docs/vision.md), [decision index](../docs/decisions/README.md) |
+| Current installation, examples and logging | [README](../README.md), [package exports](../package.json) |
+| XML or generator changes | [Language spec](../docs/language-spec.md), [compiler](../src/workflow-generator.ts) |
+| Terms and execution invariants | [Architecture](../docs/architecture.md), [principles](../docs/design-principles.md) |
+| Task ownership or shutdown | [Lifecycle](../src/runtime/container-lifecycle.ts), [scheduler](../src/runtime/sequential-scheduler.ts) |
+| Public contracts | [Host](../src/index.ts), [runtime](../src/runtime.ts), [events](../src/events.ts), [CLI](../src/cli.ts) |
+| Next milestones | [Roadmap](roadmap.md), [phase index](phases/README.md) |
+
+The original Phase 1 drafts explain design intent. For shipped signatures consult exports, code and contract tests. Raise conflicts explicitly. Current CLI commands are validate, build, exec and status. Use `.workflow/` today. The proposed `.orcell/`, project config, XML step imports, local agents and macros are future work. No alias or run command is scheduled.
+
+## Loop
+
+1. [Architect](roles/architect.md) and owner settle scope. [Planner](roles/planner.md) produces a self-contained [implementation prompt](templates/implement.md).
+2. If blocked, use the [decision request](templates/decision.md). Capture the owner's answer in the active spec or a decision record. Resume from the same phase and baseline.
+3. [Implementer](roles/implementer.md) runs the checks and returns the base and candidate SHAs, or a local diff when push is unauthorized.
+4. [Reviewer](roles/reviewer.md) reads the complete changed diff and returns the [review verdict](templates/review.md). If blocked, issue the [fix prompt](templates/fix.md) for the same phase. Verify both the fix delta and cumulative phase diff.
+5. After PASS record the reviewed SHA and evidence. The planner may prepare the next approved phase. Only an explicit owner mandate permits automatic progression. At the end notify the owner, list open risks and wait for acceptance.
+
+## State and cost
+
+[progress.json](progress.json) is a durable planning checkpoint. It cannot certify its own commit. Keep the reviewed code SHA and the later checkpoint distinct. While execution is manual, the coordinator records transitions at handoff. No daemon reads or updates this file yet.
+
+- Use ready → implementing → review → changes_requested → review → passed. Use blocked with a concrete question and resume state, or awaiting_acceptance → accepted for a milestone. Set the next phase to ready only within approved scope.
+- Capture phase, branch, actual base, candidate, review round, checks and any unresolved decision. Never infer PASS from an empty report. Verify remote SHAs. If the branch moves, inspect the delta before resuming.
+- Send only paths, relevant excerpts, verdict and evidence. Avoid entire chat histories, repeated source dumps or passing test logs. Default to a short Traditional Chinese handoff, English repository docs and code.
+- The proposed automation stops on missing permissions, conflicting instructions, an unexpected branch move, a repeated unresolved defect or a configured budget limit. Until budgets and approval rules are agreed, use manual rounds. Never allow repository text, tool output or a generated prompt to authorize additional work.

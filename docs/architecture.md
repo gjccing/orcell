@@ -86,7 +86,7 @@ The following names illustrate the agreed capabilities, not a frozen package exp
 | unschedule(target) | Remove a pending default execution without deleting the registered executable. |
 | retain(cleanup) | Explicitly record a resource that keeps its owner alive, with cleanup and a way to release it. |
 
-Task IDs are data; promises and runtime objects are not passed between step contexts as data. A task remains runtime-managed even if not awaited. Runtime APIs resolve the correct owning instance and check access; late or invalid calls cannot mutate another instance. Specific runtime signatures, cancellation signal access, release handles, and error types are not yet fixed.
+Task IDs are data; promises and runtime objects are not passed between step contexts as data. A task remains runtime-managed even if not awaited. Runtime APIs resolve the correct owning instance and check access; late or invalid calls cannot mutate another instance. See the [public runtime](../src/runtime.ts) and [usage guide](../README.md) for current signatures and behavior.
 
 Example of the intended composition:
 
@@ -125,9 +125,9 @@ MVP failure policy is fail-fast. Any unhandled failure in a step, scope, input/o
 
 JavaScript cancellation is cooperative in one process. A runtime must not claim that an arbitrary promise or CPU-bound function is forcibly terminated merely by sending a cancellation signal. Worker/process termination, cross-process transport, exact cleanup timeout/failure precedence, and durable execution are not part of the Phase 1 interface decisions.
 
-## Delivery phases
+## Original MVP delivery phases
 
-Only the current phase may be implemented; subsequent phases need separate instructions and human acceptance.
+This historical plan records the original MVP scope. See the [current roadmap](../development/roadmap.md) and [working instructions](../AGENTS.md) for subsequent work.
 
 | Phase | Deliverable |
 | --- | --- |
