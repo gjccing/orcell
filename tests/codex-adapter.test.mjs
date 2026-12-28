@@ -566,5 +566,107 @@ test("rejects an illegal schema before spawn and passes model or resume flags", 
     assert.equal(launch.argv[launch.argv.indexOf("resume") + 1], "codex-fixture-session");
     assert.equal(launch.argv.includes("--sandbox"), true);
     assert.equal(launch.argv.indexOf("--sandbox") < launch.argv.indexOf("resume"), true);
+
+    const flagLike = await runWorkflow(artifact.entryPath, {
+      ...agentInput(),
+      sessionId: "--last",
+    });
+    assert.equal(flagLike.ok, false);
+    assert.equal(flagLike.failure.detail, "unsupported_resume");
+    assert.equal(await launchCount(fixtureDirectory), 1);
+
+    process.env.ORCELL_CODEX_FIXTURE_MODE = "session-mismatch";
+    const mismatch = await runWorkflow(artifact.entryPath, {
+      ...agentInput(),
+      sessionId: "codex-fixture-session",
+    });
+    assert.equal(mismatch.ok, false);
+    assert.equal(mismatch.failure.detail, "session_mismatch");
+    assert.equal(await launchCount(fixtureDirectory), 2);
+  });
+});
+
+test("isolates caller schemas across invocations", async () => {
+  await withWorkspace(async ({
+    sourceDirectory,
+    outputDirectory,
+    fixtureDirectory,
+  }) => {
+    const artifact = await buildWorkflowFile(
+      sourceDirectory,
+      outputDirectory,
+      codexWorkflowXml(),
+    );
+    const firstSchema = {
+      $id: "https://example.test/out",
+      type: "object",
+      additionalProperties: false,
+      required: ["answer"],
+      properties: { answer: { type: "string" } },
+    };
+    const secondSchema = {
+      $id: "https://example.test/out",
+      type: "object",
+      additionalProperties: false,
+      required: ["count"],
+      properties: { count: { type: "number" } },
+    };
+
+    process.env.ORCELL_CODEX_FIXTURE_MODE = "schema-success";
+    process.env.ORCELL_CODEX_FIXTURE_OUTPUT = '{"answer":"ok"}';
+    const first = await runWorkflow(artifact.entryPath, {
+      ...agentInput("Return a short answer."),
+      schema: firstSchema,
+    });
+    assert.equal(first.ok, true);
+    assert.deepEqual(first.output, { answer: "ok" });
+
+    process.env.ORCELL_CODEX_FIXTURE_OUTPUT = '{"count":1}';
+    const second = await runWorkflow(artifact.entryPath, {
+      ...agentInput("Return a count."),
+      schema: secondSchema,
+    });
+    assert.equal(second.ok, true);
+    assert.deepEqual(second.output, { count: 1 });
+
+    const leftover = await runWorkflow(artifact.entryPath, {
+      ...agentInput("Return a short answer."),
+      schema: { $ref: "https://example.test/out" },
+    });
+    assert.equal(leftover.ok, false);
+    assert.equal(
+      ["invalid_schema", "unsupported_schema"].includes(leftover.failure.detail),
+      true,
+    );
+    assert.equal(await launchCount(fixtureDirectory), 2);
+
+    for (let index = 0; index < 5; index += 1) {
+      process.env.ORCELL_CODEX_FIXTURE_OUTPUT = '{"answer":"ok"}';
+      const repeated = await runWorkflow(artifact.entryPath, {
+        ...agentInput("Return a short answer."),
+        schema: firstSchema,
+      });
+      assert.equal(repeated.ok, true);
+    }
+  });
+});
+
+test("rejects illegal Codex turn order", async () => {
+  await withWorkspace(async ({ sourceDirectory, outputDirectory }) => {
+    const artifact = await buildWorkflowFile(
+      sourceDirectory,
+      outputDirectory,
+      codexWorkflowXml(),
+    );
+    for (const mode of [
+      "message-outside-turn",
+      "duplicate-turn-completed",
+      "unfinished-then-next-turn",
+    ]) {
+      process.env.ORCELL_CODEX_FIXTURE_MODE = mode;
+      const result = await runWorkflow(artifact.entryPath, agentInput());
+      assert.equal(result.ok, false);
+      assert.equal(result.failure.detail, "invalid_structured_output");
+    }
   });
 });

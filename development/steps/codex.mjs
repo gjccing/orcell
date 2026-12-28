@@ -4,7 +4,12 @@ import { join } from "node:path";
 import { getSignal } from "orcell/runtime";
 import { collectBounded, runProcess, throwIfAborted, unknownFailure } from "../lib/process.mjs";
 import { parseUtcInstant, retryAtFromSeconds } from "../lib/recovery.mjs";
-import { isPlainObject, readAgentRequest } from "../lib/request.mjs";
+import {
+  isCodexSessionId,
+  isPlainObject,
+  readAgentRequest,
+  sessionIdsMatch,
+} from "../lib/request.mjs";
 import { compileCallerSchema, validateAgainstSchema } from "../lib/schema.mjs";
 
 const DEFAULT_EXECUTABLE = "codex";
@@ -38,6 +43,10 @@ export default async function codexAdapter(input) {
   const compiled = compileCallerSchema(request.schema);
   if (!compiled.ok) {
     return unknownFailure(compiled.detail);
+  }
+
+  if (request.sessionId !== undefined && !isCodexSessionId(request.sessionId)) {
+    return unknownFailure("unsupported_resume");
   }
 
   let schemaDirectory = null;
@@ -82,7 +91,7 @@ export default async function codexAdapter(input) {
       return processResult;
     }
 
-    const parsed = parseCodexOutput(processResult, compiled.validate);
+    const parsed = parseCodexOutput(processResult, compiled.validate, request.sessionId);
     return parsed;
   } finally {
     if (schemaDirectory !== null) {
@@ -91,7 +100,7 @@ export default async function codexAdapter(input) {
   }
 }
 
-function parseCodexOutput(processResult, validate) {
+function parseCodexOutput(processResult, validate, requestedSessionId) {
   const events = parseJsonl(processResult.stdout);
   const sessionId = events === null ? null : readSessionId(events);
 
@@ -116,6 +125,13 @@ function parseCodexOutput(processResult, validate) {
   const text = completedAgentMessage(events);
   if (typeof text !== "string" || text.trim() === "") {
     return unknownFailure("invalid_structured_output", sessionId);
+  }
+
+  if (
+    requestedSessionId !== undefined &&
+    !sessionIdsMatch(sessionId, requestedSessionId)
+  ) {
+    return unknownFailure("session_mismatch", sessionId);
   }
 
   if (validate === null) {
@@ -172,8 +188,7 @@ function readSessionId(events) {
   for (const event of events) {
     if (
       event.type === "thread.started" &&
-      typeof event.thread_id === "string" &&
-      event.thread_id.trim() !== ""
+      isCodexSessionId(event.thread_id)
     ) {
       return event.thread_id;
     }
@@ -258,24 +273,21 @@ function readRetryAt(event) {
 }
 
 function completedAgentMessage(events) {
-  let lastTurnStarted = false;
-  let lastTurnCompleted = false;
-  let lastTurnFailed = false;
+  let state = "idle";
   let lastTurnMessage = null;
-  let messageAfterFailure = false;
+  let completedMessage = null;
 
   for (const event of events) {
     if (event.type === "turn.started") {
-      lastTurnStarted = true;
-      lastTurnCompleted = false;
-      lastTurnFailed = false;
+      if (state === "in_turn") {
+        return null;
+      }
+      state = "in_turn";
       lastTurnMessage = null;
       continue;
     }
     if (event.type === "error" || event.type === "turn.failed") {
-      lastTurnFailed = true;
-      lastTurnCompleted = false;
-      continue;
+      return null;
     }
     if (
       event.type === "item.completed" &&
@@ -283,30 +295,23 @@ function completedAgentMessage(events) {
       event.item.type === "agent_message" &&
       typeof event.item.text === "string"
     ) {
-      lastTurnMessage = event.item.text;
-      lastTurnCompleted = false;
-      if (lastTurnFailed) {
-        messageAfterFailure = true;
+      if (state !== "in_turn") {
+        return null;
       }
+      lastTurnMessage = event.item.text;
       continue;
     }
     if (event.type === "turn.completed") {
-      if (lastTurnStarted && lastTurnMessage !== null && !lastTurnFailed) {
-        lastTurnCompleted = true;
-      } else {
-        lastTurnCompleted = false;
+      if (state !== "in_turn" || lastTurnMessage === null) {
+        return null;
       }
+      state = "completed";
+      completedMessage = lastTurnMessage;
     }
   }
 
-  if (
-    !lastTurnStarted ||
-    !lastTurnCompleted ||
-    lastTurnFailed ||
-    messageAfterFailure ||
-    lastTurnMessage === null
-  ) {
+  if (state !== "completed" || completedMessage === null) {
     return null;
   }
-  return lastTurnMessage;
+  return completedMessage;
 }

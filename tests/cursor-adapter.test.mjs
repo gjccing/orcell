@@ -626,5 +626,114 @@ test("rejects an illegal schema before spawn and passes model or resume flags", 
     assert.equal(unsupported.ok, false);
     assert.equal(unsupported.failure.detail, "unsupported_resume");
     assert.equal(await launchCount(fixtureDirectory), 1);
+
+    const flagLike = await runWorkflow(artifact.entryPath, {
+      prompt: "hello",
+      cwd: projectDirectory,
+      schema: undefined,
+      model: undefined,
+      sessionId: "--force",
+    });
+    assert.equal(flagLike.ok, false);
+    assert.equal(flagLike.failure.detail, "unsupported_resume");
+    assert.equal(await launchCount(fixtureDirectory), 1);
+
+    process.env.ORCELL_CURSOR_FIXTURE_MODE = "invalid-session-id";
+    const invalidReturned = await runWorkflow(artifact.entryPath, {
+      prompt: "hello",
+      cwd: projectDirectory,
+      schema: undefined,
+      model: undefined,
+      sessionId: undefined,
+    });
+    assert.equal(invalidReturned.ok, false);
+    assert.equal(invalidReturned.failure.detail, "invalid_structured_output");
+    assert.equal(await launchCount(fixtureDirectory), 2);
+
+    process.env.ORCELL_CURSOR_FIXTURE_MODE = "session-mismatch";
+    const mismatch = await runWorkflow(artifact.entryPath, {
+      prompt: "hello",
+      cwd: projectDirectory,
+      schema: undefined,
+      model: undefined,
+      sessionId: "11111111-1111-4111-8111-111111111111",
+    });
+    assert.equal(mismatch.ok, false);
+    assert.equal(mismatch.failure.detail, "session_mismatch");
+    assert.equal(await launchCount(fixtureDirectory), 3);
+  });
+});
+
+test("isolates caller schemas across invocations", async () => {
+  await withWorkspace(async ({
+    sourceDirectory,
+    outputDirectory,
+    projectDirectory,
+    fixtureDirectory,
+  }) => {
+    const artifact = await buildCursorWorkflow(sourceDirectory, outputDirectory);
+    const firstSchema = {
+      $id: "https://example.test/out",
+      type: "object",
+      additionalProperties: false,
+      required: ["answer"],
+      properties: { answer: { type: "string" } },
+    };
+    const secondSchema = {
+      $id: "https://example.test/out",
+      type: "object",
+      additionalProperties: false,
+      required: ["count"],
+      properties: { count: { type: "number" } },
+    };
+
+    process.env.ORCELL_CURSOR_FIXTURE_MODE = "schema-success";
+    process.env.ORCELL_CURSOR_FIXTURE_OUTPUT = '{"answer":"ok"}';
+    const first = await runWorkflow(artifact.entryPath, {
+      prompt: "Return a short answer.",
+      cwd: projectDirectory,
+      schema: firstSchema,
+      model: undefined,
+      sessionId: undefined,
+    });
+    assert.equal(first.ok, true);
+    assert.deepEqual(first.output, { answer: "ok" });
+
+    process.env.ORCELL_CURSOR_FIXTURE_OUTPUT = '{"count":1}';
+    const second = await runWorkflow(artifact.entryPath, {
+      prompt: "Return a count.",
+      cwd: projectDirectory,
+      schema: secondSchema,
+      model: undefined,
+      sessionId: undefined,
+    });
+    assert.equal(second.ok, true);
+    assert.deepEqual(second.output, { count: 1 });
+
+    const leftover = await runWorkflow(artifact.entryPath, {
+      prompt: "Return a short answer.",
+      cwd: projectDirectory,
+      schema: { $ref: "https://example.test/out" },
+      model: undefined,
+      sessionId: undefined,
+    });
+    assert.equal(leftover.ok, false);
+    assert.equal(
+      ["invalid_schema", "unsupported_schema"].includes(leftover.failure.detail),
+      true,
+    );
+    assert.equal(await launchCount(fixtureDirectory), 2);
+
+    for (let index = 0; index < 5; index += 1) {
+      process.env.ORCELL_CURSOR_FIXTURE_OUTPUT = '{"answer":"ok"}';
+      const repeated = await runWorkflow(artifact.entryPath, {
+        prompt: "Return a short answer.",
+        cwd: projectDirectory,
+        schema: firstSchema,
+        model: undefined,
+        sessionId: undefined,
+      });
+      assert.equal(repeated.ok, true);
+    }
   });
 });

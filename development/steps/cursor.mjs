@@ -1,11 +1,14 @@
 import { getSignal } from "orcell/runtime";
 import { collectBounded, runProcess, throwIfAborted, unknownFailure } from "../lib/process.mjs";
-import { isPlainObject, readAgentRequest } from "../lib/request.mjs";
+import {
+  isCursorSessionId,
+  isPlainObject,
+  readAgentRequest,
+  sessionIdsMatch,
+} from "../lib/request.mjs";
 import { compileCallerSchema, validateAgainstSchema } from "../lib/schema.mjs";
 
 const DEFAULT_EXECUTABLE = "cursor-agent";
-const SESSION_ID_PATTERN =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 let executableForTests = null;
 
@@ -25,10 +28,7 @@ export default async function cursorAdapter(input) {
     return unknownFailure(compiled.detail);
   }
 
-  if (
-    request.sessionId !== undefined &&
-    !SESSION_ID_PATTERN.test(request.sessionId)
-  ) {
+  if (request.sessionId !== undefined && !isCursorSessionId(request.sessionId)) {
     return unknownFailure("unsupported_resume");
   }
 
@@ -59,7 +59,7 @@ export default async function cursorAdapter(input) {
     return processResult;
   }
 
-  return parseCursorOutput(processResult, compiled.validate);
+  return parseCursorOutput(processResult, compiled.validate, request.sessionId);
 }
 
 function buildCursorPrompt(request) {
@@ -75,14 +75,13 @@ function buildCursorPrompt(request) {
   ].join("\n");
 }
 
-function parseCursorOutput(processResult, validate) {
+function parseCursorOutput(processResult, validate, requestedSessionId) {
   const parsedJson = parseJsonObject(processResult.stdout);
-  const sessionId =
-    parsedJson !== null &&
-    typeof parsedJson.session_id === "string" &&
-    parsedJson.session_id.trim() !== ""
+  const rawSessionId =
+    parsedJson !== null && typeof parsedJson.session_id === "string"
       ? parsedJson.session_id
       : null;
+  const sessionId = isCursorSessionId(rawSessionId) ? rawSessionId : null;
 
   if (processResult.exitCode !== 0) {
     return unknownFailure("nonzero_exit", sessionId);
@@ -93,9 +92,17 @@ function parseCursorOutput(processResult, validate) {
     parsedJson.type !== "result" ||
     parsedJson.subtype !== "success" ||
     parsedJson.is_error !== false ||
-    typeof parsedJson.result !== "string"
+    typeof parsedJson.result !== "string" ||
+    (rawSessionId !== null && sessionId === null)
   ) {
     return unknownFailure("invalid_structured_output", sessionId);
+  }
+
+  if (
+    requestedSessionId !== undefined &&
+    !sessionIdsMatch(sessionId, requestedSessionId, { ignoreCase: true })
+  ) {
+    return unknownFailure("session_mismatch", sessionId);
   }
 
   const text = parsedJson.result;

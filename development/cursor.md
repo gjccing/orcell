@@ -44,7 +44,7 @@ cursor-agent --print --output-format json --workspace <cwd> [--model <model>] [-
 }
 ```
 
-`prompt` and `cwd` are required. Invalid input is rejected before spawn. An illegal or unsupported schema is rejected before spawn. A resume `sessionId` that is not a UUID is rejected before spawn.
+`prompt` and `cwd` are required. Invalid input is rejected before spawn. An illegal or unsupported schema is rejected before spawn. Each invocation compiles the caller schema in a fresh Ajv instance so `$id` values cannot leak across calls. A resume `sessionId` must be a UUID and must not start with `-`. A returned `session_id` must also be a UUID.
 
 ## Structured result
 
@@ -54,7 +54,7 @@ Success:
 { "ok": true, "text": "...", "output": {}, "sessionId": "..." }
 ```
 
-`text` is the JSON `result` string. If a schema is supplied, `output` is the validated JSON value. Otherwise `output` is that text. `sessionId` is the verified `session_id` or `null`.
+`text` is the JSON `result` string. If a schema is supplied, `output` is the validated JSON value. Otherwise `output` is that text. `sessionId` is the verified UUID `session_id` or `null`. On resume success, the returned session id must match the requested id. A mismatch is a structured failure and does not start a new session or rerun the agent.
 
 Failure:
 
@@ -76,12 +76,16 @@ Cancellation still throws the runtime cancellation reason.
 
 ## Record capture for 10.5.9
 
-This phase does not persist run records. A later controller can save:
+This phase does not persist run records. The adapter result currently exposes the final text, validated output and session id. It does not return the complete raw JSON stdout, so an external caller cannot recover the full original response from the step result.
+
+A later 10.5.9 controller will need an explicit capture path for:
 
 - the complete prompt written to stdin, including any appended schema
 - the raw JSON stdout
 - `sessionId` from the JSON `session_id` field
 - the caller `model`, or the CLI default when `model` is omitted
+
+Full prompt and response persistence belongs to 10.5.9.
 
 ## Permissions and authentication
 

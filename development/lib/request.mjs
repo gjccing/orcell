@@ -52,3 +52,32 @@ export async function readAgentRequest(input, adapterName) {
 export function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
+
+const CURSOR_SESSION_ID =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function isCliFlagLike(value) {
+  return typeof value === "string" && value.startsWith("-");
+}
+
+export function isCodexSessionId(value) {
+  return (
+    typeof value === "string" &&
+    value.trim() !== "" &&
+    !isCliFlagLike(value)
+  );
+}
+
+export function isCursorSessionId(value) {
+  return typeof value === "string" && CURSOR_SESSION_ID.test(value);
+}
+
+export function sessionIdsMatch(actual, requested, { ignoreCase = false } = {}) {
+  if (typeof actual !== "string" || typeof requested !== "string") {
+    return false;
+  }
+  if (ignoreCase) {
+    return actual.toLowerCase() === requested.toLowerCase();
+  }
+  return actual === requested;
+}

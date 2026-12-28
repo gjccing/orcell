@@ -1,13 +1,13 @@
 import Ajv from "ajv";
 
-const ajv = new Ajv({
+const AJV_OPTIONS = {
   strict: true,
   allErrors: true,
   coerceTypes: false,
   useDefaults: false,
   removeAdditional: false,
   validateSchema: true,
-});
+};
 
 export function compileCallerSchema(schema) {
   if (schema === undefined) {
@@ -23,6 +23,7 @@ export function compileCallerSchema(schema) {
   }
 
   try {
+    const ajv = new Ajv(AJV_OPTIONS);
     if (!ajv.validateSchema(schema)) {
       return { ok: false, detail: "invalid_schema" };
     }

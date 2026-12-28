@@ -74,6 +74,10 @@ if (mode === "hang") {
   writeResult(JSON.stringify({ extra: true }));
 } else if (mode === "schema-success") {
   writeResult(process.env.ORCELL_CURSOR_FIXTURE_OUTPUT ?? '{"answer":"ok"}');
+} else if (mode === "session-mismatch") {
+  writeResult(callerPrompt(stdin), "22222222-2222-4222-8222-222222222222");
+} else if (mode === "invalid-session-id") {
+  writeResult(callerPrompt(stdin), "not-a-uuid");
 } else {
   writeResult(callerPrompt(stdin));
 }
@@ -84,7 +88,7 @@ function callerPrompt(stdinText) {
   return index === -1 ? stdinText : stdinText.slice(0, index);
 }
 
-function writeResult(result) {
+function writeResult(result, sessionId = "11111111-1111-4111-8111-111111111111") {
   process.stdout.write(
     `${JSON.stringify({
       type: "result",
@@ -93,7 +97,7 @@ function writeResult(result) {
       duration_ms: 1,
       duration_api_ms: 1,
       result,
-      session_id: "11111111-1111-4111-8111-111111111111",
+      session_id: sessionId,
       request_id: "cursor-fixture-request",
     })}\n`,
   );

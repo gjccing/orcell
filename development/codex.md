@@ -53,7 +53,7 @@ codex exec --sandbox read-only -c approval_policy=never --json --color never -C 
 }
 ```
 
-`prompt` and `cwd` are required. `schema`, `model` and `sessionId` are optional. Invalid input is rejected before spawn. An illegal or unsupported schema is rejected before spawn.
+`prompt` and `cwd` are required. `schema`, `model` and `sessionId` are optional. Invalid input is rejected before spawn. An illegal or unsupported schema is rejected before spawn. Each invocation compiles the caller schema in a fresh Ajv instance so `$id` values cannot leak across calls. A resume `sessionId` must be a Codex UUID or thread name and must not start with `-`, because values such as `--last` are CLI flags.
 
 ## Structured result
 
@@ -63,7 +63,7 @@ Success:
 { "ok": true, "text": "...", "output": {}, "sessionId": "..." }
 ```
 
-If a schema is supplied, `output` is the validated JSON value. Otherwise `output` is the final agent text. `sessionId` is the verified `thread_id` or `null`. The adapter does not invent a session id.
+If a schema is supplied, `output` is the validated JSON value. Otherwise `output` is the final agent text. `sessionId` is the verified `thread_id` or `null`. The adapter does not invent a session id. On resume success, the returned session id must match the requested id. A mismatch is a structured failure and does not start a new session or rerun the agent.
 
 Failure:
 
@@ -81,7 +81,7 @@ Failure:
 
 `failure.kind` is `quota_exhausted`, `rate_limited`, `network_error` or `unknown_failure`. Schema validation uses Ajv with no type coercion, default filling or unknown-field removal. A schema or response failure does not rerun the agent.
 
-A success result requires the last turn to start, emit the last agent message, and finish with `turn.completed`. A previous turn's completion event is not enough. Exit code 0, partial JSONL, a missing completion event, or an agent message after a failure is not success.
+A success result requires an explicit turn sequence: `turn.started`, then that turn's agent message, then `turn.completed`. The adapter rejects an agent message outside a turn, a duplicate `turn.completed`, or a new `turn.started` before the previous turn completed. A previous turn's completion event is not enough. Exit code 0, partial JSONL, a missing completion event, or an agent message after a failure is not success.
 
 Cancellation still throws the runtime cancellation reason.
 
@@ -95,14 +95,16 @@ Live Codex JSONL field layout is still unverified. The recovery parser therefore
 
 ## Record capture for 10.5.9
 
-This phase does not persist run records. A later controller can save:
+This phase does not persist run records. The adapter result currently exposes the final text, validated output and session id. It does not return the complete raw JSONL stdout, so an external caller cannot recover the full original response from the step result.
+
+A later 10.5.9 controller will need an explicit capture path for:
 
 - the complete prompt written to stdin
 - the raw JSONL stdout
 - `sessionId` from `thread.started.thread_id`
 - the caller `model`, or the CLI default when `model` is omitted
 
-Timers, checkpoints and restart belong to 10.5.9.
+Timers, checkpoints, restart and full prompt or response persistence belong to 10.5.9.
 
 ## Output limits and cancellation
 

@@ -300,6 +300,48 @@ if (mode === "hang") {
   writeJsonlText(process.env.ORCELL_CODEX_FIXTURE_OUTPUT ?? '{"answer":"ok"}');
 } else if (mode === "schema-mismatch") {
   writeJsonl({ extra: true });
+} else if (mode === "session-mismatch") {
+  writeEvent({ type: "thread.started", thread_id: "other-codex-session" });
+  writeEvent({ type: "turn.started" });
+  writeEvent({
+    type: "item.completed",
+    item: { id: "item_1", type: "agent_message", text: "plain agent text" },
+  });
+  writeEvent({ type: "turn.completed", usage: { input_tokens: 1, output_tokens: 1 } });
+} else if (mode === "message-outside-turn") {
+  writeEvent({ type: "thread.started", thread_id: "codex-fixture-session" });
+  writeEvent({
+    type: "item.completed",
+    item: { id: "item_0", type: "agent_message", text: "outside turn" },
+  });
+  writeEvent({ type: "turn.started" });
+  writeEvent({
+    type: "item.completed",
+    item: { id: "item_1", type: "agent_message", text: "plain agent text" },
+  });
+  writeEvent({ type: "turn.completed", usage: { input_tokens: 1, output_tokens: 1 } });
+} else if (mode === "duplicate-turn-completed") {
+  writeEvent({ type: "thread.started", thread_id: "codex-fixture-session" });
+  writeEvent({ type: "turn.started" });
+  writeEvent({
+    type: "item.completed",
+    item: { id: "item_1", type: "agent_message", text: "plain agent text" },
+  });
+  writeEvent({ type: "turn.completed", usage: { input_tokens: 1, output_tokens: 1 } });
+  writeEvent({ type: "turn.completed", usage: { input_tokens: 1, output_tokens: 1 } });
+} else if (mode === "unfinished-then-next-turn") {
+  writeEvent({ type: "thread.started", thread_id: "codex-fixture-session" });
+  writeEvent({ type: "turn.started" });
+  writeEvent({
+    type: "item.completed",
+    item: { id: "item_1", type: "agent_message", text: "first turn" },
+  });
+  writeEvent({ type: "turn.started" });
+  writeEvent({
+    type: "item.completed",
+    item: { id: "item_2", type: "agent_message", text: "plain agent text" },
+  });
+  writeEvent({ type: "turn.completed", usage: { input_tokens: 1, output_tokens: 1 } });
 } else if (stdin.includes("Role: reviewer")) {
   writeJsonl(successReview(stdin, "PASS"));
 } else if (stdin.includes("Role: planner")) {
