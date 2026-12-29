@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -19,6 +19,9 @@ const gitApi = await import(
 );
 const stateApi = await import(
   pathToFileURL(join(process.cwd(), "development/lib/run-state.mjs")).href
+);
+const planApi = await import(
+  pathToFileURL(join(process.cwd(), "development/lib/plan.mjs")).href
 );
 
 const stepPaths = {
@@ -239,6 +242,35 @@ async function lastLaunch(fixtureDirectory) {
   );
 }
 
+async function initializeFixtureRun(repo) {
+  const plan = await planApi.loadPlan(repo.planPath);
+  const initialized = await stateApi.initializeRun({
+    stateRoot: repo.stateRoot,
+    planId: plan.plan.planId,
+    runId: repo.runId,
+    planHash: plan.hash,
+    plan: plan.plan,
+    workspace: repo.canonicalRoot,
+    branch: "main",
+  });
+  assert.equal(initialized.ok, true);
+  repo.planHash = plan.hash;
+  return initialized.state;
+}
+
+function runRef(repo) {
+  return {
+    stateRoot: repo.stateRoot,
+    planId: "fixture-plan",
+    runId: repo.runId,
+    planHash: repo.planHash,
+  };
+}
+
+function runDirectory(repo) {
+  return stateApi.runStateDirectory(repo.stateRoot, "fixture-plan", repo.runId);
+}
+
 async function commitCandidate(repo, ops, extras = {}) {
   const staged = await ops.runGitOperation(
     baseRequest(repo, {
@@ -271,6 +303,7 @@ async function commitCandidate(repo, ops, extras = {}) {
 test("implement succeeds, verification fails, fix repairs, verification passes", async () => {
   await withRepo(async (repo) => {
     await withRuntime(async ({ fixtureDirectory, ops }) => {
+      await initializeFixtureRun(repo);
       const implemented = await ops.runImplement(baseRequest(repo));
       assert.equal(implemented.ok, true);
       assert.equal(git(repo.root, ["rev-parse", "HEAD"]), repo.baseSha);
@@ -314,6 +347,7 @@ test("implement succeeds, verification fails, fix repairs, verification passes",
 test("review changes requested, fix repairs, review passes", async () => {
   await withRepo(async (repo) => {
     await withRuntime(async ({ fixtureDirectory, ops }) => {
+      await initializeFixtureRun(repo);
       process.env.ORCELL_CODEX_FIXTURE_MODE = "implement-pass-tests";
       const implemented = await ops.runImplement(baseRequest(repo));
       assert.equal(implemented.ok, true);
@@ -447,6 +481,7 @@ test("isolates and resumes planner, implementer and reviewer sessions", async ()
 test("rejects illegal reviewer output and blocks SHA or workspace changes", async () => {
   await withRepo(async (repo) => {
     await withRuntime(async ({ ops }) => {
+      await initializeFixtureRun(repo);
       process.env.ORCELL_CODEX_FIXTURE_MODE = "implement-pass-tests";
       assert.equal((await ops.runImplement(baseRequest(repo))).ok, true);
       assert.equal(
@@ -505,6 +540,7 @@ test("rejects illegal reviewer output and blocks SHA or workspace changes", asyn
 test("does not relaunch after budget exhaustion or interrupted implement", async () => {
   await withRepo(async (repo) => {
     await withRuntime(async ({ fixtureDirectory, ops }) => {
+      await initializeFixtureRun(repo);
       process.env.ORCELL_CODEX_FIXTURE_MODE = "implement-pass-tests";
       const first = await ops.runImplement(
         baseRequest(repo, { budget: { limit: 1, remaining: 1, maxAttempts: 2 } }),
@@ -539,6 +575,7 @@ test("does not relaunch after budget exhaustion or interrupted implement", async
 
   await withRepo(async (repo) => {
     await withRuntime(async ({ fixtureDirectory, ops }) => {
+      await initializeFixtureRun(repo);
       process.env.ORCELL_CODEX_FIXTURE_MODE = "hang";
       const controller = new AbortController();
       const running = ops.runImplement(baseRequest(repo), controller.signal);
@@ -573,11 +610,325 @@ test("does not relaunch after budget exhaustion or interrupted implement", async
 test("rejects illegal implementer output", async () => {
   await withRepo(async (repo) => {
     await withRuntime(async ({ fixtureDirectory, ops }) => {
+      await initializeFixtureRun(repo);
       process.env.ORCELL_CODEX_FIXTURE_MODE = "implement-illegal";
       const illegal = await ops.runImplement(baseRequest(repo));
       assert.equal(illegal.ok, false);
       assert.equal(illegal.reason, "invalid_structured_output");
       assert.equal(await launchCount(fixtureDirectory), 1);
+    });
+  });
+});
+
+test("does not initialize a missing run or continue past a pending decision", async () => {
+  await withRepo(async (repo) => {
+    await withRuntime(async ({ fixtureDirectory, ops }) => {
+      const missing = await ops.runImplement(baseRequest(repo));
+      assert.equal(missing.ok, false);
+      assert.equal(missing.reason, "missing");
+      assert.equal(await launchCount(fixtureDirectory), 0);
+
+      await initializeFixtureRun(repo);
+      const marked = await stateApi.updateRun({
+        ...runRef(repo),
+        patch: { pendingDecision: { decisionId: "decision-1", logRef: null } },
+      });
+      assert.equal(marked.ok, true);
+      const blocked = await ops.runImplement(baseRequest(repo));
+      assert.equal(blocked.ok, false);
+      assert.equal(blocked.reason, "pending_decision");
+      assert.equal(await launchCount(fixtureDirectory), 0);
+    });
+  });
+});
+
+test("recovers a completed implement from audit when the result cache is missing or damaged", async () => {
+  await withRepo(async (repo) => {
+    await withRuntime(async ({ fixtureDirectory, ops }) => {
+      await initializeFixtureRun(repo);
+      process.env.ORCELL_CODEX_FIXTURE_MODE = "implement-pass-tests";
+      const implemented = await ops.runImplement(baseRequest(repo));
+      assert.equal(implemented.ok, true);
+      assert.equal(await launchCount(fixtureDirectory), 1);
+
+      await unlink(join(runDirectory(repo), "implement-result.json"));
+      const missing = await ops.runImplement(baseRequest(repo));
+      assert.equal(missing.ok, true);
+      assert.equal(missing.reused, true);
+      assert.equal(await launchCount(fixtureDirectory), 1);
+
+      await writeFile(join(runDirectory(repo), "implement-result.json"), "{");
+      const damaged = await ops.runImplement(baseRequest(repo));
+      assert.equal(damaged.ok, true);
+      assert.equal(damaged.reused, true);
+      assert.equal(await launchCount(fixtureDirectory), 1);
+
+      await writeFile(
+        join(runDirectory(repo), "implement-result.json"),
+        `${JSON.stringify({ ok: true, actionId: "forged", summary: "forged" }, null, 2)}\n`,
+      );
+      const forged = await ops.runImplement(baseRequest(repo));
+      assert.equal(forged.ok, true);
+      assert.equal(forged.reused, true);
+      assert.equal(forged.summary, "Implemented the assigned change.");
+      assert.equal(await launchCount(fixtureDirectory), 1);
+    });
+  });
+});
+
+test("does not reuse verification for different commands or a changed fingerprint", async () => {
+  await withRepo(async (repo) => {
+    await withRuntime(async ({ ops }) => {
+      await initializeFixtureRun(repo);
+      process.env.ORCELL_CODEX_FIXTURE_MODE = "implement-pass-tests";
+      assert.equal((await ops.runImplement(baseRequest(repo))).ok, true);
+      const first = await ops.runVerify(
+        baseRequest(repo, {
+          commands: [{ executable: process.execPath, args: [verifyWork] }],
+        }),
+      );
+      assert.equal(first.ok, true);
+      const reused = await ops.runVerify(
+        baseRequest(repo, {
+          commands: [{ executable: process.execPath, args: [verifyWork] }],
+        }),
+      );
+      assert.equal(reused.reused, true);
+
+      const other = await ops.runVerify(
+        baseRequest(repo, {
+          commands: [
+            { executable: process.execPath, args: [verifyWork] },
+            { executable: process.execPath, args: ["-e", "process.exit(0)"] },
+          ],
+        }),
+      );
+      assert.equal(other.ok, true);
+      assert.equal(other.reused, false);
+
+      await writeFile(join(repo.root, "work.txt"), "changed\n");
+      const changed = await ops.runVerify(
+        baseRequest(repo, {
+          commands: [{ executable: process.execPath, args: [verifyWork] }],
+        }),
+      );
+      assert.equal(changed.ok, false);
+      assert.equal(changed.reused === true, false);
+    });
+  });
+});
+
+test("binds fix to the verification or review that actually failed", async () => {
+  await withRepo(async (repo) => {
+    await withRuntime(async ({ fixtureDirectory, ops }) => {
+      await initializeFixtureRun(repo);
+      const implemented = await ops.runImplement(baseRequest(repo));
+      assert.equal(implemented.ok, true);
+      const failed = await ops.runVerify(
+        baseRequest(repo, {
+          commands: [{ executable: process.execPath, args: [verifyWork] }],
+        }),
+      );
+      assert.equal(failed.ok, false);
+
+      await writeFile(
+        join(runDirectory(repo), "verify-result.json"),
+        `${JSON.stringify({ ok: false, summary: { excerpt: "stale" } }, null, 2)}\n`,
+      );
+      process.env.ORCELL_CODEX_FIXTURE_MODE = "implement-success";
+      const mismatched = await ops.runFix(baseRequest(repo, { source: "review" }));
+      assert.equal(mismatched.ok, false);
+      assert.equal(mismatched.reason, "failure_mismatch");
+
+      const fixed = await ops.runFix(baseRequest(repo, { source: "verification" }));
+      assert.equal(fixed.ok, true);
+      const launch = await lastLaunch(fixtureDirectory);
+      assert.equal(launch.stdin.includes("expected pass, got fail"), true);
+      assert.equal(launch.stdin.includes("stale"), false);
+    });
+  });
+});
+
+test("review uses the confirmed candidate and successful verification evidence", async () => {
+  await withRepo(async (repo) => {
+    await withRuntime(async ({ fixtureDirectory, ops }) => {
+      await initializeFixtureRun(repo);
+      process.env.ORCELL_CODEX_FIXTURE_MODE = "implement-pass-tests";
+      assert.equal((await ops.runImplement(baseRequest(repo))).ok, true);
+      assert.equal(
+        (
+          await ops.runVerify(
+            baseRequest(repo, {
+              commands: [{ executable: process.execPath, args: [verifyWork] }],
+            }),
+          )
+        ).ok,
+        true,
+      );
+      const candidateSha = await commitCandidate(repo, ops);
+      const launches = await launchCount(fixtureDirectory);
+
+      const replaced = await ops.runReview(
+        baseRequest(repo, {
+          candidateSha: repo.baseSha,
+          baseSha: repo.baseSha,
+        }),
+      );
+      assert.equal(replaced.ok, false);
+      assert.equal(replaced.reason, "candidate_mismatch");
+      assert.equal(await launchCount(fixtureDirectory), launches);
+
+      const cleared = await stateApi.updateRun({
+        ...runRef(repo),
+        patch: { testEvidence: null },
+      });
+      assert.equal(cleared.ok, true);
+      process.env.ORCELL_CODEX_FIXTURE_MODE = "review-pass";
+      const unverified = await ops.runReview(
+        baseRequest(repo, { candidateSha, baseSha: repo.baseSha }),
+      );
+      assert.equal(unverified.ok, false);
+      assert.equal(unverified.reason, "verification_required");
+      assert.equal(await launchCount(fixtureDirectory), launches);
+    });
+  });
+});
+
+test("git reuse rejects a different kind, failed outcome, or missing authorization", async () => {
+  await withRepo(async (repo) => {
+    await withRuntime(async ({ ops }) => {
+      await initializeFixtureRun(repo);
+      process.env.ORCELL_CODEX_FIXTURE_MODE = "implement-pass-tests";
+      assert.equal((await ops.runImplement(baseRequest(repo))).ok, true);
+      const staged = await ops.runGitOperation(
+        baseRequest(repo, {
+          kind: "git_stage",
+          actionId: "git_stage-1",
+          files: ["work.txt"],
+          authorization: authorization(repo),
+          expectedHead: repo.baseSha,
+        }),
+      );
+      assert.equal(staged.ok, true);
+
+      const wrongKind = await ops.runGitOperation(
+        baseRequest(repo, {
+          kind: "git_commit",
+          actionId: "git_stage-1",
+          message: "candidate",
+          authorization: authorization(repo),
+          expectedHead: repo.baseSha,
+        }),
+      );
+      assert.equal(wrongKind.ok, false);
+      assert.equal(wrongKind.reason, "action_mismatch");
+
+      const unauthorized = await ops.runGitOperation(
+        baseRequest(repo, {
+          kind: "git_stage",
+          actionId: "git_stage-1",
+          files: ["work.txt"],
+          authorization: { ...authorization(repo), granted: false },
+          expectedHead: repo.baseSha,
+        }),
+      );
+      assert.equal(unauthorized.ok, false);
+      assert.equal(unauthorized.reason, "unauthorized");
+
+      const intent = await stateApi.saveIntent({
+        ...runRef(repo),
+        intent: { actionId: "git_commit-failed", kind: "git_commit" },
+      });
+      assert.equal(intent.ok, true);
+      const failed = await stateApi.saveOutcome({
+        ...runRef(repo),
+        outcome: {
+          actionId: "git_commit-failed",
+          kind: "git_commit",
+          result: "failed",
+        },
+      });
+      assert.equal(failed.ok, true);
+      const reusedFailed = await ops.runGitOperation(
+        baseRequest(repo, {
+          kind: "git_commit",
+          actionId: "git_commit-failed",
+          message: "candidate",
+          authorization: authorization(repo),
+          expectedHead: repo.baseSha,
+        }),
+      );
+      assert.equal(reusedFailed.ok, false);
+      assert.equal(reusedFailed.reason, "failed");
+    });
+  });
+});
+
+test("rejects an unconfirmed caller session and does not retry unknown failure", async () => {
+  await withRepo(async (repo) => {
+    await withRuntime(async ({ fixtureDirectory, ops }) => {
+      await initializeFixtureRun(repo);
+      const unconfirmed = await ops.runImplement(
+        baseRequest(repo, { sessionId: "codex-implementer-session" }),
+      );
+      assert.equal(unconfirmed.ok, false);
+      assert.equal(unconfirmed.reason, "session_unconfirmed");
+      assert.equal(await launchCount(fixtureDirectory), 0);
+
+      process.env.ORCELL_CODEX_FIXTURE_MODE = "unknown";
+      const failed = await ops.runImplement(baseRequest(repo));
+      assert.equal(failed.ok, false);
+      assert.equal(await launchCount(fixtureDirectory), 1);
+
+      const retried = await ops.runImplement(baseRequest(repo));
+      assert.equal(retried.ok, false);
+      assert.equal(await launchCount(fixtureDirectory), 1);
+
+      const forced = await ops.runImplement(baseRequest(repo, { retry: true }));
+      assert.equal(forced.ok, false);
+      assert.equal(
+        forced.reason === "unknown_failure" || forced.reason === "blocked",
+        true,
+      );
+      assert.equal(await launchCount(fixtureDirectory), 1);
+    });
+  });
+});
+
+test("does not return success when the checkpoint update fails", async () => {
+  await withRepo(async (repo) => {
+    await withRuntime(async ({ ops }) => {
+      await initializeFixtureRun(repo);
+      process.env.ORCELL_CODEX_FIXTURE_MODE = "implement-pass-tests";
+      stateApi.setRunStatePersistForTest({
+        writeFile: (handle, contents) => {
+          if (contents.includes('"currentStage": "implemented"')) {
+            throw new Error("checkpoint-failed");
+          }
+          return handle.writeFile(contents, "utf8");
+        },
+        rename,
+      });
+      try {
+        const implemented = await ops.runImplement(baseRequest(repo));
+        assert.equal(implemented.ok, false);
+        assert.equal(implemented.reason, "persist_failed");
+      } finally {
+        stateApi.setRunStatePersistForTest(null);
+      }
+    });
+  });
+});
+
+test("blocks operations when workspace identity no longer matches the run", async () => {
+  await withRepo(async (repo) => {
+    await withRuntime(async ({ fixtureDirectory, ops }) => {
+      await initializeFixtureRun(repo);
+      git(repo.root, ["checkout", "-b", "other"]);
+      const mismatched = await ops.runImplement(baseRequest(repo));
+      assert.equal(mismatched.ok, false);
+      assert.equal(mismatched.reason, "identity_mismatch");
+      assert.equal(await launchCount(fixtureDirectory), 0);
     });
   });
 });

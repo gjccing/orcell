@@ -5,7 +5,7 @@ import { getSignal } from "orcell/runtime";
 import cursorAdapter from "../steps/cursor.mjs";
 import codexAdapter from "../steps/codex.mjs";
 import { verifyAuditReference } from "./audit.mjs";
-import { inspectGit } from "./git-workspace.mjs";
+import { authorizeGitWrite, inspectGit, readGitEvidence } from "./git-workspace.mjs";
 import { readReviewDiff } from "./git-review.mjs";
 import { runAuthorizedGitWrite } from "./git-write.mjs";
 import {
@@ -27,7 +27,6 @@ import {
   reviewerSchema,
 } from "./roles.mjs";
 import {
-  initializeRun,
   loadRun,
   resolveSafeRunFile,
   saveIntent,
@@ -35,7 +34,7 @@ import {
   updateRun,
 } from "./run-state.mjs";
 import { acquireWorkspaceLock, readWorkspaceLock } from "./workspace-lock.mjs";
-import { currentClock, waitForRecovery } from "./recovery.mjs";
+import { currentClock, decideRecovery, waitForRecovery } from "./recovery.mjs";
 import { runVerification } from "./verify.mjs";
 
 const PROVIDERS = new Set(["cursor", "codex"]);
@@ -167,31 +166,38 @@ async function runHeldOperation(request, signal, operation, execute) {
       runId: checked.runId,
       planHash: plan.hash,
     };
-    let loaded = await loadRun(stateRef);
-    if (!loaded.ok && loaded.reason === "missing") {
-      const initialized = await initializeRun({
-        ...stateRef,
-        plan: plan.plan,
-        workspace: inspection.canonicalRoot,
-        branch: inspection.branch,
-      });
-      if (!initialized.ok) {
-        return initialized;
-      }
-      loaded = initialized;
-    } else if (!loaded.ok) {
+    const loaded = await loadRun(stateRef);
+    if (!loaded.ok) {
       return loaded;
     }
-    if (loaded.state.planHash !== plan.hash) {
-      return { ok: false, reason: "plan_changed", state: loaded.state };
+    const admitted = await admitOperation(
+      {
+        ...checked,
+        plan,
+        inspection,
+        state: stateRef,
+        lockOwnerToken: lock.ownerToken,
+      },
+      loaded.state,
+    );
+    if (!admitted.ok) {
+      return admitted;
     }
-    const funded = await ensureAuthorizedBudget(stateRef, loaded.state, checked.budget);
+    let current = admitted;
+    const funded = await ensureAuthorizedBudget(stateRef, current.state, checked.budget);
     if (!funded.ok) {
       return funded;
     }
-    loaded = funded;
-    if (loaded.state.status === "completed") {
-      return { ok: false, reason: "completed_run", state: loaded.state };
+    current = funded;
+    if (current.state.status === "completed") {
+      return { ok: false, reason: "completed_run", state: current.state };
+    }
+    if (current.state.pendingDecision !== null) {
+      return {
+        ok: false,
+        reason: "pending_decision",
+        state: current.state,
+      };
     }
     if (loaded.unfinishedIntent) {
       if (operation === "git") {
@@ -203,18 +209,18 @@ async function runHeldOperation(request, signal, operation, execute) {
             state: stateRef,
             lockOwnerToken: lock.ownerToken,
           },
-          loaded.state,
+          current.state,
           signal,
         );
       }
       return {
         ok: false,
         reason: "unfinished_intent",
-        state: loaded.state,
+        state: current.state,
         unfinishedIntent: true,
       };
     }
-    if (loaded.state.baseSha === null) {
+    if (current.state.baseSha === null) {
       const marked = await updateRun({
         ...stateRef,
         patch: { baseSha: inspection.headSha },
@@ -222,9 +228,9 @@ async function runHeldOperation(request, signal, operation, execute) {
       if (!marked.ok) {
         return marked;
       }
-      loaded = marked;
+      current = marked;
     }
-    if (needsRecovery(loaded.state, checked)) {
+    if (needsRecovery(current.state, checked)) {
       const recovered = await recoverBeforeContinue(
         {
           ...checked,
@@ -232,7 +238,7 @@ async function runHeldOperation(request, signal, operation, execute) {
           state: stateRef,
           lockOwnerToken: lock.ownerToken,
         },
-        loaded.state,
+        current.state,
         signal,
       );
       if (!recovered.ok && recovered.reason !== "budget_exhausted") {
@@ -244,10 +250,11 @@ async function runHeldOperation(request, signal, operation, execute) {
               : recovered.reason,
         };
       }
-      loaded = await loadRun(stateRef);
-      if (!loaded.ok) {
-        return loaded;
+      const reloaded = await loadRun(stateRef);
+      if (!reloaded.ok) {
+        return reloaded;
       }
+      current = reloaded;
     }
     return await execute(
       {
@@ -257,7 +264,7 @@ async function runHeldOperation(request, signal, operation, execute) {
         state: stateRef,
         lockOwnerToken: lock.ownerToken,
       },
-      loaded.state,
+      current.state,
       signal,
     );
   } finally {
@@ -267,8 +274,40 @@ async function runHeldOperation(request, signal, operation, execute) {
   }
 }
 
+async function admitOperation(request, state) {
+  if (state.runId !== request.runId || state.planId !== request.plan.plan.planId) {
+    return { ok: false, reason: "identity_mismatch", state };
+  }
+  if (state.planHash !== request.plan.hash) {
+    return { ok: false, reason: "plan_changed", state };
+  }
+  if (
+    state.workspace !== request.inspection.canonicalRoot ||
+    state.branch !== request.inspection.branch
+  ) {
+    return { ok: false, reason: "identity_mismatch", state };
+  }
+  const lock = await readWorkspaceLock({ cwd: request.cwd });
+  if (
+    !lock.ok ||
+    lock.lock.ownerToken !== request.lockOwnerToken ||
+    lock.lock.planId !== state.planId ||
+    lock.lock.runId !== state.runId ||
+    lock.lock.workspace !== request.inspection.canonicalRoot
+  ) {
+    return { ok: false, reason: "lock_required", state };
+  }
+  return { ok: true, state };
+}
+
 async function executeImplement(request, state, signal) {
-  const reused = await reuseCompleted(request, state, "implement-result.json", signal);
+  const reused = await restoreAgentOperation(request, state, signal, {
+    fileName: "implement-result.json",
+    actionPrefix: "implement",
+    kind: "implement",
+    role: "implementer",
+    reuseOnChange: "block",
+  });
   if (reused !== null) {
     return reused;
   }
@@ -281,11 +320,18 @@ async function executeImplement(request, state, signal) {
     prompt: request.prompt,
     resultFile: "implement-result.json",
     actionPrefix: "implement",
+    kind: "implement",
   });
 }
 
 async function executeFix(request, state, signal) {
-  const reused = await reuseCompleted(request, state, "fix-result.json", signal);
+  const reused = await restoreAgentOperation(request, state, signal, {
+    fileName: "fix-result.json",
+    actionPrefix: "fix",
+    kind: "fix",
+    role: "implementer",
+    reuseOnChange: "rerun",
+  });
   if (reused !== null) {
     return reused;
   }
@@ -309,11 +355,12 @@ async function executeFix(request, state, signal) {
     prompt,
     resultFile: "fix-result.json",
     actionPrefix: "fix",
+    kind: "fix",
   });
 }
 
 async function executeVerify(request, state, signal) {
-  const reused = await reuseCompleted(request, state, "verify-result.json", signal);
+  const reused = await restoreVerifyOperation(request, state, signal);
   if (reused !== null) {
     return reused;
   }
@@ -334,6 +381,7 @@ async function executeVerify(request, state, signal) {
     operation: "verify",
     headSha: request.inspection.headSha,
     fingerprint: request.inspection.contentFingerprint,
+    commands: normalizeCommands(request.commands),
   });
   if (!intentEvidence.ok) {
     return intentEvidence;
@@ -372,16 +420,20 @@ async function executeVerify(request, state, signal) {
     throw error;
   }
 
+  const after = await inspectGit({ cwd: request.cwd }, signal);
   const summary = verified.ok
     ? null
     : await summarizeVerificationFailure(verified.results);
   const evidence = {
     kind: "verification_outcome",
     actionId,
+    phase: staged.state.currentPhase,
+    operation: "verify",
     ok: verified.ok === true,
     reason: verified.ok ? null : verified.reason,
     headSha: request.inspection.headSha,
     fingerprint: request.inspection.contentFingerprint,
+    commands: normalizeCommands(request.commands),
     results: verified.results ?? [],
     summary,
     evidence: verified.evidence ?? null,
@@ -403,7 +455,7 @@ async function executeVerify(request, state, signal) {
       result: verified.ok ? "completed" : "failed",
       logRef: written.path,
       hash: written.hash,
-      status: verified.ok ? "running" : "running",
+      status: "running",
       failureReason: verified.ok ? null : verified.reason ?? "check_failed",
     },
   });
@@ -411,7 +463,7 @@ async function executeVerify(request, state, signal) {
     return outcome;
   }
   if (verified.ok && verified.evidence !== null) {
-    await updateRun({
+    const marked = await updateRun({
       ...request.state,
       patch: {
         currentStage: "verified",
@@ -423,17 +475,25 @@ async function executeVerify(request, state, signal) {
         },
       },
     });
+    if (!marked.ok) {
+      return marked;
+    }
   }
   const saved = await saveOperationResult(request.state, "verify-result.json", {
     actionId,
+    phase: staged.state.currentPhase,
+    kind: "verify",
+    outcome: verified.ok ? "completed" : "failed",
+    evidenceHash: written.hash,
     ok: verified.ok === true,
     reason: verified.ok ? null : verified.reason,
     summary,
     evidence: verified.evidence ?? null,
+    commands: normalizeCommands(request.commands),
     hash: written.hash,
     path: written.path,
     headSha: request.inspection.headSha,
-    fingerprint: (await inspectGit({ cwd: request.cwd }, signal)).contentFingerprint,
+    fingerprint: after.contentFingerprint,
   });
   if (!saved.ok) {
     return saved;
@@ -458,18 +518,21 @@ async function executeVerify(request, state, signal) {
 }
 
 async function executeReview(request, state, signal) {
-  const reused = await reuseCompleted(request, state, "review-result.json", signal);
+  const confirmed = confirmReviewTargets(request, state);
+  if (!confirmed.ok) {
+    return confirmed;
+  }
+  const reused = await restoreReviewOperation(request, state, signal, confirmed);
   if (reused !== null) {
     return reused;
   }
-  const candidateSha = request.candidateSha ?? state.candidateSha;
-  const baseSha = request.baseSha ?? state.baseSha;
-  if (typeof candidateSha !== "string" || typeof baseSha !== "string") {
-    return { ok: false, reason: "candidate_required", state };
+  const evidence = await requireSuccessfulVerification(request, state, confirmed, signal);
+  if (!evidence.ok) {
+    return evidence;
   }
-  const blocked = await assertReviewIdentity(request, candidateSha, signal);
-  if (!blocked.ok) {
-    return { ...blocked, state };
+  const before = await assertReviewIdentity(request, confirmed, signal);
+  if (!before.ok) {
+    return { ...before, state };
   }
 
   const preparedRole = await prepareReviewer(
@@ -477,8 +540,8 @@ async function executeReview(request, state, signal) {
       phase: state.currentPhase,
       prompt: request.prompt ?? "Review the supplied candidate.",
       cwd: request.cwd,
-      baseSha,
-      candidateSha,
+      baseSha: confirmed.baseSha,
+      candidateSha: confirmed.candidateSha,
     },
     signal,
   );
@@ -510,15 +573,21 @@ async function executeReview(request, state, signal) {
     },
     signal,
   );
-  if (after.headSha !== candidateSha || after.clean !== true) {
+  if (
+    after.canonicalRoot !== request.inspection.canonicalRoot ||
+    after.branch !== request.inspection.branch
+  ) {
+    return { ok: false, reason: "identity_mismatch", state: invoked.state };
+  }
+  if (after.headSha !== confirmed.candidateSha || after.clean !== true) {
     return {
       ok: false,
-      reason: after.headSha !== candidateSha ? "candidate_mismatch" : "workspace_changed",
+      reason: after.headSha !== confirmed.candidateSha ? "candidate_mismatch" : "workspace_changed",
       state: invoked.state,
     };
   }
   const diff = await readReviewDiff(
-    { cwd: request.cwd, baseSha, candidateSha },
+    { cwd: request.cwd, baseSha: confirmed.baseSha, candidateSha: confirmed.candidateSha },
     signal,
   );
   if (!diff.ok) {
@@ -530,17 +599,42 @@ async function executeReview(request, state, signal) {
   }
 
   const verdict = invoked.output.verdict;
+  const written = await persistNamedEvidence(request.state, `review-${invoked.actionId}.json`, {
+    kind: "review_outcome",
+    actionId: invoked.actionId,
+    phase: state.currentPhase,
+    operation: "review",
+    verdict,
+    findings: invoked.output.findings,
+    fixPrompt: invoked.output.fixPrompt,
+    reason: invoked.output.reason,
+    baseSha: confirmed.baseSha,
+    candidateSha: confirmed.candidateSha,
+    verificationHash: evidence.hash,
+    auditPath: invoked.auditRef.path,
+    auditHash: invoked.auditRef.hash,
+    headSha: after.headSha,
+    fingerprint: after.contentFingerprint,
+  });
+  if (!written.ok) {
+    return written;
+  }
   const saved = await saveOperationResult(request.state, "review-result.json", {
     actionId: invoked.actionId,
+    phase: state.currentPhase,
+    kind: "review",
+    outcome: "completed",
+    evidenceHash: written.hash,
     ok: true,
     verdict,
     findings: invoked.output.findings,
     fixPrompt: invoked.output.fixPrompt,
     reason: invoked.output.reason,
-    baseSha,
-    candidateSha,
+    baseSha: confirmed.baseSha,
+    candidateSha: confirmed.candidateSha,
     auditPath: invoked.auditRef.path,
     auditHash: invoked.auditRef.hash,
+    path: written.path,
     headSha: after.headSha,
     fingerprint: after.contentFingerprint,
   });
@@ -552,11 +646,14 @@ async function executeReview(request, state, signal) {
     patch: {
       currentStage: "reviewed",
       reviewVerdict: verdict,
-      candidateSha,
+      candidateSha: confirmed.candidateSha,
       status: verdict === "BLOCKED" ? "blocked" : "running",
       failureReason: verdict === "BLOCKED" ? invoked.output.reason : null,
     },
   });
+  if (!updated.ok) {
+    return updated;
+  }
   return {
     ok: verdict === "PASS",
     verdict,
@@ -564,7 +661,7 @@ async function executeReview(request, state, signal) {
     fixPrompt: invoked.output.fixPrompt,
     reason: invoked.output.reason,
     reused: false,
-    state: updated.ok ? updated.state : invoked.state,
+    state: updated.state,
   };
 }
 
@@ -584,13 +681,9 @@ async function executeGit(request, state, signal) {
     return reconciled;
   }
   const actionId = request.actionId ?? nextActionId(state, request.kind);
-  if (completedAction(state, actionId)) {
-    return {
-      ok: true,
-      reused: true,
-      candidateSha: state.candidateSha,
-      state,
-    };
+  const existing = outcomeForAction(state, actionId);
+  if (existing !== null) {
+    return reuseGitOperation(request, state, existing, signal);
   }
   const written = await runAuthorizedGitWrite(
     {
@@ -601,6 +694,62 @@ async function executeGit(request, state, signal) {
     signal,
   );
   return written;
+}
+
+async function reuseGitOperation(request, state, existing, signal) {
+  if (existing.kind !== request.kind) {
+    return { ok: false, reason: "action_mismatch", state };
+  }
+  if (existing.outcome?.result !== "completed") {
+    return {
+      ok: false,
+      reason: existing.outcome?.result ?? "failed",
+      reused: true,
+      state,
+    };
+  }
+  const authorized = await authorizeGitWrite(
+    {
+      ...gitWriteRequest(request, state),
+      actionId: existing.actionId,
+      kind: request.kind,
+      planId: state.planId,
+      runId: state.runId,
+    },
+    gitOperationName(request.kind),
+    signal,
+  );
+  if (!authorized.ok) {
+    return { ...authorized, state };
+  }
+  const inspection = await inspectGit(
+    {
+      cwd: request.cwd,
+      remote: request.remote,
+      remoteBranch: request.remoteBranch,
+    },
+    signal,
+  );
+  if (
+    (request.kind === "git_commit" || request.kind === "git_push") &&
+    typeof state.candidateSha === "string" &&
+    inspection.headSha !== state.candidateSha
+  ) {
+    return { ok: false, reason: "candidate_mismatch", state };
+  }
+  if (
+    typeof request.candidateSha === "string" &&
+    typeof state.candidateSha === "string" &&
+    request.candidateSha !== state.candidateSha
+  ) {
+    return { ok: false, reason: "candidate_mismatch", state };
+  }
+  return {
+    ok: true,
+    reused: true,
+    candidateSha: state.candidateSha,
+    state,
+  };
 }
 
 async function invokeImplementer(request, state, signal, invocation) {
@@ -650,16 +799,44 @@ async function invokeImplementer(request, state, signal, invocation) {
       state: invoked.state,
     };
   }
+  const written = await persistNamedEvidence(
+    request.state,
+    `${invocation.kind}-${invoked.actionId}.json`,
+    {
+      kind: `${invocation.kind}_outcome`,
+      actionId: invoked.actionId,
+      phase: state.currentPhase,
+      operation: invocation.kind,
+      status: invoked.output.status,
+      summary: invoked.output.summary,
+      sessionId: invoked.sessionId,
+      provider: request.provider,
+      model: invoked.model ?? request.model ?? null,
+      auditPath: invoked.auditRef.path,
+      auditHash: invoked.auditRef.hash,
+      headSha: after.headSha,
+      fingerprint: after.contentFingerprint,
+    },
+  );
+  if (!written.ok) {
+    return written;
+  }
   const saved = await saveOperationResult(request.state, invocation.resultFile, {
     actionId: invoked.actionId,
+    phase: state.currentPhase,
+    kind: invocation.kind,
+    outcome: "completed",
+    evidenceHash: invoked.auditRef.hash,
     ok: true,
     status: invoked.output.status,
     summary: invoked.output.summary,
     sessionId: invoked.sessionId,
     provider: request.provider,
-    model: request.model ?? null,
+    model: invoked.model ?? request.model ?? null,
     auditPath: invoked.auditRef.path,
     auditHash: invoked.auditRef.hash,
+    path: written.path,
+    operationHash: written.hash,
     headSha: after.headSha,
     fingerprint: after.contentFingerprint,
   });
@@ -674,18 +851,25 @@ async function invokeImplementer(request, state, signal, invocation) {
       failureReason: null,
     },
   });
+  if (!updated.ok) {
+    return updated;
+  }
   return {
     ok: true,
     reused: false,
     summary: invoked.output.summary,
     sessionId: invoked.sessionId,
-    state: updated.ok ? updated.state : invoked.state,
+    state: updated.state,
   };
 }
 
 async function invokeRole(request, state, signal, invocation) {
   throwIfAborted(signal);
-  const bound = await bindRoleSession(request, state, invocation.role);
+  const policy = await assertRecoveryPolicy(request, state, signal);
+  if (!policy.ok) {
+    return policy;
+  }
+  const bound = await bindRoleSession(request, policy.state, invocation.role);
   if (!bound.ok) {
     return bound;
   }
@@ -705,6 +889,7 @@ async function invokeRole(request, state, signal, invocation) {
     return staged;
   }
   const actionId = nextActionId(staged.state, invocation.actionPrefix);
+  const model = bound.model ?? request.model;
   const prepared = await prepareInvocation(
     {
       cwd: request.cwd,
@@ -727,13 +912,16 @@ async function invokeRole(request, state, signal, invocation) {
   const auditDirectory = await runAuditDirectory(request.state);
   let adapterResult;
   try {
-    adapterResult = await callAdapter(request, {
-      prompt: invocation.prompt,
-      schema: invocation.schema,
-      sessionId: bound.sessionId,
-      auditDirectory,
-      actionId,
-    });
+    adapterResult = await callAdapter(
+      { ...request, model },
+      {
+        prompt: invocation.prompt,
+        schema: invocation.schema,
+        sessionId: bound.sessionId,
+        auditDirectory,
+        actionId,
+      },
+    );
   } catch (error) {
     if (signal.aborted) {
       await pauseRun(request.state, "cancelled", null);
@@ -828,11 +1016,15 @@ async function invokeRole(request, state, signal, invocation) {
     };
   }
 
-  const sessionId = adapterResult.sessionId ?? bound.sessionId ?? null;
+  const sessionId = verified.record.sessionId ?? adapterResult.sessionId ?? bound.sessionId ?? null;
   const stored = await saveRoleSession(request.state, invocation.role, {
+    role: invocation.role,
     provider: request.provider,
-    model: request.model ?? bound.model ?? null,
+    model: verified.record.model ?? model ?? null,
     sessionId,
+    actionId,
+    auditHash: verified.hash,
+    outcome: "completed",
   });
   if (!stored.ok) {
     return stored;
@@ -841,10 +1033,81 @@ async function invokeRole(request, state, signal, invocation) {
     ok: true,
     output: interpreted.output,
     sessionId,
+    model: verified.record.model ?? model ?? null,
     actionId,
     auditRef: adapterResult.auditRef,
     state: completed.state,
   };
+}
+
+async function assertRecoveryPolicy(request, state, signal) {
+  const clock = request.clock ?? currentClock();
+  if (state.resumeAt !== null && Date.parse(state.resumeAt) > clock.now()) {
+    return {
+      ok: false,
+      reason: "resume_wait",
+      resumeAt: state.resumeAt,
+      state,
+    };
+  }
+  const budget = normalizeBudget(state.budget);
+  if (budget.limit !== null && (budget.remaining ?? 0) <= 0) {
+    return { ok: false, reason: "budget_exhausted", state };
+  }
+  if (budget.maxAttempts !== null && state.attempts >= budget.maxAttempts) {
+    return { ok: false, reason: "retry_limit", state };
+  }
+  if (lastAgentInvocationFailed(state)) {
+    const failure = failureFromState(state);
+    if (request.retry !== true && request.recovery !== true) {
+      return {
+        ok: false,
+        reason: state.failureReason ?? failure.kind ?? "unknown_failure",
+        failure,
+        state,
+      };
+    }
+    const decision = decideRecovery({
+      failure,
+      attempt: Math.max(0, state.attempts - 1),
+      maxAttempts: budget.maxAttempts ?? 0,
+      safeToRetry: failure.kind !== "unknown_failure",
+      previousInvocationComplete: true,
+      budgetExhausted: budget.limit !== null && (budget.remaining ?? 0) <= 0,
+      unfinishedIntent: false,
+      now: clock.now(),
+    });
+    if (decision.action === "blocked" || decision.action === "pause") {
+      return {
+        ok: false,
+        reason: decision.reason ?? "blocked",
+        action: decision.action,
+        resumeAt: decision.resumeAt,
+        state,
+      };
+    }
+    const rechecked = await recheckRestart(
+      {
+        cwd: request.cwd,
+        remote: request.remote,
+        remoteBranch: request.remoteBranch,
+        lockOwnerToken: request.lockOwnerToken,
+        state: request.state,
+        clock,
+      },
+      signal,
+    );
+    if (!rechecked.ok) {
+      return {
+        ...rechecked,
+        reason:
+          rechecked.reason === "blocked"
+            ? rechecked.detail ?? "blocked"
+            : rechecked.reason,
+      };
+    }
+  }
+  return { ok: true, state };
 }
 
 async function bindRoleSession(request, state, role) {
@@ -853,6 +1116,22 @@ async function bindRoleSession(request, state, role) {
     return sessions;
   }
   const recorded = sessions.roles[role] ?? null;
+  if (recorded !== null && !confirmedSessionRecord(recorded, role)) {
+    return { ok: false, reason: "session_unconfirmed", state };
+  }
+  for (const other of ROLES) {
+    if (other === role) {
+      continue;
+    }
+    const foreign = sessions.roles[other];
+    if (
+      foreign?.sessionId &&
+      ((request.sessionId !== undefined && request.sessionId === foreign.sessionId) ||
+        (recorded?.sessionId && recorded.sessionId === foreign.sessionId))
+    ) {
+      return { ok: false, reason: "session_mismatch", state };
+    }
+  }
   if (recorded !== null) {
     if (recorded.provider !== request.provider) {
       return { ok: false, reason: "provider_mismatch", state };
@@ -871,29 +1150,18 @@ async function bindRoleSession(request, state, role) {
     ) {
       return { ok: false, reason: "session_mismatch", state };
     }
-  }
-  for (const other of ROLES) {
-    if (other === role) {
-      continue;
-    }
-    const foreign = sessions.roles[other];
-    if (
-      foreign?.sessionId &&
-      request.sessionId !== undefined &&
-      request.sessionId === foreign.sessionId
-    ) {
-      return { ok: false, reason: "session_mismatch", state };
-    }
+  } else if (request.sessionId !== undefined) {
+    return { ok: false, reason: "session_unconfirmed", state };
   }
 
-  const sessionId =
-    request.sessionId ?? recorded?.sessionId ?? undefined;
+  const sessionId = recorded?.sessionId ?? undefined;
+  const model = recorded?.model ?? request.model ?? null;
   if (sessionId !== undefined && sessionId !== null) {
     const resume = verifyResumeIdentity({
       provider: request.provider,
-      sessionProvider: recorded?.provider ?? request.provider,
+      sessionProvider: recorded.provider,
       sessionId,
-      confirmedSessionId: sessionId,
+      confirmedSessionId: recorded.sessionId,
       workspace: state.workspace,
       sessionWorkspace: state.workspace,
     });
@@ -915,36 +1183,81 @@ async function bindRoleSession(request, state, role) {
   return {
     ok: true,
     sessionId: sessionId ?? undefined,
-    model: recorded?.model ?? request.model ?? null,
+    model,
     state: updated.state,
   };
 }
 
-async function reuseCompleted(request, state, fileName, signal) {
-  const saved = await loadOperationResult(request.state, fileName);
-  if (!saved.ok && saved.reason !== "missing") {
-    return saved;
-  }
-  if (!saved.ok) {
+function confirmedSessionRecord(record, role) {
+  return (
+    record !== null &&
+    typeof record === "object" &&
+    record.role === role &&
+    PROVIDERS.has(record.provider) &&
+    (record.model === null || typeof record.model === "string") &&
+    (record.sessionId === null || typeof record.sessionId === "string") &&
+    typeof record.actionId === "string" &&
+    typeof record.auditHash === "string" &&
+    record.outcome === "completed"
+  );
+}
+
+async function restoreAgentOperation(request, state, signal, spec) {
+  const completed = lastOutcomeForPrefix(state, spec.actionPrefix, "completed");
+  if (completed === null) {
     return null;
   }
-  if (saved.result.ok !== true && request.retry !== true) {
-    const inspection = await inspectGit({ cwd: request.cwd }, signal);
-    if (
-      saved.result.headSha === inspection.headSha &&
-      saved.result.fingerprint === inspection.contentFingerprint
-    ) {
-      return {
-        ok: false,
-        reason: saved.result.reason ?? "check_failed",
-        summary: saved.result.summary ?? null,
-        reused: true,
-        state,
-      };
+  const restored = await bindOrRecoverAgentResult(request, state, completed, spec);
+  if (!restored.ok) {
+    return restored;
+  }
+  const inspection = await inspectGit(
+    {
+      cwd: request.cwd,
+      remote: request.remote,
+      remoteBranch: request.remoteBranch,
+    },
+    signal,
+  );
+  if (
+    restored.result.headSha !== inspection.headSha ||
+    restored.result.fingerprint !== inspection.contentFingerprint
+  ) {
+    if (spec.reuseOnChange === "rerun") {
+      return null;
     }
+    return {
+      ok: false,
+      reason:
+        restored.result.headSha !== inspection.headSha
+          ? "candidate_mismatch"
+          : "workspace_changed",
+      state,
+    };
+  }
+  return {
+    ok: true,
+    reused: true,
+    summary: restored.result.summary ?? null,
+    sessionId: restored.result.sessionId ?? null,
+    state,
+  };
+}
+
+async function restoreReviewOperation(request, state, signal, confirmed) {
+  const completed = lastOutcomeForPrefix(state, "review", "completed");
+  if (completed === null) {
     return null;
   }
-  if (saved.result.ok !== true) {
+  const prior = await loadNamedEvidence(request.state, `review-${completed.actionId}.json`);
+  if (prior.ok && prior.record.candidateSha !== confirmed.candidateSha) {
+    return null;
+  }
+  const restored = await bindOrRecoverReviewResult(request, state, completed, confirmed);
+  if (!restored.ok) {
+    return restored;
+  }
+  if (restored.result.candidateSha !== confirmed.candidateSha) {
     return null;
   }
   const inspection = await inspectGit(
@@ -956,91 +1269,55 @@ async function reuseCompleted(request, state, fileName, signal) {
     signal,
   );
   if (
-    saved.result.headSha !== inspection.headSha ||
-    saved.result.fingerprint !== inspection.contentFingerprint
+    inspection.canonicalRoot !== state.workspace ||
+    inspection.branch !== state.branch ||
+    inspection.headSha !== confirmed.candidateSha
   ) {
-    if (fileName === "verify-result.json" || fileName === "fix-result.json") {
-      return null;
-    }
-    if (
-      fileName === "review-result.json" &&
-      typeof request.candidateSha === "string" &&
-      request.candidateSha !== saved.result.candidateSha
-    ) {
-      return null;
-    }
     return {
       ok: false,
       reason:
-        saved.result.headSha !== inspection.headSha
+        inspection.headSha !== confirmed.candidateSha
+          ? "candidate_mismatch"
+          : "identity_mismatch",
+      state,
+    };
+  }
+  if (
+    restored.result.headSha !== inspection.headSha ||
+    restored.result.fingerprint !== inspection.contentFingerprint
+  ) {
+    return {
+      ok: false,
+      reason:
+        restored.result.headSha !== inspection.headSha
           ? "candidate_mismatch"
           : "workspace_changed",
       state,
     };
   }
-  if (fileName === "review-result.json") {
-    if (
-      typeof request.candidateSha === "string" &&
-      saved.result.candidateSha !== request.candidateSha
-    ) {
-      return null;
-    }
-    return {
-      ok: saved.result.verdict === "PASS",
-      verdict: saved.result.verdict,
-      findings: saved.result.findings,
-      fixPrompt: saved.result.fixPrompt,
-      reason: saved.result.reason,
-      reused: true,
-      state,
-    };
-  }
   return {
-    ok: true,
+    ok: restored.result.verdict === "PASS",
+    verdict: restored.result.verdict,
+    findings: restored.result.findings,
+    fixPrompt: restored.result.fixPrompt,
+    reason: restored.result.reason,
     reused: true,
-    summary: saved.result.summary ?? null,
-    evidence: saved.result.evidence ?? null,
-    sessionId: saved.result.sessionId ?? null,
     state,
   };
 }
 
-async function resolveFixSource(request, state) {
-  if (request.source === "review" || (request.source === undefined && state.reviewVerdict === "CHANGES_REQUESTED")) {
-    const review = await loadOperationResult(request.state, "review-result.json");
-    if (!review.ok) {
-      return { ok: false, reason: "missing_review", state };
-    }
-    if (review.result.verdict !== "CHANGES_REQUESTED") {
-      return { ok: false, reason: "review_not_failed", state };
-    }
-    return {
-      ok: true,
-      source: "review",
-      findings: review.result.findings ?? [],
-      fixPrompt: review.result.fixPrompt ?? null,
-    };
+async function restoreVerifyOperation(request, state, signal) {
+  const latest = lastOutcomeForPrefix(state, "verify");
+  if (latest === null) {
+    return null;
   }
-  const verify = await loadOperationResult(request.state, "verify-result.json");
-  if (!verify.ok) {
-    return { ok: false, reason: "missing_verification", state };
+  const restored = await bindOrRecoverVerifyResult(request, state, latest);
+  if (!restored.ok) {
+    return restored;
   }
-  if (verify.result.ok === true) {
-    return { ok: false, reason: "verification_passed", state };
+  if (!commandsEqual(restored.result.commands, request.commands)) {
+    return null;
   }
-  return {
-    ok: true,
-    source: "verification",
-    summary: verify.result.summary ?? {
-      command: null,
-      exitCode: null,
-      status: "failed",
-      excerpt: "verification failed",
-    },
-  };
-}
-
-async function assertReviewIdentity(request, candidateSha, signal) {
   const inspection = await inspectGit(
     {
       cwd: request.cwd,
@@ -1049,7 +1326,410 @@ async function assertReviewIdentity(request, candidateSha, signal) {
     },
     signal,
   );
-  if (inspection.headSha !== candidateSha) {
+  if (
+    restored.result.headSha !== inspection.headSha ||
+    restored.result.fingerprint !== inspection.contentFingerprint
+  ) {
+    return null;
+  }
+  if (latest.outcome?.result !== "completed" || restored.result.ok !== true) {
+    if (request.retry === true) {
+      return null;
+    }
+    return {
+      ok: false,
+      reason: restored.result.reason ?? "check_failed",
+      summary: restored.result.summary ?? null,
+      reused: true,
+      state,
+    };
+  }
+  return {
+    ok: true,
+    reused: true,
+    evidence: restored.result.evidence ?? null,
+    state,
+  };
+}
+
+async function bindOrRecoverAgentResult(request, state, completed, spec) {
+  const saved = await loadOperationResult(request.state, spec.fileName);
+  if (saved.ok && bindsHistory(saved.result, completed, spec.kind, state.currentPhase)) {
+    const audit = await verifyCompletedAudit(request, completed);
+    if (!audit.ok) {
+      return { ok: false, reason: "blocked", detail: audit.reason, state };
+    }
+    if (
+      saved.result.auditPath !== completed.logRef ||
+      saved.result.auditHash !== completed.outcome.hash
+    ) {
+      return recoverAgentResult(request, state, completed, spec);
+    }
+    return { ok: true, result: saved.result };
+  }
+  if (saved.ok || saved.reason !== "missing") {
+    const recovered = await recoverAgentResult(request, state, completed, spec);
+    if (recovered.ok) {
+      return recovered;
+    }
+    return {
+      ok: false,
+      reason: "blocked",
+      detail: saved.ok ? "result_unbound" : saved.reason,
+      state,
+    };
+  }
+  return recoverAgentResult(request, state, completed, spec);
+}
+
+async function recoverAgentResult(request, state, completed, spec) {
+  const audit = await verifyCompletedAudit(request, completed);
+  if (!audit.ok) {
+    return { ok: false, reason: "blocked", detail: audit.reason ?? "audit_unverified", state };
+  }
+  const evidence = await loadNamedEvidence(
+    request.state,
+    `${spec.kind}-${completed.actionId}.json`,
+  );
+  const inspection = evidence.ok
+    ? evidence.record
+    : {
+        summary: audit.record.structuredOutput?.summary ?? null,
+        sessionId: audit.record.sessionId ?? null,
+        headSha: null,
+        fingerprint: null,
+      };
+  if (!evidence.ok) {
+    return { ok: false, reason: "blocked", detail: "evidence_missing", state };
+  }
+  const result = {
+    actionId: completed.actionId,
+    phase: completed.phase,
+    kind: spec.kind,
+    outcome: "completed",
+    evidenceHash: completed.outcome.hash,
+    ok: true,
+    status: "completed",
+    summary: inspection.summary ?? audit.record.structuredOutput?.summary ?? null,
+    sessionId: inspection.sessionId ?? audit.record.sessionId ?? null,
+    provider: audit.record.provider,
+    model: audit.record.model ?? null,
+    auditPath: completed.logRef,
+    auditHash: completed.outcome.hash,
+    path: evidence.path,
+    headSha: inspection.headSha,
+    fingerprint: inspection.fingerprint,
+  };
+  const saved = await saveOperationResult(request.state, spec.fileName, result);
+  if (!saved.ok) {
+    return saved;
+  }
+  return { ok: true, result };
+}
+
+async function bindOrRecoverReviewResult(request, state, completed, confirmed) {
+  const saved = await loadOperationResult(request.state, "review-result.json");
+  if (saved.ok && bindsHistory(saved.result, completed, "review", state.currentPhase)) {
+    const audit = await verifyCompletedAudit(request, completed);
+    if (!audit.ok) {
+      return recoverReviewResult(request, state, completed, confirmed);
+    }
+    if (
+      saved.result.auditPath === completed.logRef &&
+      saved.result.auditHash === completed.outcome.hash &&
+      saved.result.candidateSha === confirmed.candidateSha
+    ) {
+      return { ok: true, result: saved.result };
+    }
+  }
+  return recoverReviewResult(request, state, completed, confirmed);
+}
+
+async function recoverReviewResult(request, state, completed, confirmed) {
+  const audit = await verifyCompletedAudit(request, completed);
+  if (!audit.ok) {
+    return { ok: false, reason: "blocked", detail: audit.reason ?? "audit_unverified", state };
+  }
+  const evidence = await loadNamedEvidence(request.state, `review-${completed.actionId}.json`);
+  if (!evidence.ok) {
+    return { ok: false, reason: "blocked", detail: "evidence_missing", state };
+  }
+  if (evidence.record.candidateSha !== confirmed.candidateSha) {
+    return { ok: true, result: { candidateSha: evidence.record.candidateSha } };
+  }
+  if (evidence.record.auditHash !== completed.outcome.hash) {
+    return { ok: false, reason: "blocked", detail: "result_unbound", state };
+  }
+  const result = {
+    actionId: completed.actionId,
+    phase: completed.phase,
+    kind: "review",
+    outcome: "completed",
+    evidenceHash: evidence.hash,
+    ok: true,
+    verdict: evidence.record.verdict,
+    findings: evidence.record.findings,
+    fixPrompt: evidence.record.fixPrompt,
+    reason: evidence.record.reason,
+    baseSha: evidence.record.baseSha,
+    candidateSha: evidence.record.candidateSha,
+    auditPath: completed.logRef,
+    auditHash: completed.outcome.hash,
+    path: evidence.path,
+    headSha: evidence.record.headSha,
+    fingerprint: evidence.record.fingerprint,
+  };
+  const saved = await saveOperationResult(request.state, "review-result.json", result);
+  if (!saved.ok) {
+    return saved;
+  }
+  return { ok: true, result };
+}
+
+async function bindOrRecoverVerifyResult(request, state, latest) {
+  const saved = await loadOperationResult(request.state, "verify-result.json");
+  if (
+    saved.ok &&
+    bindsHistory(saved.result, latest, "verify", state.currentPhase) &&
+    saved.result.evidenceHash === latest.outcome?.hash
+  ) {
+    const evidence = await loadEvidenceByRef(latest.logRef, latest.outcome?.hash);
+    if (!evidence.ok) {
+      return { ok: false, reason: "blocked", detail: evidence.reason, state };
+    }
+    return { ok: true, result: saved.result };
+  }
+  return recoverVerifyResult(request, state, latest);
+}
+
+async function recoverVerifyResult(request, state, latest) {
+  const evidence = await loadEvidenceByRef(latest.logRef, latest.outcome?.hash);
+  if (!evidence.ok) {
+    return { ok: false, reason: "blocked", detail: evidence.reason ?? "evidence_missing", state };
+  }
+  const result = {
+    actionId: latest.actionId,
+    phase: latest.phase,
+    kind: "verify",
+    outcome: latest.outcome?.result ?? "failed",
+    evidenceHash: latest.outcome.hash,
+    ok: evidence.record.ok === true,
+    reason: evidence.record.reason ?? null,
+    summary: evidence.record.summary ?? null,
+    evidence: evidence.record.evidence ?? null,
+    commands: evidence.record.commands ?? [],
+    hash: latest.outcome.hash,
+    path: latest.logRef,
+    headSha: evidence.record.headSha,
+    fingerprint: evidence.record.fingerprint,
+  };
+  const saved = await saveOperationResult(request.state, "verify-result.json", result);
+  if (!saved.ok) {
+    return saved;
+  }
+  return { ok: true, result };
+}
+
+function bindsHistory(result, event, kind, phase) {
+  return (
+    result !== null &&
+    typeof result === "object" &&
+    result.actionId === event.actionId &&
+    result.phase === event.phase &&
+    result.phase === phase &&
+    result.kind === kind &&
+    typeof result.evidenceHash === "string" &&
+    (result.evidenceHash === event.outcome?.hash ||
+      result.auditHash === event.outcome?.hash)
+  );
+}
+
+async function verifyCompletedAudit(request, completed) {
+  if (typeof completed.logRef !== "string" || typeof completed.outcome?.hash !== "string") {
+    return { ok: false, reason: "audit_required" };
+  }
+  return verifyAuditReference({
+    path: completed.logRef,
+    hash: completed.outcome.hash,
+    invocationId: completed.actionId,
+    directory: await runAuditDirectory(request.state),
+  });
+}
+
+async function resolveFixSource(request, state) {
+  const current = currentFixFailure(state);
+  if (current === null) {
+    return { ok: false, reason: "missing_failure", state };
+  }
+  if (request.source !== undefined && request.source !== current.source) {
+    return { ok: false, reason: "failure_mismatch", state };
+  }
+  if (current.source === "review") {
+    const restored = await bindOrRecoverReviewResult(request, state, current.event, {
+      baseSha: state.baseSha,
+      candidateSha: state.candidateSha,
+    });
+    if (!restored.ok) {
+      return restored;
+    }
+    if (restored.result.verdict !== "CHANGES_REQUESTED") {
+      return { ok: false, reason: "review_not_failed", state };
+    }
+    if (restored.result.actionId !== current.event.actionId) {
+      return { ok: false, reason: "blocked", detail: "result_unbound", state };
+    }
+    return {
+      ok: true,
+      source: "review",
+      actionId: current.event.actionId,
+      evidenceHash: restored.result.evidenceHash,
+      findings: restored.result.findings ?? [],
+      fixPrompt: restored.result.fixPrompt ?? null,
+    };
+  }
+  const restored = await bindOrRecoverVerifyResult(request, state, current.event);
+  if (!restored.ok) {
+    return restored;
+  }
+  if (restored.result.ok === true) {
+    return { ok: false, reason: "verification_passed", state };
+  }
+  if (restored.result.actionId !== current.event.actionId) {
+    return { ok: false, reason: "blocked", detail: "result_unbound", state };
+  }
+  return {
+    ok: true,
+    source: "verification",
+    actionId: current.event.actionId,
+    evidenceHash: restored.result.evidenceHash,
+    summary: restored.result.summary ?? {
+      command: null,
+      exitCode: null,
+      status: "failed",
+      excerpt: "verification failed",
+    },
+  };
+}
+
+function currentFixFailure(state) {
+  let latestVerify = null;
+  let latestReview = null;
+  for (const event of state.history) {
+    if (event.event !== "outcome" || typeof event.actionId !== "string") {
+      continue;
+    }
+    if (event.actionId.startsWith("verify-")) {
+      latestVerify = event;
+    }
+    if (event.actionId.startsWith("review-")) {
+      latestReview = event;
+    }
+  }
+  const verifyFailed = latestVerify !== null && latestVerify.outcome?.result !== "completed";
+  const reviewFailed =
+    latestReview !== null &&
+    latestReview.outcome?.result === "completed" &&
+    state.reviewVerdict === "CHANGES_REQUESTED";
+  if (verifyFailed && reviewFailed) {
+    return latestVerify.at >= latestReview.at
+      ? { source: "verification", event: latestVerify }
+      : { source: "review", event: latestReview };
+  }
+  if (verifyFailed) {
+    return { source: "verification", event: latestVerify };
+  }
+  if (reviewFailed) {
+    return { source: "review", event: latestReview };
+  }
+  return null;
+}
+
+function confirmReviewTargets(request, state) {
+  if (typeof state.baseSha !== "string" || typeof state.candidateSha !== "string") {
+    return { ok: false, reason: "candidate_required", state };
+  }
+  if (request.baseSha !== undefined && request.baseSha !== state.baseSha) {
+    return { ok: false, reason: "base_mismatch", state };
+  }
+  if (request.candidateSha !== undefined && request.candidateSha !== state.candidateSha) {
+    return { ok: false, reason: "candidate_mismatch", state };
+  }
+  return {
+    ok: true,
+    baseSha: state.baseSha,
+    candidateSha: state.candidateSha,
+    state,
+  };
+}
+
+async function requireSuccessfulVerification(request, state, confirmed, signal) {
+  const checkpoint = state.testEvidence;
+  if (
+    checkpoint === null ||
+    typeof checkpoint.logRef !== "string" ||
+    typeof checkpoint.hash !== "string" ||
+    checkpoint.failed !== 0
+  ) {
+    return { ok: false, reason: "verification_required", state };
+  }
+  const sealed = await readGitEvidence(checkpoint.logRef);
+  if (
+    sealed.ok &&
+    sealed.evidence.hash === checkpoint.hash &&
+    sealed.evidence.kind === "verification_evidence" &&
+    sealed.evidence.passed === true &&
+    sealed.evidence.failed === 0
+  ) {
+    const inspection = await inspectGit(
+      {
+        cwd: request.cwd,
+        remote: request.remote,
+        remoteBranch: request.remoteBranch,
+      },
+      signal,
+    );
+    if (inspection.headSha !== confirmed.candidateSha) {
+      return { ok: false, reason: "candidate_mismatch", state };
+    }
+    return { ok: true, hash: checkpoint.hash, evidence: sealed.evidence };
+  }
+  const evidence = await loadEvidenceByRef(checkpoint.logRef, checkpoint.hash);
+  if (!evidence.ok) {
+    return { ok: false, reason: "blocked", detail: evidence.reason, state };
+  }
+  if (evidence.record.ok !== true) {
+    return { ok: false, reason: "verification_required", state };
+  }
+  const inspection = await inspectGit(
+    {
+      cwd: request.cwd,
+      remote: request.remote,
+      remoteBranch: request.remoteBranch,
+    },
+    signal,
+  );
+  if (inspection.headSha !== confirmed.candidateSha) {
+    return { ok: false, reason: "candidate_mismatch", state };
+  }
+  return { ok: true, hash: checkpoint.hash, evidence: evidence.record };
+}
+
+async function assertReviewIdentity(request, confirmed, signal) {
+  const inspection = await inspectGit(
+    {
+      cwd: request.cwd,
+      remote: request.remote,
+      remoteBranch: request.remoteBranch,
+    },
+    signal,
+  );
+  if (
+    inspection.canonicalRoot !== request.inspection.canonicalRoot ||
+    inspection.branch !== request.inspection.branch
+  ) {
+    return { ok: false, reason: "identity_mismatch", inspection };
+  }
+  if (inspection.headSha !== confirmed.candidateSha) {
     return { ok: false, reason: "candidate_mismatch", inspection };
   }
   if (inspection.clean !== true) {
@@ -1068,6 +1748,7 @@ async function recoverFailedInvocation(request, state, signal, failure) {
     };
   }
   const budget = normalizeBudget(state.budget);
+  const kind = failure?.kind ?? "unknown_failure";
   const applied = await applyRecoveryDecision({
     cwd: request.cwd,
     remote: request.remote,
@@ -1079,7 +1760,7 @@ async function recoverFailedInvocation(request, state, signal, failure) {
       failure: failure ?? { kind: "unknown_failure", retryAt: null },
       attempt: Math.max(0, state.attempts - 1),
       maxAttempts: budget.maxAttempts ?? 0,
-      safeToRetry: true,
+      safeToRetry: kind !== "unknown_failure",
       previousInvocationComplete: true,
       budgetExhausted: budget.limit !== null && (budget.remaining ?? 0) <= 0,
       unfinishedIntent: false,
@@ -1125,6 +1806,9 @@ async function recoverBeforeContinue(request, state, signal) {
   if (state.attempts === 0) {
     return { ok: true, state };
   }
+  if (lastAgentInvocationFailed(state) && request.retry !== true && request.recovery !== true && request.restart !== true) {
+    return { ok: true, state };
+  }
   return recheckRestart(
     {
       cwd: request.cwd,
@@ -1159,6 +1843,20 @@ function lastAgentInvocationFailed(state) {
   );
 }
 
+function failureFromState(state) {
+  const reason = state.failureReason;
+  if (reason === "quota_exhausted" || reason === "rate_limited") {
+    return { kind: reason, retryAt: state.resumeAt };
+  }
+  if (reason === "network" || reason === "timeout" || reason === "cancelled") {
+    return { kind: reason, retryAt: null };
+  }
+  if (reason === "invalid_structured_output" || reason === "scope_mismatch") {
+    return { kind: "invalid_structured_output", retryAt: null };
+  }
+  return { kind: "unknown_failure", retryAt: null };
+}
+
 function gitWriteRequest(request, state) {
   return {
     cwd: request.cwd,
@@ -1176,6 +1874,19 @@ function gitWriteRequest(request, state) {
     authorization: request.authorization,
     state: request.state,
   };
+}
+
+function gitOperationName(kind) {
+  if (kind === "git_stage") {
+    return "stage";
+  }
+  if (kind === "git_commit") {
+    return "commit";
+  }
+  if (kind === "git_push") {
+    return "push";
+  }
+  return "unknown";
 }
 
 async function callAdapter(request, invocation) {
@@ -1211,10 +1922,33 @@ function nextActionId(state, prefix) {
   return `${prefix}-${used + 1}`;
 }
 
-function completedAction(state, actionId) {
-  return state.history.some(
-    (event) => event.event === "outcome" && event.actionId === actionId,
-  );
+function lastOutcomeForPrefix(state, prefix, result) {
+  for (let index = state.history.length - 1; index >= 0; index -= 1) {
+    const event = state.history[index];
+    if (
+      event.event === "outcome" &&
+      typeof event.actionId === "string" &&
+      event.actionId.startsWith(`${prefix}-`)
+    ) {
+      if (result === undefined || event.outcome?.result === result) {
+        return event;
+      }
+      if (result === "completed") {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+function outcomeForAction(state, actionId) {
+  for (let index = state.history.length - 1; index >= 0; index -= 1) {
+    const event = state.history[index];
+    if (event.event === "outcome" && event.actionId === actionId) {
+      return event;
+    }
+  }
+  return null;
 }
 
 async function ensureAuthorizedBudget(stateRef, state, requested) {
@@ -1325,11 +2059,12 @@ async function runAuditDirectory(state) {
 }
 
 async function persistOperationEvidence(request, actionId, evidence, suffix = "intent") {
+  return persistNamedEvidence(request.state, `${suffix}-${actionId}.json`, evidence);
+}
+
+async function persistNamedEvidence(state, fileName, evidence) {
   try {
-    const file = await resolveSafeRunFile(
-      request.state,
-      `${suffix}-${actionId}.json`,
-    );
+    const file = await resolveSafeRunFile(state, fileName);
     const body = `${JSON.stringify(evidence, null, 2)}\n`;
     await writeAtomic(file.path, body);
     return {
@@ -1339,6 +2074,38 @@ async function persistOperationEvidence(request, actionId, evidence, suffix = "i
     };
   } catch {
     return { ok: false, reason: "persist_failed" };
+  }
+}
+
+async function loadNamedEvidence(state, fileName) {
+  try {
+    const file = await resolveSafeRunFile(state, fileName);
+    return loadEvidenceByRef(file.path);
+  } catch {
+    return { ok: false, reason: "evidence_missing" };
+  }
+}
+
+async function loadEvidenceByRef(path, expectedHash) {
+  if (typeof path !== "string" || !isAbsolute(path)) {
+    return { ok: false, reason: "evidence_missing" };
+  }
+  try {
+    const text = await readFile(path, "utf8");
+    const hash = createHash("sha256").update(text).digest("hex");
+    if (typeof expectedHash === "string" && hash !== expectedHash) {
+      return { ok: false, reason: "evidence_mismatch" };
+    }
+    const record = JSON.parse(text);
+    if (record === null || typeof record !== "object") {
+      return { ok: false, reason: "invalid_record" };
+    }
+    return { ok: true, record, hash, path };
+  } catch (error) {
+    if (error && typeof error === "object" && error.code === "ENOENT") {
+      return { ok: false, reason: "evidence_missing" };
+    }
+    return { ok: false, reason: "unreadable_record" };
   }
 }
 
@@ -1444,6 +2211,20 @@ function readRequest(request, operation) {
     retry: request.retry === true,
     restart: request.restart === true,
   };
+}
+
+function normalizeCommands(commands) {
+  if (!Array.isArray(commands)) {
+    return [];
+  }
+  return commands.map((command) => ({
+    executable: command?.executable ?? null,
+    args: Array.isArray(command?.args) ? [...command.args] : [],
+  }));
+}
+
+function commandsEqual(left, right) {
+  return JSON.stringify(normalizeCommands(left)) === JSON.stringify(normalizeCommands(right));
 }
 
 async function readLogExcerpt(path) {
