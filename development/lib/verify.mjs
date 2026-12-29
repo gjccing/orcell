@@ -3,13 +3,15 @@ import { randomBytes } from "node:crypto";
 import { mkdir, open } from "node:fs/promises";
 import { join } from "node:path";
 import { fingerprintWorkspace, inspectGit } from "./git-workspace.mjs";
-import { OUTPUT_LIMIT_BYTES, STOP_GRACE_MS, throwIfAborted } from "./process.mjs";
 import {
+  OUTPUT_LIMIT_BYTES,
+  STOP_GRACE_MS,
   hasRunningManagedChildren,
   processGroupState,
   registerManagedChild,
+  throwIfAborted,
   unregisterManagedChild,
-} from "./workspace-lock.mjs";
+} from "./process.mjs";
 
 export const ORCELL_DEVELOPMENT_CHECKS = [
   { executable: "pnpm", args: ["install", "--frozen-lockfile"] },

@@ -1032,6 +1032,7 @@ async function runGit(cwd, args, signal, safe) {
     cwd,
     prompt: null,
     signal: signal ?? new AbortController().signal,
+    managed: safe !== true,
   });
   if (!result.ok || result.exitCode !== 0) {
     return { ok: false, stdout: "", stderr: result.stderr ?? "" };

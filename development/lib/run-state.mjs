@@ -342,6 +342,10 @@ export async function saveIntent(request) {
   };
   const next = {
     ...current.state,
+    attempts:
+      request.attempts !== undefined ? request.attempts : current.state.attempts,
+    budget: request.budget !== undefined ? request.budget : current.state.budget,
+    agent: request.agent !== undefined ? request.agent : current.state.agent,
     pendingAction,
     updatedAt: timestamp,
     history: [
@@ -421,6 +425,21 @@ export async function saveOutcome(request) {
       outcome.candidateSha !== undefined
         ? outcome.candidateSha
         : current.state.candidateSha,
+    sessionId:
+      outcome.sessionId !== undefined
+        ? outcome.sessionId
+        : current.state.sessionId,
+    agent: outcome.agent !== undefined ? outcome.agent : current.state.agent,
+    attempts:
+      outcome.attempts !== undefined ? outcome.attempts : current.state.attempts,
+    budget: outcome.budget !== undefined ? outcome.budget : current.state.budget,
+    status: outcome.status !== undefined ? outcome.status : current.state.status,
+    failureReason:
+      outcome.failureReason !== undefined
+        ? outcome.failureReason
+        : current.state.failureReason,
+    resumeAt:
+      outcome.resumeAt !== undefined ? outcome.resumeAt : current.state.resumeAt,
     pendingAction,
     updatedAt: timestamp,
     history: [
@@ -970,13 +989,42 @@ function isOptionalBudget(value) {
   if (value === null) {
     return true;
   }
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return false;
+  }
+  if (hasExactKeys(value, ["remaining", "limit"])) {
+    return isOptionalNumber(value.remaining) && isOptionalNumber(value.limit);
+  }
   return (
-    value !== null &&
+    hasExactKeys(value, [
+      "remaining",
+      "limit",
+      "maxAttempts",
+      "usedInvocations",
+      "reserved",
+      "usage",
+    ]) &&
+    isOptionalNumber(value.remaining) &&
+    isOptionalNumber(value.limit) &&
+    isOptionalNumber(value.maxAttempts) &&
+    isOptionalNumber(value.usedInvocations) &&
+    isOptionalNumber(value.reserved) &&
+    isOptionalUsage(value.usage)
+  );
+}
+
+function isOptionalUsage(value) {
+  if (value === null) {
+    return true;
+  }
+  return (
     typeof value === "object" &&
     !Array.isArray(value) &&
-    hasExactKeys(value, ["remaining", "limit"]) &&
-    isOptionalNumber(value.remaining) &&
-    isOptionalNumber(value.limit)
+    hasExactKeys(value, ["inputTokens", "outputTokens", "totalTokens", "cost"]) &&
+    isOptionalNumber(value.inputTokens) &&
+    isOptionalNumber(value.outputTokens) &&
+    isOptionalNumber(value.totalTokens) &&
+    isOptionalNumber(value.cost)
   );
 }
 

@@ -2,6 +2,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getSignal } from "orcell/runtime";
+import { persistAdapterAudit } from "../lib/audit.mjs";
 import { collectBounded, runProcess, throwIfAborted, unknownFailure } from "../lib/process.mjs";
 import { parseUtcInstant, retryAtFromSeconds } from "../lib/recovery.mjs";
 import {
@@ -50,6 +51,8 @@ export default async function codexAdapter(input) {
   }
 
   let schemaDirectory = null;
+  const capture = {};
+  const startedAt = new Date().toISOString();
   try {
     const args = [
       "exec",
@@ -79,20 +82,66 @@ export default async function codexAdapter(input) {
       args.push("-");
     }
 
-    const processResult = await runProcess({
-      executable: executableForTests ?? DEFAULT_EXECUTABLE,
-      args,
-      cwd: request.cwd,
-      prompt: request.prompt,
-      signal,
-    });
-
-    if (!processResult.ok) {
-      return processResult;
+    let processResult;
+    try {
+      processResult = await runProcess({
+        executable: executableForTests ?? DEFAULT_EXECUTABLE,
+        args,
+        cwd: request.cwd,
+        prompt: request.prompt,
+        signal,
+        outputLimit: request.audit?.maxBytes,
+        capture,
+      });
+    } catch (error) {
+      await persistAdapterAudit({
+        audit: request.audit,
+        provider: "codex",
+        model: request.model ?? null,
+        sessionId: readConfirmedSessionId(capture.stdout),
+        workspace: request.cwd,
+        prompt: request.prompt,
+        outputSchema: request.schema ?? null,
+        stdout: capture.stdout ?? "",
+        stderr: capture.stderr ?? "",
+        startedAt,
+        endedAt: new Date().toISOString(),
+        durationMs: durationMs(capture),
+        exitCode: capture.exitCode ?? null,
+        failure: { kind: "cancelled", retryAt: null, detail: "cancelled" },
+        usage: readCodexUsage(capture.stdout),
+        truncated: capture.truncated === true,
+        complete: false,
+      });
+      throw error;
     }
 
-    const parsed = parseCodexOutput(processResult, compiled.validate, request.sessionId);
-    return parsed;
+    const sessionId = readConfirmedSessionId(processResult.stdout);
+    const parsed = processResult.ok
+      ? parseCodexOutput(processResult, compiled.validate, request.sessionId)
+      : classifyProcessFailure(processResult, sessionId);
+    const audit = await persistAdapterAudit({
+      audit: request.audit,
+      provider: "codex",
+      model: request.model ?? null,
+      sessionId: parsed.sessionId ?? sessionId,
+      workspace: request.cwd,
+      prompt: request.prompt,
+      outputSchema: request.schema ?? null,
+      stdout: processResult.stdout ?? "",
+      stderr: processResult.stderr ?? "",
+      response: parseJsonl(processResult.stdout ?? ""),
+      structuredOutput: parsed.ok ? parsed.output : null,
+      startedAt,
+      endedAt: new Date().toISOString(),
+      durationMs: durationMs(processResult),
+      exitCode: processResult.exitCode ?? null,
+      failure: parsed.ok ? null : parsed.failure,
+      usage: readCodexUsage(processResult.stdout),
+      truncated: processResult.truncated === true,
+      complete: processResult.truncated !== true,
+    });
+    return attachAudit(parsed, request.audit, audit);
   } finally {
     if (schemaDirectory !== null) {
       await rm(schemaDirectory, { recursive: true, force: true });
@@ -100,9 +149,23 @@ export default async function codexAdapter(input) {
   }
 }
 
+function classifyProcessFailure(processResult, sessionId) {
+  const events = parseJsonl(processResult.stdout ?? "");
+  if (events !== null) {
+    const classified = classifyEvents(events);
+    if (classified !== null) {
+      return { ok: false, failure: classified, sessionId };
+    }
+  }
+  return unknownFailure(
+    processResult.failure?.detail ?? "unknown_failure",
+    sessionId,
+  );
+}
+
 function parseCodexOutput(processResult, validate, requestedSessionId) {
   const events = parseJsonl(processResult.stdout);
-  const sessionId = events === null ? null : readSessionId(events);
+  const sessionId = events === null ? readConfirmedSessionId(processResult.stdout) : readSessionId(events);
 
   if (processResult.exitCode !== 0) {
     const classified = events === null ? null : classifyEvents(events);
@@ -191,6 +254,48 @@ function readSessionId(events) {
       isCodexSessionId(event.thread_id)
     ) {
       return event.thread_id;
+    }
+  }
+  return null;
+}
+
+function readConfirmedSessionId(stdout) {
+  if (typeof stdout !== "string" || stdout.trim() === "") {
+    return null;
+  }
+  const events = parseJsonl(stdout);
+  if (events !== null) {
+    return readSessionId(events);
+  }
+  for (const line of stdout.split(/\r?\n/)) {
+    if (line.trim() === "") {
+      continue;
+    }
+    try {
+      const event = JSON.parse(line);
+      if (
+        isPlainObject(event) &&
+        event.type === "thread.started" &&
+        isCodexSessionId(event.thread_id)
+      ) {
+        return event.thread_id;
+      }
+    } catch {
+      // Keep scanning later complete lines.
+    }
+  }
+  return null;
+}
+
+function readCodexUsage(stdout) {
+  const events = parseJsonl(stdout ?? "");
+  if (events === null) {
+    return null;
+  }
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index];
+    if (event.type === "turn.completed" && isPlainObject(event.usage)) {
+      return event.usage;
     }
   }
   return null;
@@ -314,4 +419,31 @@ function completedAgentMessage(events) {
     return null;
   }
   return completedMessage;
+}
+
+function attachAudit(result, audit, written) {
+  if (audit?.enabled !== true) {
+    return result;
+  }
+  if (!written.ok) {
+    return {
+      ...unknownFailure("audit_write_failed", result.sessionId ?? null),
+      auditRef: written.auditRef,
+    };
+  }
+  return {
+    ...result,
+    auditRef: written.auditRef,
+  };
+}
+
+function durationMs(result) {
+  if (
+    Number.isFinite(result?.startedAt) &&
+    Number.isFinite(result?.endedAt) &&
+    result.endedAt >= result.startedAt
+  ) {
+    return result.endedAt - result.startedAt;
+  }
+  return null;
 }

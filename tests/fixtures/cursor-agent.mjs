@@ -78,6 +78,26 @@ if (mode === "hang") {
   writeResult(callerPrompt(stdin), "22222222-2222-4222-8222-222222222222");
 } else if (mode === "invalid-session-id") {
   writeResult(callerPrompt(stdin), "not-a-uuid");
+} else if (mode === "usage") {
+  writeResult(callerPrompt(stdin), "11111111-1111-4111-8111-111111111111", {
+    input_tokens: 11,
+    output_tokens: 7,
+    total_tokens: 18,
+  });
+} else if (mode === "quota-text") {
+  process.stderr.write("quota exceeded please retry\n");
+  process.exit(1);
+} else if (mode === "descendant") {
+  const { spawn } = await import("node:child_process");
+  spawn(
+    process.execPath,
+    ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)"],
+    {
+      detached: false,
+      stdio: "ignore",
+    },
+  );
+  writeResult(callerPrompt(stdin));
 } else {
   writeResult(callerPrompt(stdin));
 }
@@ -88,17 +108,23 @@ function callerPrompt(stdinText) {
   return index === -1 ? stdinText : stdinText.slice(0, index);
 }
 
-function writeResult(result, sessionId = "11111111-1111-4111-8111-111111111111") {
-  process.stdout.write(
-    `${JSON.stringify({
-      type: "result",
-      subtype: "success",
-      is_error: false,
-      duration_ms: 1,
-      duration_api_ms: 1,
-      result,
-      session_id: sessionId,
-      request_id: "cursor-fixture-request",
-    })}\n`,
-  );
+function writeResult(
+  result,
+  sessionId = "11111111-1111-4111-8111-111111111111",
+  usage = undefined,
+) {
+  const payload = {
+    type: "result",
+    subtype: "success",
+    is_error: false,
+    duration_ms: 1,
+    duration_api_ms: 1,
+    result,
+    session_id: sessionId,
+    request_id: "cursor-fixture-request",
+  };
+  if (usage !== undefined) {
+    payload.usage = usage;
+  }
+  process.stdout.write(`${JSON.stringify(payload)}\n`);
 }

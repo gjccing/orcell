@@ -1,6 +1,24 @@
 const UTC_INSTANT =
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
 const MAX_TIME_MS = 8.64e15;
+const DEFAULT_SHORT_WAIT_MS = 60_000;
+const DEFAULT_BACKOFF_MS = [1_000, 2_000, 4_000];
+
+let clockForTests = null;
+
+export function setRecoveryClockForTest(clock) {
+  clockForTests = clock;
+}
+
+export function currentClock() {
+  if (clockForTests !== null) {
+    return clockForTests;
+  }
+  return {
+    now: () => Date.now(),
+    sleep: defaultSleep,
+  };
+}
 
 export function parseUtcInstant(value) {
   if (typeof value !== "string" || !UTC_INSTANT.test(value)) {
@@ -34,7 +52,7 @@ export function retryAtFromSeconds(value) {
     return null;
   }
 
-  const millis = Date.now() + value * 1000;
+  const millis = currentClock().now() + value * 1000;
   if (!Number.isFinite(millis) || Math.abs(millis) > MAX_TIME_MS) {
     return null;
   }
@@ -49,4 +67,130 @@ export function retryAtFromSeconds(value) {
   } catch {
     return null;
   }
+}
+
+export function decideRecovery(request) {
+  const now = request.now ?? currentClock().now();
+  const shortWaitMs = request.shortWaitMs ?? DEFAULT_SHORT_WAIT_MS;
+  const attempt = Number.isInteger(request.attempt) ? request.attempt : 0;
+  const maxAttempts = Number.isInteger(request.maxAttempts)
+    ? request.maxAttempts
+    : 0;
+  const failure = request.failure ?? null;
+  const unfinishedIntent = request.unfinishedIntent === true;
+  const uncertain = request.uncertain === true;
+
+  if (unfinishedIntent || uncertain) {
+    return decision("blocked", {
+      reason: unfinishedIntent ? "unfinished_intent" : "uncertain_result",
+    });
+  }
+
+  if (request.budgetExhausted === true) {
+    return decision("pause", { reason: "budget_exhausted" });
+  }
+
+  if (failure === null || typeof failure !== "object") {
+    return decision("blocked", { reason: "unknown_failure" });
+  }
+
+  if (failure.kind === "unknown_failure") {
+    return decision("blocked", { reason: "unknown_failure" });
+  }
+
+  if (failure.kind === "quota_exhausted" || failure.kind === "rate_limited") {
+    const retryAt = parseUtcInstant(failure.retryAt);
+    if (retryAt === null) {
+      return decision("pause", {
+        reason: "unknown_recovery_time",
+        resumeAt: null,
+      });
+    }
+    const waitMs = Date.parse(retryAt) - now;
+    if (waitMs <= 0) {
+      if (attempt >= maxAttempts) {
+        return decision("pause", { reason: "retry_limit" });
+      }
+      return decision("retry", { reason: "retry_due", retryAt, waitMs: 0 });
+    }
+    if (waitMs <= shortWaitMs) {
+      return decision("wait", {
+        reason: "short_wait",
+        retryAt,
+        waitMs,
+      });
+    }
+    return decision("pause", {
+      reason: "long_wait",
+      resumeAt: retryAt,
+    });
+  }
+
+  if (failure.kind === "network_error") {
+    if (request.safeToRetry !== true) {
+      return decision("blocked", { reason: "uncertain_result" });
+    }
+    if (attempt >= maxAttempts) {
+      return decision("pause", { reason: "retry_limit" });
+    }
+    const backoff = backoffMs(attempt, request.backoffMs);
+    return decision("retry", {
+      reason: "transient_retry",
+      waitMs: backoff,
+    });
+  }
+
+  return decision("blocked", { reason: "unknown_failure" });
+}
+
+export async function waitForRecovery(request, signal) {
+  const clock = request.clock ?? currentClock();
+  const waitMs = Math.max(0, request.waitMs ?? 0);
+  if (waitMs === 0) {
+    throwIfAborted(signal);
+    return { ok: true, waitedMs: 0 };
+  }
+  await clock.sleep(waitMs, signal);
+  throwIfAborted(signal);
+  return { ok: true, waitedMs: waitMs };
+}
+
+function decision(action, extras) {
+  return {
+    action,
+    reason: extras.reason,
+    retryAt: extras.retryAt ?? null,
+    resumeAt: extras.resumeAt ?? extras.retryAt ?? null,
+    waitMs: extras.waitMs ?? 0,
+  };
+}
+
+function backoffMs(attempt, configured) {
+  const table = Array.isArray(configured) && configured.length > 0
+    ? configured
+    : DEFAULT_BACKOFF_MS;
+  const index = Math.min(Math.max(attempt, 0), table.length - 1);
+  const value = table[index];
+  return Number.isFinite(value) && value >= 0 ? value : DEFAULT_BACKOFF_MS[0];
+}
+
+function throwIfAborted(signal) {
+  if (signal?.aborted) {
+    throw signal.reason;
+  }
+}
+
+async function defaultSleep(ms, signal) {
+  throwIfAborted(signal);
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }

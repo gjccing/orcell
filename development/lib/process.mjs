@@ -3,6 +3,8 @@ import { spawn } from "node:child_process";
 export const OUTPUT_LIMIT_BYTES = 1_048_576;
 export const STOP_GRACE_MS = 2_000;
 
+const managedChildren = new Set();
+
 export function throwIfAborted(signal) {
   if (signal.aborted) {
     throw signal.reason;
@@ -21,7 +23,71 @@ export function unknownFailure(detail, sessionId = null) {
   };
 }
 
-export async function runProcess({ executable, args, cwd, prompt, signal }) {
+export function registerManagedChild(child) {
+  const record = {
+    child,
+    pgid: typeof child?.pid === "number" ? child.pid : null,
+  };
+  managedChildren.add(record);
+  child.once?.("exit", () => {
+    void refreshManagedChild(record);
+  });
+  return record;
+}
+
+export function unregisterManagedChild(child) {
+  for (const record of managedChildren) {
+    if (record.child === child) {
+      managedChildren.delete(record);
+    }
+  }
+}
+
+export async function hasRunningManagedChildren() {
+  for (const record of [...managedChildren]) {
+    const state = processGroupState(record);
+    if (state !== "stopped") {
+      return true;
+    }
+    managedChildren.delete(record);
+  }
+  return false;
+}
+
+export function processGroupState(record) {
+  const child = record.child;
+  const parentRunning =
+    child.exitCode === null && child.signalCode === null;
+  if (process.platform === "win32" || record.pgid === null) {
+    if (parentRunning) {
+      return "running";
+    }
+    return "unknown";
+  }
+  try {
+    process.kill(-record.pgid, 0);
+    return "running";
+  } catch (error) {
+    if (error && typeof error === "object" && error.code === "ESRCH") {
+      return parentRunning ? "running" : "stopped";
+    }
+    if (error && typeof error === "object" && error.code === "EPERM") {
+      return "running";
+    }
+    return "unknown";
+  }
+}
+
+export async function runProcess({
+  executable,
+  args,
+  cwd,
+  prompt,
+  signal,
+  outputLimit = OUTPUT_LIMIT_BYTES,
+  capture = null,
+  managed = true,
+}) {
   throwIfAborted(signal);
 
   const child = spawn(executable, args, {
@@ -30,10 +96,16 @@ export async function runProcess({ executable, args, cwd, prompt, signal }) {
     shell: false,
     stdio: ["pipe", "pipe", "pipe"],
     windowsHide: true,
+    detached: process.platform !== "win32",
   });
+  const managedRecord = managed ? registerManagedChild(child) : {
+    child,
+    pgid: typeof child.pid === "number" ? child.pid : null,
+  };
 
-  const stdout = collectBounded(child.stdout, OUTPUT_LIMIT_BYTES);
-  const stderr = collectBounded(child.stderr, OUTPUT_LIMIT_BYTES);
+  const stdout = collectBounded(child.stdout, outputLimit);
+  const stderr = collectBounded(child.stderr, outputLimit);
+  const startedAt = Date.now();
 
   let spawnError = null;
   const closed = new Promise((resolve) => {
@@ -47,22 +119,14 @@ export async function runProcess({ executable, args, cwd, prompt, signal }) {
 
   let stopping = false;
   const stopChild = () => {
-    if (stopping || child.exitCode !== null || child.signalCode !== null) {
+    if (stopping) {
       return;
     }
     stopping = true;
-    try {
-      child.kill("SIGTERM");
-    } catch {
-      // The process may already have exited.
-    }
+    killProcessGroup(child, managedRecord, "SIGTERM");
     const killTimer = setTimeout(() => {
-      if (child.exitCode === null && child.signalCode === null) {
-        try {
-          child.kill("SIGKILL");
-        } catch {
-          // The process may already have exited.
-        }
+      if (processGroupState(managedRecord) !== "stopped") {
+        killProcessGroup(child, managedRecord, "SIGKILL");
       }
     }, STOP_GRACE_MS);
     killTimer.unref?.();
@@ -95,6 +159,16 @@ export async function runProcess({ executable, args, cwd, prompt, signal }) {
     },
   );
 
+  const snapshot = (exitCode = null) => ({
+    stdout: stdout.text,
+    stderr: stderr.text,
+    exitCode,
+    truncated: stdout.overflow || stderr.overflow,
+    startedAt,
+    endedAt: Date.now(),
+    childStopped: processGroupState(managedRecord) === "stopped",
+  });
+
   try {
     if (signal.aborted) {
       stopChild();
@@ -111,29 +185,42 @@ export async function runProcess({ executable, args, cwd, prompt, signal }) {
 
     const outcome = await closed;
     const streamsOk = await streamsDone;
+    if (processGroupState(managedRecord) !== "stopped") {
+      stopChild();
+      await waitForProcessGroup(managedRecord, STOP_GRACE_MS * 2);
+    }
+
+    const captured = snapshot(outcome.code);
+    if (capture !== null && typeof capture === "object") {
+      Object.assign(capture, captured);
+    }
 
     if (signal.aborted) {
       throw signal.reason;
     }
 
     if (spawnError) {
-      return unknownFailure("spawn_failed");
+      return processFailure("spawn_failed", captured);
+    }
+
+    if (!captured.childStopped) {
+      return processFailure("descendants_running", captured);
     }
 
     if (!streamsOk) {
-      return unknownFailure("stream_error");
+      return processFailure("stream_error", captured);
     }
 
     if (stdinFailed) {
-      return unknownFailure("stdin_error");
+      return processFailure("stdin_error", captured);
     }
 
     if (stdout.overflow || stderr.overflow) {
-      return unknownFailure("output_limit");
+      return processFailure("output_limit", captured);
     }
 
     if (outcome.exitSignal) {
-      return unknownFailure("abnormal_termination");
+      return processFailure("abnormal_termination", captured);
     }
 
     return {
@@ -141,6 +228,10 @@ export async function runProcess({ executable, args, cwd, prompt, signal }) {
       stdout: stdout.text,
       stderr: stderr.text,
       exitCode: outcome.code,
+      truncated: false,
+      childStopped: true,
+      startedAt: captured.startedAt,
+      endedAt: captured.endedAt,
     };
   } finally {
     signal.removeEventListener("abort", onAbort);
@@ -149,6 +240,12 @@ export async function runProcess({ executable, args, cwd, prompt, signal }) {
     child.stdout?.removeAllListeners();
     child.stderr?.removeAllListeners();
     child.removeAllListeners();
+    if (
+      managed &&
+      (child.pid === undefined || processGroupState(managedRecord) === "stopped")
+    ) {
+      unregisterManagedChild(child);
+    }
   }
 }
 
@@ -239,4 +336,51 @@ export function collectBounded(stream, limit) {
       return Buffer.concat(chunks, captured).toString("utf8");
     },
   };
+}
+
+function processFailure(detail, captured) {
+  return {
+    ...unknownFailure(detail),
+    stdout: captured.stdout,
+    stderr: captured.stderr,
+    exitCode: captured.exitCode,
+    truncated: captured.truncated,
+    childStopped: captured.childStopped,
+    startedAt: captured.startedAt,
+    endedAt: captured.endedAt,
+  };
+}
+
+async function refreshManagedChild(record) {
+  if (processGroupState(record) === "stopped") {
+    managedChildren.delete(record);
+  }
+}
+
+async function waitForProcessGroup(managed, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (processGroupState(managed) === "stopped") {
+      return true;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  return processGroupState(managed) === "stopped";
+}
+
+function killProcessGroup(child, managed, signal) {
+  const pgid = managed?.pgid ?? child.pid;
+  try {
+    if (process.platform !== "win32" && pgid) {
+      process.kill(-pgid, signal);
+      return;
+    }
+  } catch {
+    // Fall through to killing the direct child.
+  }
+  try {
+    child.kill(signal);
+  } catch {
+    // The process may already have exited.
+  }
 }

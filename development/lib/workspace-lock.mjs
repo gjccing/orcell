@@ -2,67 +2,21 @@ import { randomBytes } from "node:crypto";
 import { open, readFile, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { resolveWorkspaceIdentity } from "./git-workspace.mjs";
-import { throwIfAborted } from "./process.mjs";
+import {
+  hasRunningManagedChildren,
+  throwIfAborted,
+} from "./process.mjs";
+
+export {
+  hasRunningManagedChildren,
+  processGroupState,
+  registerManagedChild,
+  unregisterManagedChild,
+} from "./process.mjs";
 
 const LOCK_NAME = "orcell-development.lock";
-const managedChildren = new Set();
 const ownerLeases = new Map();
 const releasePromises = new Map();
-
-export function registerManagedChild(child) {
-  const record = {
-    child,
-    pgid: typeof child?.pid === "number" ? child.pid : null,
-  };
-  managedChildren.add(record);
-  child.once?.("exit", () => {
-    void refreshManagedChild(record);
-  });
-  return record;
-}
-
-export function unregisterManagedChild(child) {
-  for (const record of managedChildren) {
-    if (record.child === child) {
-      managedChildren.delete(record);
-    }
-  }
-}
-
-export async function hasRunningManagedChildren() {
-  for (const record of [...managedChildren]) {
-    const state = processGroupState(record);
-    if (state !== "stopped") {
-      return true;
-    }
-    managedChildren.delete(record);
-  }
-  return false;
-}
-
-export function processGroupState(record) {
-  const child = record.child;
-  const parentRunning =
-    child.exitCode === null && child.signalCode === null;
-  if (process.platform === "win32" || record.pgid === null) {
-    if (parentRunning) {
-      return "running";
-    }
-    return "unknown";
-  }
-  try {
-    process.kill(-record.pgid, 0);
-    return "running";
-  } catch (error) {
-    if (error && typeof error === "object" && error.code === "ESRCH") {
-      return parentRunning ? "running" : "stopped";
-    }
-    if (error && typeof error === "object" && error.code === "EPERM") {
-      return "running";
-    }
-    return "unknown";
-  }
-}
 
 export async function acquireWorkspaceLock(request, signal) {
   const abortSignal = signal ?? new AbortController().signal;
@@ -216,12 +170,6 @@ export async function readWorkspaceLock(request, signal) {
     lockPath,
     workspace: identity.canonicalRoot,
   };
-}
-
-async function refreshManagedChild(record) {
-  if (processGroupState(record) === "stopped") {
-    managedChildren.delete(record);
-  }
 }
 
 async function readLockFile(lockPath) {

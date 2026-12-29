@@ -1,4 +1,5 @@
 import { getSignal } from "orcell/runtime";
+import { persistAdapterAudit } from "../lib/audit.mjs";
 import { collectBounded, runProcess, throwIfAborted, unknownFailure } from "../lib/process.mjs";
 import {
   isCursorSessionId,
@@ -47,19 +48,74 @@ export default async function cursorAdapter(input) {
     args.push("--resume", request.sessionId);
   }
 
-  const processResult = await runProcess({
-    executable: executableForTests ?? DEFAULT_EXECUTABLE,
-    args,
-    cwd: request.cwd,
-    prompt,
-    signal,
-  });
-
-  if (!processResult.ok) {
-    return processResult;
+  const capture = {};
+  const startedAt = new Date().toISOString();
+  let processResult;
+  try {
+    processResult = await runProcess({
+      executable: executableForTests ?? DEFAULT_EXECUTABLE,
+      args,
+      cwd: request.cwd,
+      prompt,
+      signal,
+      outputLimit: request.audit?.maxBytes,
+      capture,
+    });
+  } catch (error) {
+    await persistAdapterAudit({
+      audit: request.audit,
+      provider: "cursor",
+      model: request.model ?? null,
+      sessionId: readCursorSessionId(capture.stdout),
+      workspace: request.cwd,
+      prompt,
+      outputSchema: request.schema ?? null,
+      stdout: capture.stdout ?? "",
+      stderr: capture.stderr ?? "",
+      startedAt,
+      endedAt: new Date().toISOString(),
+      durationMs: durationMs(capture),
+      exitCode: capture.exitCode ?? null,
+      failure: { kind: "cancelled", retryAt: null, detail: "cancelled" },
+      usage: readCursorUsage(capture.stdout),
+      truncated: capture.truncated === true,
+      complete: false,
+    });
+    throw error;
   }
 
-  return parseCursorOutput(processResult, compiled.validate, request.sessionId);
+  const parsedJson = parseJsonObject(processResult.stdout ?? "");
+  const sessionId = readCursorSessionId(processResult.stdout);
+  const usage = readCursorUsage(processResult.stdout);
+  const parsed = processResult.ok
+    ? parseCursorOutput(processResult, compiled.validate, request.sessionId)
+    : {
+        ...unknownFailure(processResult.failure?.detail ?? "unknown_failure", sessionId),
+      };
+
+  const audit = await persistAdapterAudit({
+    audit: request.audit,
+    provider: "cursor",
+    model: request.model ?? null,
+    sessionId: parsed.sessionId ?? sessionId,
+    workspace: request.cwd,
+    prompt,
+    outputSchema: request.schema ?? null,
+    stdout: processResult.stdout ?? "",
+    stderr: processResult.stderr ?? "",
+    response: parsedJson,
+    structuredOutput: parsed.ok ? parsed.output : null,
+    startedAt,
+    endedAt: new Date().toISOString(),
+    durationMs: durationMs(processResult),
+    exitCode: processResult.exitCode ?? null,
+    failure: parsed.ok ? null : parsed.failure,
+    usage,
+    truncated: processResult.truncated === true,
+    complete: processResult.truncated !== true,
+  });
+
+  return attachAudit(parsed, request.audit, audit);
 }
 
 function buildCursorPrompt(request) {
@@ -135,6 +191,23 @@ function parseCursorOutput(processResult, validate, requestedSessionId) {
   };
 }
 
+function readCursorSessionId(stdout) {
+  const parsedJson = parseJsonObject(stdout ?? "");
+  const rawSessionId =
+    parsedJson !== null && typeof parsedJson.session_id === "string"
+      ? parsedJson.session_id
+      : null;
+  return isCursorSessionId(rawSessionId) ? rawSessionId : null;
+}
+
+function readCursorUsage(stdout) {
+  const parsedJson = parseJsonObject(stdout ?? "");
+  if (parsedJson === null || !isPlainObject(parsedJson.usage)) {
+    return null;
+  }
+  return parsedJson.usage;
+}
+
 function parseJsonObject(stdout) {
   try {
     const value = JSON.parse(stdout);
@@ -142,4 +215,31 @@ function parseJsonObject(stdout) {
   } catch {
     return null;
   }
+}
+
+function attachAudit(result, audit, written) {
+  if (audit?.enabled !== true) {
+    return result;
+  }
+  if (!written.ok) {
+    return {
+      ...unknownFailure("audit_write_failed", result.sessionId ?? null),
+      auditRef: written.auditRef,
+    };
+  }
+  return {
+    ...result,
+    auditRef: written.auditRef,
+  };
+}
+
+function durationMs(result) {
+  if (
+    Number.isFinite(result?.startedAt) &&
+    Number.isFinite(result?.endedAt) &&
+    result.endedAt >= result.startedAt
+  ) {
+    return result.endedAt - result.startedAt;
+  }
+  return null;
 }

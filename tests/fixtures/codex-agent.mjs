@@ -76,6 +76,37 @@ if (mode === "hang") {
     error: { code: "usage_limit_exceeded", reset_at: "2026-12-29T00:00:00Z" },
   });
   process.exit(1);
+} else if (mode === "quota-short") {
+  writeEvent({ type: "thread.started", thread_id: "codex-fixture-session" });
+  writeEvent({
+    type: "turn.failed",
+    error: {
+      code: "usage_limit_exceeded",
+      reset_at: process.env.ORCELL_CODEX_FIXTURE_RETRY_AT ?? "2026-12-29T00:00:30Z",
+    },
+  });
+  process.exit(1);
+} else if (mode === "quota-long") {
+  writeEvent({ type: "thread.started", thread_id: "codex-fixture-session" });
+  writeEvent({
+    type: "turn.failed",
+    error: {
+      code: "usage_limit_exceeded",
+      reset_at: process.env.ORCELL_CODEX_FIXTURE_RETRY_AT ?? "2026-12-30T00:00:00Z",
+    },
+  });
+  process.exit(1);
+} else if (mode === "quota-unknown") {
+  writeEvent({ type: "thread.started", thread_id: "codex-fixture-session" });
+  writeEvent({
+    type: "turn.failed",
+    error: { code: "usage_limit_exceeded" },
+  });
+  process.exit(1);
+} else if (mode === "session-then-fail") {
+  writeEvent({ type: "thread.started", thread_id: "codex-fixture-session" });
+  process.stdout.write("{not-json\n");
+  process.exit(1);
 } else if (mode === "rate-limit") {
   writeEvent({
     type: "error",

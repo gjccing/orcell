@@ -46,7 +46,40 @@ export async function readAgentRequest(input, adapterName) {
     request.sessionId = input.sessionId;
   }
 
+  if (input.audit !== undefined) {
+    request.audit = readAuditRequest(input.audit, adapterName);
+  }
+
   return request;
+}
+
+function readAuditRequest(value, adapterName) {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error(`${adapterName} adapter audit must be an object`);
+  }
+  if (value.enabled !== true) {
+    return { enabled: false };
+  }
+  if (typeof value.directory !== "string" || value.directory.trim() === "" || !isAbsolute(value.directory)) {
+    throw new Error(`${adapterName} adapter audit directory must be an absolute path`);
+  }
+  const audit = {
+    enabled: true,
+    directory: value.directory,
+  };
+  if (value.maxBytes !== undefined) {
+    if (!Number.isInteger(value.maxBytes) || value.maxBytes <= 0) {
+      throw new Error(`${adapterName} adapter audit maxBytes must be a positive integer`);
+    }
+    audit.maxBytes = value.maxBytes;
+  }
+  if (value.invocationId !== undefined) {
+    if (typeof value.invocationId !== "string" || value.invocationId.trim() === "") {
+      throw new Error(`${adapterName} adapter audit invocationId must be a nonblank string`);
+    }
+    audit.invocationId = value.invocationId;
+  }
+  return audit;
 }
 
 export function isPlainObject(value) {
