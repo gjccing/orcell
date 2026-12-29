@@ -147,7 +147,9 @@ export default async function codexAdapter(input) {
       exitCode: processResult.exitCode ?? null,
       failure: parsed.ok ? null : parsed.failure,
       usage: readCodexUsage(processResult.stdout),
-      complete: processResult.truncated !== true,
+      complete:
+        processResult.truncated !== true &&
+        audit.session?.writeFailed !== true,
     });
     return attachAudit(parsed, request.audit, written);
   } finally {

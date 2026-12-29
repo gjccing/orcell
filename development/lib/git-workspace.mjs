@@ -969,6 +969,12 @@ async function readChanges(cwd, signal) {
     const record = records[index];
     const code = record.slice(0, 2);
     const path = record.slice(3);
+    if (isProtectedPath(path)) {
+      if (code[0] === "R" || code[0] === "C" || code[1] === "R" || code[1] === "C") {
+        index += 1;
+      }
+      continue;
+    }
     if (code === "??") {
       untracked.push(path);
       continue;

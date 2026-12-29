@@ -121,7 +121,9 @@ export default async function cursorAdapter(input) {
     exitCode: processResult.exitCode ?? null,
     failure: parsed.ok ? null : parsed.failure,
     usage,
-    complete: processResult.truncated !== true,
+    complete:
+      processResult.truncated !== true &&
+      audit.session?.writeFailed !== true,
   });
 
   return attachAudit(parsed, request.audit, written);

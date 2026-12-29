@@ -8,6 +8,7 @@ import {
   readFile,
   rename,
   rm,
+  unlink,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -206,6 +207,26 @@ function restoreEnv(name, value) {
   } else {
     process.env[name] = value;
   }
+}
+
+async function writeCompleteAudit(directory, request) {
+  await mkdir(directory, { recursive: true });
+  const begun = await auditApi.beginAuditSession({
+    enabled: true,
+    directory,
+    invocationId: request.invocationId,
+    provider: request.provider,
+    workspace: request.workspace,
+    prompt: "audit prompt",
+    outputSchema: SCHEMA,
+  });
+  assert.equal(begun.ok, true);
+  const written = await auditApi.finalizeAuditSession(begun.session, {
+    sessionId: request.sessionId,
+    complete: true,
+  });
+  assert.equal(written.ok, true);
+  return written.auditRef;
 }
 
 async function launchCount(fixtureDirectory) {
@@ -643,6 +664,8 @@ test("uses a fixture clock for short waits, long waits and unknown recovery", as
     shortWaitMs: 60_000,
     attempt: 0,
     maxAttempts: 3,
+    safeToRetry: true,
+    previousInvocationComplete: true,
   });
   assert.equal(short.action, "wait");
   await recoveryApi.waitForRecovery(
@@ -828,6 +851,12 @@ test("completeInvocation rejects mismatched, duplicate and git outcomes", async 
       );
       assert.equal(wrongProvider.reason, "provider_mismatch");
 
+      const auditRef = await writeCompleteAudit(join(repo.root, "audit"), {
+        invocationId: "invoke-complete",
+        provider: "cursor",
+        workspace: repo.root,
+        sessionId: "11111111-1111-4111-8111-111111111111",
+      });
       const completed = await invocationApi.completeInvocation(
         {
           cwd: repo.root,
@@ -838,6 +867,7 @@ test("completeInvocation rejects mismatched, duplicate and git outcomes", async 
           provider: "cursor",
           sessionId: "11111111-1111-4111-8111-111111111111",
           result: "completed",
+          auditRef,
         },
         signal,
       );
@@ -1001,15 +1031,56 @@ test("rejects illegal recovery waits and rechecks restart identity", async () =>
     });
     const signal = new AbortController().signal;
     try {
-      const fingerprint = await gitApi.fingerprintWorkspace(repo.root, signal);
-      const inspection = await gitApi.inspectGit({ cwd: repo.root }, signal);
+      const missing = await invocationApi.recheckRestart(
+        {
+          cwd: repo.root,
+          lockOwnerToken: lock.lock.ownerToken,
+          state,
+        },
+        signal,
+      );
+      assert.equal(missing.ok, false);
+      assert.equal(missing.reason, "blocked");
+
+      const prepared = await invocationApi.prepareInvocation(
+        {
+          cwd: repo.root,
+          lockOwnerToken: lock.lock.ownerToken,
+          state,
+          provider: "cursor",
+          prompt: "restart evidence",
+          actionId: "invoke-restart",
+        },
+        signal,
+      );
+      assert.equal(prepared.ok, true);
+      const auditDirectory = await mkdtemp(join(tmpdir(), "orcell-restart-audit-"));
+      const auditRef = await writeCompleteAudit(auditDirectory, {
+        invocationId: "invoke-restart",
+        provider: "cursor",
+        workspace: repo.root,
+        sessionId: null,
+      });
+      const completed = await invocationApi.completeInvocation(
+        {
+          cwd: repo.root,
+          lockOwnerToken: lock.lock.ownerToken,
+          state,
+          actionId: "invoke-restart",
+          kind: "agent_invocation",
+          provider: "cursor",
+          result: "completed",
+          auditRef,
+        },
+        signal,
+      );
+      assert.equal(completed.ok, true);
+
       const ok = await invocationApi.recheckRestart(
         {
           cwd: repo.root,
           lockOwnerToken: lock.lock.ownerToken,
           state,
-          headSha: inspection.headSha,
-          contentFingerprint: fingerprint.fingerprint,
         },
         signal,
       );
@@ -1021,12 +1092,13 @@ test("rejects illegal recovery waits and rechecks restart identity", async () =>
           cwd: repo.root,
           lockOwnerToken: lock.lock.ownerToken,
           state,
-          headSha: inspection.headSha,
-          contentFingerprint: fingerprint.fingerprint,
         },
         signal,
       );
-      assert.equal(changed.reason, "workspace_changed");
+      assert.equal(changed.ok, false);
+      assert.equal(changed.reason, "blocked");
+      assert.equal(changed.detail, "workspace_changed");
+      await rm(auditDirectory, { recursive: true, force: true });
     } finally {
       await lock.release();
     }
@@ -1054,5 +1126,212 @@ test("does not report recovery success when checkpoint persistence fails", async
     assert.equal(applied.ok, false);
     const loaded = await stateApi.loadRun(state);
     assert.equal(loaded.state.status, "initialized");
+  });
+});
+
+test("does not treat failed or missing audit files as complete evidence", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "orcell-audit-integrity-"));
+  try {
+    const begun = await auditApi.beginAuditSession({
+      enabled: true,
+      directory,
+      invocationId: "integrity-1",
+      provider: "cursor",
+      workspace: process.cwd(),
+      prompt: "integrity prompt",
+      outputSchema: SCHEMA,
+    });
+    assert.equal(begun.ok, true);
+    await begun.session.stdoutHandle.close();
+    const appended = await auditApi.appendAuditStdout(begun.session, "chunk");
+    assert.equal(appended.ok, false);
+    const written = await auditApi.finalizeAuditSession(begun.session, {
+      complete: true,
+    });
+    assert.equal(written.ok, true);
+    const loaded = await auditApi.readAuditRecord(written.auditRef.path);
+    assert.equal(loaded.ok, true);
+    assert.equal(loaded.record.complete, false);
+    const verifiedWrite = await auditApi.verifyAuditReference({
+      path: written.auditRef.path,
+      hash: written.auditRef.hash,
+      invocationId: "integrity-1",
+    });
+    assert.equal(verifiedWrite.ok, false);
+    assert.equal(verifiedWrite.reason, "audit_incomplete");
+
+    const complete = await writeCompleteAudit(directory, {
+      invocationId: "integrity-2",
+      provider: "cursor",
+      workspace: process.cwd(),
+      sessionId: null,
+    });
+    await writeFile(join(directory, "integrity-2", "schema.json"), "{}\n");
+    const schemaMismatch = await auditApi.verifyAuditReference({
+      path: complete.path,
+      hash: complete.hash,
+      invocationId: "integrity-2",
+    });
+    assert.equal(schemaMismatch.reason, "audit_hash_mismatch");
+
+    const partial = await writeCompleteAudit(directory, {
+      invocationId: "integrity-3",
+      provider: "cursor",
+      workspace: process.cwd(),
+      sessionId: null,
+    });
+    await unlink(join(directory, "integrity-3", "stdout.log"));
+    const missing = await auditApi.verifyAuditReference({
+      path: partial.path,
+      hash: partial.hash,
+      invocationId: "integrity-3",
+    });
+    assert.equal(missing.ok, false);
+    assert.equal(missing.reason, "audit_incomplete");
+    const readable = await auditApi.readAuditRecord(partial.path);
+    assert.equal(readable.ok, true);
+    assert.equal(readable.record.complete, false);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("rejects foreign audit references and unconfirmed resume sessions", async () => {
+  await withRepo(async (repo) => {
+    const state = await initializeRun(repo);
+    const lock = await lockApi.acquireWorkspaceLock({
+      cwd: repo.root,
+      planId: state.planId,
+      runId: state.runId,
+    });
+    const signal = new AbortController().signal;
+    try {
+      await stateApi.updateRun({
+        ...state,
+        patch: {
+          agent: "cursor",
+          sessionId: "11111111-1111-4111-8111-111111111111",
+        },
+      });
+      const prepared = await invocationApi.prepareInvocation(
+        {
+          cwd: repo.root,
+          lockOwnerToken: lock.lock.ownerToken,
+          state,
+          provider: "cursor",
+          prompt: "resume me",
+          actionId: "invoke-resume",
+        },
+        signal,
+      );
+      assert.equal(prepared.ok, true);
+
+      const foreign = await writeCompleteAudit(join(repo.root, "audit"), {
+        invocationId: "other-invoke",
+        provider: "cursor",
+        workspace: repo.root,
+        sessionId: "11111111-1111-4111-8111-111111111111",
+      });
+      const foreignComplete = await invocationApi.completeInvocation(
+        {
+          cwd: repo.root,
+          lockOwnerToken: lock.lock.ownerToken,
+          state,
+          actionId: "invoke-resume",
+          kind: "agent_invocation",
+          provider: "cursor",
+          sessionId: "11111111-1111-4111-8111-111111111111",
+          result: "completed",
+          auditRef: foreign,
+        },
+        signal,
+      );
+      assert.equal(foreignComplete.reason, "audit_identity_mismatch");
+
+      const matching = await writeCompleteAudit(join(repo.root, "audit"), {
+        invocationId: "invoke-resume",
+        provider: "cursor",
+        workspace: repo.root,
+        sessionId: "22222222-2222-4222-8222-222222222222",
+      });
+      const sessionMismatch = await invocationApi.completeInvocation(
+        {
+          cwd: repo.root,
+          lockOwnerToken: lock.lock.ownerToken,
+          state,
+          actionId: "invoke-resume",
+          kind: "agent_invocation",
+          provider: "cursor",
+          sessionId: "22222222-2222-4222-8222-222222222222",
+          result: "completed",
+          auditRef: matching,
+        },
+        signal,
+      );
+      assert.equal(sessionMismatch.reason, "session_mismatch");
+    } finally {
+      await lock.release();
+    }
+  });
+});
+
+test("applies retry limits and persisted evidence to the wait path", async () => {
+  const unsafeWait = recoveryApi.decideRecovery({
+    failure: {
+      kind: "rate_limited",
+      retryAt: "2026-12-29T08:00:20.000Z",
+    },
+    now: Date.parse("2026-12-29T08:00:00.000Z"),
+    shortWaitMs: 60_000,
+    attempt: 0,
+    maxAttempts: 3,
+  });
+  assert.equal(unsafeWait.action, "blocked");
+
+  const limitedWait = recoveryApi.decideRecovery({
+    failure: {
+      kind: "rate_limited",
+      retryAt: "2026-12-29T08:00:20.000Z",
+    },
+    now: Date.parse("2026-12-29T08:00:00.000Z"),
+    shortWaitMs: 60_000,
+    attempt: 3,
+    maxAttempts: 3,
+    safeToRetry: true,
+    previousInvocationComplete: true,
+  });
+  assert.equal(limitedWait.action, "pause");
+  assert.equal(limitedWait.reason, "retry_limit");
+
+  await withRepo(async (repo) => {
+    const state = await initializeRun(repo);
+    const lock = await lockApi.acquireWorkspaceLock({
+      cwd: repo.root,
+      planId: state.planId,
+      runId: state.runId,
+    });
+    try {
+      const applied = await invocationApi.applyRecoveryDecision({
+        cwd: repo.root,
+        lockOwnerToken: lock.lock.ownerToken,
+        state,
+        recovery: {
+          failure: {
+            kind: "rate_limited",
+            retryAt: "2026-12-29T08:00:20.000Z",
+          },
+          now: Date.parse("2026-12-29T08:00:00.000Z"),
+          shortWaitMs: 60_000,
+          attempt: 0,
+          maxAttempts: 3,
+          safeToRetry: true,
+          previousInvocationComplete: true,
+        },
+      });
+      assert.equal(applied.ok, false);
+      assert.equal(applied.action, "blocked");
+    } finally {
+      await lock.release();
+    }
   });
 });

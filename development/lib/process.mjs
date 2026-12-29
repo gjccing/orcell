@@ -282,7 +282,12 @@ export function collectBounded(stream, limit, onChunk = null) {
       overflow = true;
     }
     if (typeof onChunk === "function") {
-      writes = writes.then(() => onChunk(buffer)).catch(() => {});
+      writes = writes.then(async () => {
+        const result = await onChunk(buffer);
+        if (result && result.ok === false) {
+          throw new Error(result.reason ?? "audit_write_failed");
+        }
+      });
     }
   };
 
@@ -312,13 +317,17 @@ export function collectBounded(stream, limit, onChunk = null) {
     const onEnd = () => {
       ended = true;
       settle(() => {
-        writes.then(resolve, resolve);
+        writes.then(resolve, (error) => {
+          reject(error);
+        });
       });
     };
     const onClose = () => {
       if (ended || stream.readableEnded) {
         settle(() => {
-          writes.then(resolve, resolve);
+          writes.then(resolve, (error) => {
+            reject(error);
+          });
         });
         return;
       }

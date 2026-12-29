@@ -122,10 +122,11 @@ export function decideRecovery(request) {
       });
     }
     if (waitMs <= shortWaitMs) {
-      return decision("wait", {
+      return retryDecision(request, attempt, maxAttempts, {
         reason: "short_wait",
         retryAt,
         waitMs,
+        action: "wait",
       });
     }
     return decision("pause", {
@@ -169,6 +170,9 @@ function retryDecision(request, attempt, maxAttempts, extras) {
   }
   if (attempt >= maxAttempts) {
     return decision("pause", { reason: "retry_limit" });
+  }
+  if (extras.action === "wait") {
+    return decision("wait", extras);
   }
   return decision("retry", extras);
 }

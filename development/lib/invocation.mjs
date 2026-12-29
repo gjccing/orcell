@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { open, readFile } from "node:fs/promises";
+import { open, readFile, realpath, writeFile } from "node:fs/promises";
 import { verifyAuditReference } from "./audit.mjs";
 import { fingerprintWorkspace, inspectGit } from "./git-workspace.mjs";
 import { isCursorSessionId, isCodexSessionId } from "./request.mjs";
@@ -155,6 +155,10 @@ export async function prepareInvocation(request, signal) {
   if (!promptRecord.ok) {
     return promptRecord;
   }
+  const evidence = await persistEnvironmentEvidence(request, identity, signal);
+  if (!evidence.ok) {
+    return evidence;
+  }
 
   const reservedBudget = {
     ...budget,
@@ -229,7 +233,16 @@ export async function completeInvocation(request, signal) {
       unfinishedIntent: true,
     };
   }
-  if (request.sessionId !== undefined && request.sessionId !== null) {
+  if (identity.state.sessionId !== null) {
+    if (request.sessionId !== identity.state.sessionId) {
+      return {
+        ok: false,
+        reason: "session_mismatch",
+        state: identity.state,
+        unfinishedIntent: true,
+      };
+    }
+  } else if (request.sessionId !== undefined && request.sessionId !== null) {
     if (
       (request.provider === "cursor" && !isCursorSessionId(request.sessionId)) ||
       (request.provider === "codex" && !isCodexSessionId(request.sessionId))
@@ -242,21 +255,47 @@ export async function completeInvocation(request, signal) {
       };
     }
   }
-  if (request.auditRef !== undefined && request.auditRef !== null) {
-    const verified = await verifyAuditReference({
-      path: request.auditRef.path,
-      hash: request.auditRef.hash,
-      invocationId: request.auditRef.invocationId ?? request.actionId,
-      directory: request.auditDirectory,
-    });
-    if (!verified.ok) {
-      return {
-        ok: false,
-        reason: verified.reason,
-        state: identity.state,
-        unfinishedIntent: true,
-      };
-    }
+  if (request.auditRef === undefined || request.auditRef === null) {
+    return {
+      ok: false,
+      reason: "audit_required",
+      state: identity.state,
+      unfinishedIntent: true,
+    };
+  }
+  const verified = await verifyAuditReference({
+    path: request.auditRef.path,
+    hash: request.auditRef.hash,
+    invocationId: pending.actionId,
+    directory: request.auditDirectory,
+  });
+  if (!verified.ok) {
+    return {
+      ok: false,
+      reason: verified.reason,
+      state: identity.state,
+      unfinishedIntent: true,
+    };
+  }
+  if (
+    verified.record.invocationId !== pending.actionId ||
+    verified.record.provider !== request.provider ||
+    !(await sameWorkspace(
+      verified.record.workspace,
+      identity.inspection.canonicalRoot,
+    )) ||
+    (identity.state.sessionId !== null &&
+      verified.record.sessionId !== identity.state.sessionId) ||
+    (request.sessionId !== undefined &&
+      request.sessionId !== null &&
+      verified.record.sessionId !== request.sessionId)
+  ) {
+    return {
+      ok: false,
+      reason: "audit_identity_mismatch",
+      state: identity.state,
+      unfinishedIntent: true,
+    };
   }
 
   const budget = normalizeBudget(identity.state.budget);
@@ -344,48 +383,55 @@ export async function recheckRestart(request, signal) {
       resumeAt: identity.state.resumeAt,
     };
   }
-  const expectedHead =
-    request.headSha ?? identity.state.candidateSha ?? identity.state.baseSha;
-  if (expectedHead !== null && identity.inspection.headSha !== expectedHead) {
-    return { ok: false, reason: "head_mismatch", state: identity.state };
-  }
-  if (request.remoteSha !== undefined) {
-    if (identity.inspection.remoteQuery === "failed") {
-      return { ok: false, reason: "remote_unavailable", state: identity.state };
-    }
-    if (identity.inspection.remoteSha !== request.remoteSha) {
-      return { ok: false, reason: "remote_mismatch", state: identity.state };
-    }
-  }
-  const fingerprint = await fingerprintWorkspace(request.cwd, signal);
-  const expectedFingerprint =
-    request.contentFingerprint ?? request.workspaceFingerprint ?? null;
-  if (
-    expectedFingerprint !== null &&
-    fingerprint.fingerprint !== expectedFingerprint
-  ) {
+  const evidence = await loadEnvironmentEvidence(request.state);
+  if (!evidence.ok) {
     return {
       ok: false,
-      reason: "workspace_changed",
+      reason: "blocked",
+      detail: evidence.reason,
       state: identity.state,
     };
   }
-  const budget = normalizeBudget(identity.state.budget);
-  if (budget.limit !== null && (budget.remaining ?? 0) <= 0) {
-    return { ok: false, reason: "budget_exhausted", state: identity.state };
+  if (
+    evidence.evidence.planHash !== identity.state.planHash ||
+    evidence.evidence.workspace !== identity.inspection.canonicalRoot ||
+    evidence.evidence.branch !== identity.inspection.branch ||
+    evidence.evidence.headSha !== identity.inspection.headSha ||
+    evidence.evidence.remoteQuery !== identity.inspection.remoteQuery ||
+    evidence.evidence.remoteSha !== identity.inspection.remoteSha
+  ) {
+    return {
+      ok: false,
+      reason: "blocked",
+      detail: "environment_mismatch",
+      state: identity.state,
+    };
   }
-  if (request.sessionId !== undefined) {
+  const fingerprint = await fingerprintWorkspace(request.cwd, signal);
+  if (fingerprint.fingerprint !== evidence.evidence.fingerprint) {
+    return {
+      ok: false,
+      reason: "blocked",
+      detail: "workspace_changed",
+      state: identity.state,
+    };
+  }
+  if (evidence.evidence.sessionId !== null) {
     const resume = verifyResumeIdentity({
-      provider: request.provider,
+      provider: evidence.evidence.provider,
       sessionProvider: identity.state.agent,
-      sessionId: request.sessionId,
-      confirmedSessionId: identity.state.sessionId,
+      sessionId: identity.state.sessionId,
+      confirmedSessionId: evidence.evidence.sessionId,
       workspace: identity.inspection.canonicalRoot,
       sessionWorkspace: identity.state.workspace,
     });
     if (!resume.ok) {
-      return { ...resume, state: identity.state };
+      return { ...resume, action: "blocked", state: identity.state };
     }
+  }
+  const budget = normalizeBudget(identity.state.budget);
+  if (budget.limit !== null && (budget.remaining ?? 0) <= 0) {
+    return { ok: false, reason: "budget_exhausted", state: identity.state };
   }
   if (identity.state.pendingAction?.status === "intent") {
     return {
@@ -406,7 +452,10 @@ export async function recheckRestart(request, signal) {
 
 export async function applyRecoveryDecision(request) {
   const decision = decideRecovery(request.recovery);
-  if (decision.action === "retry" && request.recovery?.safeToRetry !== true) {
+  if (
+    (decision.action === "retry" || decision.action === "wait") &&
+    request.recovery?.safeToRetry !== true
+  ) {
     return {
       action: "blocked",
       reason: "uncertain_result",
@@ -415,6 +464,25 @@ export async function applyRecoveryDecision(request) {
       waitMs: 0,
       ok: false,
     };
+  }
+  if (decision.action === "retry" || decision.action === "wait") {
+    const rechecked = await recheckRestart(
+      request,
+      request.signal ?? new AbortController().signal,
+    );
+    if (!rechecked.ok) {
+      return {
+        action: "blocked",
+        reason: rechecked.reason === "blocked"
+          ? rechecked.detail ?? "blocked"
+          : rechecked.reason,
+        retryAt: null,
+        resumeAt: null,
+        waitMs: 0,
+        ok: false,
+        state: rechecked.state ?? request.state,
+      };
+    }
   }
   if (decision.action === "pause" || decision.action === "blocked") {
     const updated = await updateRun({
@@ -436,6 +504,56 @@ export async function applyRecoveryDecision(request) {
     return { ...decision, ok: true, state: updated.state };
   }
   return { ...decision, ok: true };
+}
+
+async function persistEnvironmentEvidence(request, identity, signal) {
+  const fingerprint = await fingerprintWorkspace(request.cwd, signal);
+  const evidence = {
+    planHash: identity.state.planHash,
+    workspace: identity.inspection.canonicalRoot,
+    branch: identity.inspection.branch,
+    headSha: identity.inspection.headSha,
+    remoteQuery: identity.inspection.remoteQuery,
+    remoteSha: identity.inspection.remoteSha,
+    fingerprint: fingerprint.fingerprint,
+    provider: request.provider,
+    sessionId: identity.state.sessionId,
+  };
+  try {
+    const file = await resolveSafeRunFile(request.state, "environment.json");
+    await writeFile(file.path, `${JSON.stringify(evidence, null, 2)}\n`, {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    return { ok: true, evidence };
+  } catch {
+    return { ok: false, reason: "evidence_persist_failed" };
+  }
+}
+
+async function loadEnvironmentEvidence(state) {
+  try {
+    const file = await resolveSafeRunFile(state, "environment.json");
+    const text = await readFile(file.path, "utf8");
+    const evidence = JSON.parse(text);
+    if (
+      evidence === null ||
+      typeof evidence !== "object" ||
+      typeof evidence.planHash !== "string" ||
+      typeof evidence.workspace !== "string" ||
+      typeof evidence.branch !== "string" ||
+      typeof evidence.headSha !== "string" ||
+      (evidence.remoteQuery !== "ok" && evidence.remoteQuery !== "failed") ||
+      !("remoteSha" in evidence) ||
+      typeof evidence.fingerprint !== "string" ||
+      typeof evidence.provider !== "string"
+    ) {
+      return { ok: false, reason: "evidence_missing" };
+    }
+    return { ok: true, evidence };
+  } catch {
+    return { ok: false, reason: "evidence_missing" };
+  }
 }
 
 async function persistInvocationPrompt(request) {
@@ -486,6 +604,17 @@ async function writeExclusiveOrMatch(path, contents) {
     if (existing !== contents) {
       throw error;
     }
+  }
+}
+
+async function sameWorkspace(left, right) {
+  if (typeof left !== "string" || typeof right !== "string") {
+    return false;
+  }
+  try {
+    return (await realpath(left)) === (await realpath(right));
+  } catch {
+    return left === right;
   }
 }
 
