@@ -83,6 +83,19 @@ export const reviewerSchema = {
   },
 };
 
+export const implementerSchema = {
+  type: "object",
+  additionalProperties: false,
+  required: ["role", "phase", "status", "summary", "reason"],
+  properties: {
+    role: { type: "string", enum: ["implementer"] },
+    phase: { type: "string" },
+    status: { type: "string", enum: ["completed", "blocked"] },
+    summary: { type: ["string", "null"] },
+    reason: { type: ["string", "null"] },
+  },
+};
+
 export function preparePlanner(input) {
   const request = readRoleRequest(input, "planner");
   return {
@@ -96,6 +109,28 @@ export function preparePlanner(input) {
       "Read the confirmed phase specification and relevant design decisions.",
       "If a decision is still open, return status decision_request.",
       "Otherwise return status ready and a self-contained Cursor implementation prompt.",
+      "----- BEGIN CALLER PROMPT -----",
+      request.prompt,
+      "----- END CALLER PROMPT -----",
+    ].join("\n"),
+  };
+}
+
+export function prepareImplementer(input) {
+  const request = readRoleRequest(input, "implementer");
+  return {
+    ...request,
+    schema: implementerSchema,
+    prompt: [
+      "Role: implementer",
+      `Phase: ${request.phase}`,
+      "Return only JSON that matches the supplied output schema.",
+      "Read development/roles/implementer.md and follow that implementer role.",
+      "Implement only the confirmed planner prompt.",
+      "You may run local checks that help the implementation.",
+      "Do not commit, push, create a branch, or open a pull request.",
+      "Do not call a reviewer.",
+      "Do not switch provider or model.",
       "----- BEGIN CALLER PROMPT -----",
       request.prompt,
       "----- END CALLER PROMPT -----",
@@ -152,6 +187,13 @@ export function interpretReviewerResult(result, request) {
   return validateReviewer(result.output, request, result);
 }
 
+export function interpretImplementerResult(result, request) {
+  if (!result.ok) {
+    return result;
+  }
+  return validateImplementer(result.output, request, result);
+}
+
 function readRoleRequest(input, role) {
   if (input === null || typeof input !== "object" || Array.isArray(input)) {
     throw new Error(`${role} helper input must be an object`);
@@ -188,6 +230,28 @@ function validatePlanner(output, request, result) {
   }
   if (output.status === "decision_request") {
     if (output.prompt !== null || !isDecision(output.decision)) {
+      return withSession(unknownFailure("invalid_structured_output"), result);
+    }
+    return success(result, output);
+  }
+  return withSession(unknownFailure("invalid_structured_output"), result);
+}
+
+function validateImplementer(output, request, result) {
+  if (!isPlainObject(output)) {
+    return withSession(unknownFailure("invalid_structured_output"), result);
+  }
+  if (output.role !== "implementer" || output.phase !== request.phase) {
+    return withSession(unknownFailure("scope_mismatch"), result);
+  }
+  if (output.status === "completed") {
+    if (!isNonblankString(output.summary) || output.reason !== null) {
+      return withSession(unknownFailure("invalid_structured_output"), result);
+    }
+    return success(result, output);
+  }
+  if (output.status === "blocked") {
+    if (output.summary !== null || !isNonblankString(output.reason)) {
       return withSession(unknownFailure("invalid_structured_output"), result);
     }
     return success(result, output);

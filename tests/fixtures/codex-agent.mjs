@@ -440,6 +440,28 @@ if (mode === "hang") {
     item: { id: "item_2", type: "agent_message", text: "plain agent text" },
   });
   writeEvent({ type: "turn.completed", usage: { input_tokens: 1, output_tokens: 1 } });
+} else if (mode === "implement-success") {
+  const failing = stdin.includes("VERIFICATION FAILURE") || stdin.includes("REVIEW FINDINGS");
+  writeImplementerWork(stdin, failing ? "pass" : "implemented");
+  writeJsonl(successImplementer(stdin));
+} else if (mode === "implement-fail-tests") {
+  writeImplementerWork(stdin, "fail");
+  writeJsonl(successImplementer(stdin));
+} else if (mode === "implement-pass-tests") {
+  writeImplementerWork(stdin, "pass");
+  writeJsonl(successImplementer(stdin));
+} else if (mode === "implement-illegal") {
+  writeJsonl({
+    ...successImplementer(stdin),
+    extra: true,
+  });
+} else if (mode === "implement-commit") {
+  writeImplementerWork(stdin, "committed");
+  writeJsonl(successImplementer(stdin));
+} else if (stdin.includes("Role: implementer")) {
+  const failing = stdin.includes("VERIFICATION FAILURE") || stdin.includes("REVIEW FINDINGS");
+  writeImplementerWork(stdin, failing ? "pass" : "implemented");
+  writeJsonl(successImplementer(stdin));
 } else if (stdin.includes("Role: reviewer")) {
   writeJsonl(successReview(stdin, "PASS"));
 } else if (stdin.includes("Role: planner")) {
@@ -456,6 +478,23 @@ function successPlanner(stdinText) {
     prompt: "Implement the assigned phase.",
     decision: null,
   };
+}
+
+function successImplementer(stdinText) {
+  return {
+    role: "implementer",
+    phase: readField(stdinText, "Phase"),
+    status: "completed",
+    summary: "Implemented the assigned change.",
+    reason: null,
+  };
+}
+
+function writeImplementerWork(stdinText, contents) {
+  writeFileSync(join(process.cwd(), "work.txt"), `${contents}\n`);
+  if (stdinText.includes("REVIEW FINDINGS")) {
+    writeFileSync(join(process.cwd(), "review-fix.txt"), "fixed\n");
+  }
 }
 
 function successReview(stdinText, verdict) {
@@ -489,8 +528,18 @@ function writeJsonl(output) {
   writeJsonlText(JSON.stringify(output));
 }
 
+function sessionForRole() {
+  if (stdin.includes("Role: implementer")) {
+    return "codex-implementer-session";
+  }
+  if (stdin.includes("Role: reviewer")) {
+    return "codex-reviewer-session";
+  }
+  return "codex-fixture-session";
+}
+
 function writeJsonlText(text) {
-  writeEvent({ type: "thread.started", thread_id: "codex-fixture-session" });
+  writeEvent({ type: "thread.started", thread_id: sessionForRole() });
   writeEvent({ type: "turn.started" });
   writeEvent({
     type: "item.completed",

@@ -92,6 +92,28 @@ if (mode === "hang") {
     prompt: "Implement the assigned phase.",
     decision: null,
   }));
+} else if (mode === "implement-success" || stdin.includes("Role: implementer")) {
+  const failing = stdin.includes("VERIFICATION FAILURE") || stdin.includes("REVIEW FINDINGS");
+  writeFileSync(join(process.cwd(), "work.txt"), `${failing || mode === "implement-pass-tests" ? "pass" : mode === "implement-fail-tests" ? "fail" : "implemented"}\n`);
+  if (stdin.includes("REVIEW FINDINGS")) {
+    writeFileSync(join(process.cwd(), "review-fix.txt"), "fixed\n");
+  }
+  writeResult(JSON.stringify({
+    role: "implementer",
+    phase: readField(stdin, "Phase"),
+    status: "completed",
+    summary: "Implemented the assigned change.",
+    reason: null,
+  }), sessionForCursor(stdin));
+} else if (mode === "implement-illegal") {
+  writeResult(JSON.stringify({
+    role: "implementer",
+    phase: readField(stdin, "Phase"),
+    status: "completed",
+    summary: "Implemented the assigned change.",
+    reason: null,
+    extra: true,
+  }), sessionForCursor(stdin));
 } else if (mode === "quota-text") {
   process.stderr.write("quota exceeded please retry\n");
   process.exit(1);
@@ -119,6 +141,20 @@ function callerPrompt(stdinText) {
 function readField(text, label) {
   const match = text.match(new RegExp(`^${label}: (.+)$`, "m"));
   return match?.[1] ?? "";
+}
+
+function sessionForCursor(stdinText) {
+  const resumeIndex = process.argv.indexOf("--resume");
+  if (resumeIndex !== -1 && process.argv[resumeIndex + 1]) {
+    return process.argv[resumeIndex + 1];
+  }
+  if (stdinText.includes("Role: implementer")) {
+    return "33333333-3333-4333-8333-333333333333";
+  }
+  if (stdinText.includes("Role: reviewer")) {
+    return "44444444-4444-4444-8444-444444444444";
+  }
+  return "11111111-1111-4111-8111-111111111111";
 }
 
 function writeResult(
