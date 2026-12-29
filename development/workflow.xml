@@ -26,7 +26,7 @@
             maxAttempts: 3,
             shortWaitMs: 5 * 60 * 60 * 1000,
             remote: "origin",
-            branch: "rewrite/clean-restart",
+            branch: "main",
             cursorEnvironmentName: "Orcell",
             codexEnvironmentId: "",
             human: "discord",

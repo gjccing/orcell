@@ -4,7 +4,7 @@ Read [AGENTS.md](../AGENTS.md), [progress.json](progress.json), the assigned rol
 
 ## Current baseline
 
-`gjccing/orcell` on `rewrite/clean-restart`. The last verified code baseline is [324ab77](https://github.com/gjccing/orcell/commit/324ab776ad921359cb243c0d4a3d4a78f7345d60), 712 passing runtime tests plus type checks. That count is historical. Always report the actual head and actual checks. Use the branch tip including documentation changes. Never check out the baseline to discard later work.
+`gjccing/orcell` on `main`. The last verified code baseline is [324ab77](https://github.com/gjccing/orcell/commit/324ab776ad921359cb243c0d4a3d4a78f7345d60), 712 passing runtime tests plus type checks. That count is historical. Always report the actual head and actual checks. Use the branch tip including documentation changes. Never check out the baseline to discard later work.
 
 | Need | Read first |
 | --- | --- |

@@ -775,7 +775,7 @@ function normalizeSettings(settings) {
     maxAttempts: settings.maxAttempts ?? 3,
     shortWaitMs: settings.shortWaitMs ?? FIVE_HOURS_MS,
     remote: settings.remote ?? "origin",
-    branch: settings.branch ?? "rewrite/clean-restart",
+    branch: settings.branch ?? "main",
     cursorEnvironmentName: settings.cursorEnvironmentName ?? "Orcell",
     codexEnvironmentId: settings.codexEnvironmentId ?? "",
     repositoryUrl: settings.repositoryUrl,
