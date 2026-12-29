@@ -346,6 +346,10 @@ export async function saveIntent(request) {
       request.attempts !== undefined ? request.attempts : current.state.attempts,
     budget: request.budget !== undefined ? request.budget : current.state.budget,
     agent: request.agent !== undefined ? request.agent : current.state.agent,
+    sessionId:
+      request.sessionId !== undefined
+        ? request.sessionId
+        : current.state.sessionId,
     pendingAction,
     updatedAt: timestamp,
     history: [

@@ -87,6 +87,8 @@ export async function runProcess({
   outputLimit = OUTPUT_LIMIT_BYTES,
   capture = null,
   managed = true,
+  onStdout = null,
+  onStderr = null,
 }) {
   throwIfAborted(signal);
 
@@ -103,8 +105,8 @@ export async function runProcess({
     pgid: typeof child.pid === "number" ? child.pid : null,
   };
 
-  const stdout = collectBounded(child.stdout, outputLimit);
-  const stderr = collectBounded(child.stderr, outputLimit);
+  const stdout = collectBounded(child.stdout, outputLimit, onStdout);
+  const stderr = collectBounded(child.stderr, outputLimit, onStderr);
   const startedAt = Date.now();
 
   let spawnError = null;
@@ -249,11 +251,12 @@ export async function runProcess({
   }
 }
 
-export function collectBounded(stream, limit) {
+export function collectBounded(stream, limit, onChunk = null) {
   const chunks = [];
   let captured = 0;
   let total = 0;
   let overflow = false;
+  let writes = Promise.resolve();
 
   if (stream === null) {
     return {
@@ -277,6 +280,9 @@ export function collectBounded(stream, limit) {
     }
     if (total > limit) {
       overflow = true;
+    }
+    if (typeof onChunk === "function") {
+      writes = writes.then(() => onChunk(buffer)).catch(() => {});
     }
   };
 
@@ -305,11 +311,15 @@ export function collectBounded(stream, limit) {
 
     const onEnd = () => {
       ended = true;
-      settle(resolve);
+      settle(() => {
+        writes.then(resolve, resolve);
+      });
     };
     const onClose = () => {
       if (ended || stream.readableEnded) {
-        settle(resolve);
+        settle(() => {
+          writes.then(resolve, resolve);
+        });
         return;
       }
       settle(() => {

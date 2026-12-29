@@ -362,6 +362,7 @@ test("keeps audit records for failure, cancellation, truncation and write failur
     const blockedDir = join(auditDirectory, "not-a-directory");
     await writeFile(blockedDir, "nope\n");
     process.env.ORCELL_CURSOR_FIXTURE_MODE = "success";
+    const before = await launchCount(process.env.ORCELL_CURSOR_FIXTURE_DIR);
     const writeFailed = await runWorkflow(cursorArtifact.entryPath, {
       prompt: "write fail",
       cwd: process.cwd(),
@@ -376,6 +377,7 @@ test("keeps audit records for failure, cancellation, truncation and write failur
     });
     assert.equal(writeFailed.ok, false);
     assert.equal(writeFailed.failure.detail, "audit_write_failed");
+    assert.equal(await launchCount(process.env.ORCELL_CURSOR_FIXTURE_DIR), before);
   });
 });
 
@@ -674,15 +676,25 @@ test("uses a fixture clock for short waits, long waits and unknown recovery", as
   const retry = recoveryApi.decideRecovery({
     failure: { kind: "network_error", retryAt: null },
     safeToRetry: true,
+    previousInvocationComplete: true,
     attempt: 1,
     maxAttempts: 3,
   });
   assert.equal(retry.action, "retry");
   assert.equal(retry.waitMs, 2_000);
 
+  const unsafe = recoveryApi.decideRecovery({
+    failure: { kind: "network_error", retryAt: null },
+    previousInvocationComplete: true,
+    attempt: 1,
+    maxAttempts: 3,
+  });
+  assert.equal(unsafe.action, "blocked");
+
   const limited = recoveryApi.decideRecovery({
     failure: { kind: "network_error", retryAt: null },
     safeToRetry: true,
+    previousInvocationComplete: true,
     attempt: 3,
     maxAttempts: 3,
   });
@@ -747,5 +759,300 @@ test("refuses to release the workspace lock while an agent process group is runn
       const released = await lock.release();
       assert.equal(released.ok, true);
     });
+  });
+});
+
+test("completeInvocation rejects mismatched, duplicate and git outcomes", async () => {
+  await withRepo(async (repo) => {
+    const state = await initializeRun(repo);
+    const lock = await lockApi.acquireWorkspaceLock({
+      cwd: repo.root,
+      planId: state.planId,
+      runId: state.runId,
+    });
+    const signal = new AbortController().signal;
+    try {
+      await stateApi.updateRun({
+        ...state,
+        patch: {
+          budget: {
+            remaining: 2,
+            limit: 2,
+            maxAttempts: 3,
+            usedInvocations: 0,
+            reserved: 0,
+            usage: invocationApi.emptyUsage(),
+          },
+        },
+      });
+      const prepared = await invocationApi.prepareInvocation(
+        {
+          cwd: repo.root,
+          lockOwnerToken: lock.lock.ownerToken,
+          state,
+          provider: "cursor",
+          prompt: "complete me",
+          actionId: "invoke-complete",
+        },
+        signal,
+      );
+      assert.equal(prepared.ok, true);
+      const promptText = await readFile(prepared.promptRef, "utf8");
+      assert.equal(promptText, "complete me");
+
+      const wrongId = await invocationApi.completeInvocation(
+        {
+          cwd: repo.root,
+          lockOwnerToken: lock.lock.ownerToken,
+          state,
+          actionId: "other-action",
+          kind: "agent_invocation",
+          provider: "cursor",
+          result: "completed",
+        },
+        signal,
+      );
+      assert.equal(wrongId.reason, "action_mismatch");
+
+      const wrongProvider = await invocationApi.completeInvocation(
+        {
+          cwd: repo.root,
+          lockOwnerToken: lock.lock.ownerToken,
+          state,
+          actionId: "invoke-complete",
+          kind: "agent_invocation",
+          provider: "codex",
+          result: "completed",
+        },
+        signal,
+      );
+      assert.equal(wrongProvider.reason, "provider_mismatch");
+
+      const completed = await invocationApi.completeInvocation(
+        {
+          cwd: repo.root,
+          lockOwnerToken: lock.lock.ownerToken,
+          state,
+          actionId: "invoke-complete",
+          kind: "agent_invocation",
+          provider: "cursor",
+          sessionId: "11111111-1111-4111-8111-111111111111",
+          result: "completed",
+        },
+        signal,
+      );
+      assert.equal(completed.ok, true);
+      assert.equal(completed.state.budget.usedInvocations, 1);
+      assert.equal(completed.state.budget.reserved, 0);
+
+      const duplicate = await invocationApi.completeInvocation(
+        {
+          cwd: repo.root,
+          lockOwnerToken: lock.lock.ownerToken,
+          state,
+          actionId: "invoke-complete",
+          kind: "agent_invocation",
+          provider: "cursor",
+          result: "completed",
+        },
+        signal,
+      );
+      assert.equal(duplicate.reason, "duplicate_outcome");
+      const loaded = await stateApi.loadRun(state);
+      assert.equal(loaded.state.budget.usedInvocations, 1);
+
+      await stateApi.saveIntent({
+        ...state,
+        intent: { actionId: "git-stage", kind: "git_stage", logRef: "intent.json" },
+      });
+      const gitOutcome = await invocationApi.completeInvocation(
+        {
+          cwd: repo.root,
+          lockOwnerToken: lock.lock.ownerToken,
+          state,
+          actionId: "git-stage",
+          kind: "git_stage",
+          provider: "cursor",
+          result: "completed",
+        },
+        signal,
+      );
+      assert.equal(gitOutcome.reason, "action_mismatch");
+      const afterGit = await stateApi.loadRun(state);
+      assert.equal(afterGit.unfinishedIntent, true);
+      assert.equal(afterGit.state.pendingAction.kind, "git_stage");
+    } finally {
+      await lock.release();
+    }
+  });
+});
+
+test("changing provider clears the previous session identity", async () => {
+  await withRepo(async (repo) => {
+    const state = await initializeRun(repo);
+    const lock = await lockApi.acquireWorkspaceLock({
+      cwd: repo.root,
+      planId: state.planId,
+      runId: state.runId,
+    });
+    const signal = new AbortController().signal;
+    try {
+      await stateApi.updateRun({
+        ...state,
+        patch: {
+          agent: "cursor",
+          sessionId: "11111111-1111-4111-8111-111111111111",
+        },
+      });
+      const prepared = await invocationApi.prepareInvocation(
+        {
+          cwd: repo.root,
+          lockOwnerToken: lock.lock.ownerToken,
+          state,
+          provider: "codex",
+          prompt: "switch provider",
+          actionId: "invoke-switch",
+        },
+        signal,
+      );
+      assert.equal(prepared.ok, true);
+      assert.equal(prepared.state.agent, "codex");
+      assert.equal(prepared.state.sessionId, null);
+    } finally {
+      await lock.release();
+    }
+  });
+});
+
+test("persists audit prompt before launch and verifies audit references", async () => {
+  await withAdapters(async ({ cursorArtifact, auditDirectory }) => {
+    const begun = await auditApi.beginAuditSession({
+      enabled: true,
+      directory: auditDirectory,
+      invocationId: "prelaunch",
+      provider: "cursor",
+      workspace: process.cwd(),
+      prompt: "prompt before launch",
+      outputSchema: SCHEMA,
+    });
+    assert.equal(begun.ok, true);
+    const prompt = await readFile(join(auditDirectory, "prelaunch", "prompt.txt"), "utf8");
+    assert.equal(prompt, "prompt before launch");
+    const schema = JSON.parse(
+      await readFile(join(auditDirectory, "prelaunch", "schema.json"), "utf8"),
+    );
+    assert.deepEqual(schema, SCHEMA);
+    const early = await auditApi.readAuditRecord(
+      join(auditDirectory, "prelaunch", "record.json"),
+    );
+    assert.equal(early.record.complete, false);
+
+    process.env.ORCELL_CURSOR_FIXTURE_MODE = "success";
+    const result = await runWorkflow(cursorArtifact.entryPath, {
+      prompt: "verify ref",
+      cwd: process.cwd(),
+      schema: undefined,
+      model: undefined,
+      sessionId: undefined,
+      audit: {
+        enabled: true,
+        directory: auditDirectory,
+        invocationId: "cursor-ref",
+      },
+    });
+    const verified = await auditApi.verifyAuditReference({
+      path: result.auditRef.path,
+      hash: result.auditRef.hash,
+      invocationId: "cursor-ref",
+      directory: auditDirectory,
+    });
+    assert.equal(verified.ok, true);
+    const badHash = await auditApi.verifyAuditReference({
+      path: result.auditRef.path,
+      hash: "0".repeat(64),
+      invocationId: "cursor-ref",
+      directory: auditDirectory,
+    });
+    assert.equal(badHash.reason, "audit_hash_mismatch");
+    const badId = await auditApi.verifyAuditReference({
+      path: result.auditRef.path,
+      hash: result.auditRef.hash,
+      invocationId: "other-id",
+      directory: auditDirectory,
+    });
+    assert.equal(badId.reason, "audit_identity_mismatch");
+  });
+});
+
+test("rejects illegal recovery waits and rechecks restart identity", async () => {
+  const invalid = await recoveryApi.waitForRecovery(
+    { waitMs: Number.POSITIVE_INFINITY },
+    new AbortController().signal,
+  );
+  assert.equal(invalid.ok, false);
+  assert.equal(invalid.reason, "invalid_wait");
+
+  await withRepo(async (repo) => {
+    const state = await initializeRun(repo);
+    const lock = await lockApi.acquireWorkspaceLock({
+      cwd: repo.root,
+      planId: state.planId,
+      runId: state.runId,
+    });
+    const signal = new AbortController().signal;
+    try {
+      const fingerprint = await gitApi.fingerprintWorkspace(repo.root, signal);
+      const inspection = await gitApi.inspectGit({ cwd: repo.root }, signal);
+      const ok = await invocationApi.recheckRestart(
+        {
+          cwd: repo.root,
+          lockOwnerToken: lock.lock.ownerToken,
+          state,
+          headSha: inspection.headSha,
+          contentFingerprint: fingerprint.fingerprint,
+        },
+        signal,
+      );
+      assert.equal(ok.ok, true);
+
+      await writeFile(join(repo.root, "dirty.txt"), "changed\n");
+      const changed = await invocationApi.recheckRestart(
+        {
+          cwd: repo.root,
+          lockOwnerToken: lock.lock.ownerToken,
+          state,
+          headSha: inspection.headSha,
+          contentFingerprint: fingerprint.fingerprint,
+        },
+        signal,
+      );
+      assert.equal(changed.reason, "workspace_changed");
+    } finally {
+      await lock.release();
+    }
+  });
+});
+
+test("does not report recovery success when checkpoint persistence fails", async () => {
+  await withRepo(async (repo) => {
+    const state = await initializeRun(repo);
+    stateApi.setRunStatePersistForTest({
+      writeFile: async () => {
+        throw new Error("fixture recovery write failure");
+      },
+      rename,
+    });
+    const applied = await invocationApi.applyRecoveryDecision({
+      state,
+      recovery: {
+        failure: { kind: "unknown_failure", retryAt: null },
+        attempt: 0,
+        maxAttempts: 1,
+      },
+    });
+    stateApi.setRunStatePersistForTest(null);
+    assert.equal(applied.ok, false);
+    const loaded = await stateApi.loadRun(state);
+    assert.equal(loaded.state.status, "initialized");
   });
 });

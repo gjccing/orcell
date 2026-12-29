@@ -3,6 +3,7 @@ const UTC_INSTANT =
 const MAX_TIME_MS = 8.64e15;
 const DEFAULT_SHORT_WAIT_MS = 60_000;
 const DEFAULT_BACKOFF_MS = [1_000, 2_000, 4_000];
+const MAX_WAIT_MS = 24 * 60 * 60 * 1000;
 
 let clockForTests = null;
 
@@ -107,11 +108,18 @@ export function decideRecovery(request) {
       });
     }
     const waitMs = Date.parse(retryAt) - now;
+    if (!Number.isFinite(waitMs) || waitMs > MAX_WAIT_MS) {
+      return decision("pause", {
+        reason: "unknown_recovery_time",
+        resumeAt: retryAt,
+      });
+    }
     if (waitMs <= 0) {
-      if (attempt >= maxAttempts) {
-        return decision("pause", { reason: "retry_limit" });
-      }
-      return decision("retry", { reason: "retry_due", retryAt, waitMs: 0 });
+      return retryDecision(request, attempt, maxAttempts, {
+        reason: "retry_due",
+        retryAt,
+        waitMs: 0,
+      });
     }
     if (waitMs <= shortWaitMs) {
       return decision("wait", {
@@ -127,14 +135,8 @@ export function decideRecovery(request) {
   }
 
   if (failure.kind === "network_error") {
-    if (request.safeToRetry !== true) {
-      return decision("blocked", { reason: "uncertain_result" });
-    }
-    if (attempt >= maxAttempts) {
-      return decision("pause", { reason: "retry_limit" });
-    }
     const backoff = backoffMs(attempt, request.backoffMs);
-    return decision("retry", {
+    return retryDecision(request, attempt, maxAttempts, {
       reason: "transient_retry",
       waitMs: backoff,
     });
@@ -145,7 +147,10 @@ export function decideRecovery(request) {
 
 export async function waitForRecovery(request, signal) {
   const clock = request.clock ?? currentClock();
-  const waitMs = Math.max(0, request.waitMs ?? 0);
+  const waitMs = request.waitMs ?? 0;
+  if (!isLegalWait(waitMs)) {
+    return { ok: false, reason: "invalid_wait", waitedMs: 0 };
+  }
   if (waitMs === 0) {
     throwIfAborted(signal);
     return { ok: true, waitedMs: 0 };
@@ -153,6 +158,28 @@ export async function waitForRecovery(request, signal) {
   await clock.sleep(waitMs, signal);
   throwIfAborted(signal);
   return { ok: true, waitedMs: waitMs };
+}
+
+function retryDecision(request, attempt, maxAttempts, extras) {
+  if (request.safeToRetry !== true || request.previousInvocationComplete !== true) {
+    return decision("blocked", { reason: "uncertain_result" });
+  }
+  if (request.budgetExhausted === true) {
+    return decision("pause", { reason: "budget_exhausted" });
+  }
+  if (attempt >= maxAttempts) {
+    return decision("pause", { reason: "retry_limit" });
+  }
+  return decision("retry", extras);
+}
+
+function isLegalWait(waitMs) {
+  return (
+    typeof waitMs === "number" &&
+    Number.isFinite(waitMs) &&
+    waitMs >= 0 &&
+    waitMs <= MAX_WAIT_MS
+  );
 }
 
 function decision(action, extras) {

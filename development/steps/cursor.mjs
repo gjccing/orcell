@@ -1,5 +1,10 @@
 import { getSignal } from "orcell/runtime";
-import { persistAdapterAudit } from "../lib/audit.mjs";
+import {
+  appendAuditStderr,
+  appendAuditStdout,
+  beginAuditSession,
+  finalizeAuditSession,
+} from "../lib/audit.mjs";
 import { collectBounded, runProcess, throwIfAborted, unknownFailure } from "../lib/process.mjs";
 import {
   isCursorSessionId,
@@ -48,8 +53,24 @@ export default async function cursorAdapter(input) {
     args.push("--resume", request.sessionId);
   }
 
-  const capture = {};
   const startedAt = new Date().toISOString();
+  const audit = await beginAuditSession({
+    enabled: request.audit?.enabled === true,
+    directory: request.audit?.directory,
+    invocationId: request.audit?.invocationId,
+    maxBytes: request.audit?.maxBytes,
+    provider: "cursor",
+    model: request.model ?? null,
+    workspace: request.cwd,
+    prompt,
+    outputSchema: request.schema ?? null,
+    startedAt,
+  });
+  if (request.audit?.enabled === true && !audit.ok) {
+    return unknownFailure("audit_write_failed");
+  }
+
+  const capture = {};
   let processResult;
   try {
     processResult = await runProcess({
@@ -60,25 +81,23 @@ export default async function cursorAdapter(input) {
       signal,
       outputLimit: request.audit?.maxBytes,
       capture,
+      onStdout:
+        audit.session === null
+          ? null
+          : (chunk) => appendAuditStdout(audit.session, chunk),
+      onStderr:
+        audit.session === null
+          ? null
+          : (chunk) => appendAuditStderr(audit.session, chunk),
     });
   } catch (error) {
-    await persistAdapterAudit({
-      audit: request.audit,
-      provider: "cursor",
-      model: request.model ?? null,
+    await finalizeAuditSession(audit.session, {
       sessionId: readCursorSessionId(capture.stdout),
-      workspace: request.cwd,
-      prompt,
-      outputSchema: request.schema ?? null,
-      stdout: capture.stdout ?? "",
-      stderr: capture.stderr ?? "",
-      startedAt,
       endedAt: new Date().toISOString(),
       durationMs: durationMs(capture),
       exitCode: capture.exitCode ?? null,
       failure: { kind: "cancelled", retryAt: null, detail: "cancelled" },
       usage: readCursorUsage(capture.stdout),
-      truncated: capture.truncated === true,
       complete: false,
     });
     throw error;
@@ -93,29 +112,19 @@ export default async function cursorAdapter(input) {
         ...unknownFailure(processResult.failure?.detail ?? "unknown_failure", sessionId),
       };
 
-  const audit = await persistAdapterAudit({
-    audit: request.audit,
-    provider: "cursor",
-    model: request.model ?? null,
+  const written = await finalizeAuditSession(audit.session, {
     sessionId: parsed.sessionId ?? sessionId,
-    workspace: request.cwd,
-    prompt,
-    outputSchema: request.schema ?? null,
-    stdout: processResult.stdout ?? "",
-    stderr: processResult.stderr ?? "",
     response: parsedJson,
     structuredOutput: parsed.ok ? parsed.output : null,
-    startedAt,
     endedAt: new Date().toISOString(),
     durationMs: durationMs(processResult),
     exitCode: processResult.exitCode ?? null,
     failure: parsed.ok ? null : parsed.failure,
     usage,
-    truncated: processResult.truncated === true,
     complete: processResult.truncated !== true,
   });
 
-  return attachAudit(parsed, request.audit, audit);
+  return attachAudit(parsed, request.audit, written);
 }
 
 function buildCursorPrompt(request) {
@@ -224,7 +233,7 @@ function attachAudit(result, audit, written) {
   if (!written.ok) {
     return {
       ...unknownFailure("audit_write_failed", result.sessionId ?? null),
-      auditRef: written.auditRef,
+      auditRef: written.auditRef ?? null,
     };
   }
   return {

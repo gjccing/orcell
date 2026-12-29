@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
-import { lstat, mkdir, open, readFile, realpath } from "node:fs/promises";
-import { isAbsolute, join, resolve, sep } from "node:path";
+import { lstat, mkdir, open, readFile, realpath, rename } from "node:fs/promises";
+import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 
 const HASH_PATTERN = /^[0-9a-f]{64}$/;
 
@@ -8,150 +8,211 @@ export function hashAuditContents(contents) {
   return createHash("sha256").update(contents).digest("hex");
 }
 
-export async function writeAuditRecord(request) {
-  const directory = await prepareAuditDirectory(request.directory);
-  const invocationId = safeInvocationId(request.invocationId);
-  const recordDirectory = join(directory, invocationId);
-  await mkdir(recordDirectory, { recursive: false, mode: 0o700 });
-
-  const maxBytes =
-    Number.isInteger(request.maxBytes) && request.maxBytes > 0
-      ? request.maxBytes
-      : null;
-  const prompt = boundText(request.prompt ?? "", maxBytes);
-  const stdout = boundText(request.stdout ?? "", maxBytes);
-  const stderr = boundText(request.stderr ?? "", maxBytes);
-  const truncated =
-    request.truncated === true ||
-    prompt.truncated ||
-    stdout.truncated ||
-    stderr.truncated;
-
-  const record = {
-    schemaVersion: 1,
-    invocationId,
-    provider: optionalText(request.provider),
-    model: optionalText(request.model),
-    sessionId: optionalText(request.sessionId),
-    workspace: optionalText(request.workspace),
-    prompt: prompt.text,
-    outputSchema: request.outputSchema ?? null,
-    stdout: stdout.text,
-    stderr: stderr.text,
-    response: request.response ?? null,
-    structuredOutput: request.structuredOutput ?? null,
-    startedAt: optionalText(request.startedAt),
-    endedAt: optionalText(request.endedAt),
-    durationMs:
-      Number.isFinite(request.durationMs) && request.durationMs >= 0
-        ? request.durationMs
-        : null,
-    exitCode: Number.isInteger(request.exitCode) ? request.exitCode : null,
-    failure: request.failure ?? null,
-    usage: normalizeUsage(request.usage),
-    truncated,
-    complete: truncated !== true && request.complete !== false,
-  };
-
-  const promptWrite = await writeExclusive(
-    join(recordDirectory, "prompt.txt"),
-    prompt.text,
-  );
-  const stdoutWrite = await writeExclusive(
-    join(recordDirectory, "stdout.log"),
-    stdout.text,
-  );
-  const stderrWrite = await writeExclusive(
-    join(recordDirectory, "stderr.log"),
-    stderr.text,
-  );
-  const serialized = `${JSON.stringify(record, null, 2)}\n`;
-  const recordWrite = await writeExclusive(
-    join(recordDirectory, "record.json"),
-    serialized,
-  );
-
-  if (!promptWrite.ok || !stdoutWrite.ok || !stderrWrite.ok || !recordWrite.ok) {
-    return {
-      ok: false,
-      reason: "audit_write_failed",
-      truncated,
-      path: join(recordDirectory, "record.json"),
-    };
+export async function beginAuditSession(request) {
+  if (request?.enabled !== true) {
+    return { ok: true, enabled: false, session: null };
   }
+  try {
+    const directory = await prepareAuditDirectory(request.directory);
+    const invocationId = safeInvocationId(request.invocationId);
+    const recordDirectory = join(directory, invocationId);
+    await mkdir(recordDirectory, { recursive: false, mode: 0o700 });
+    await assertInside(directory, recordDirectory);
 
-  return {
-    ok: true,
-    path: recordWrite.path,
-    hash: hashAuditContents(serialized),
-    truncated,
-    complete: record.complete,
-    invocationId,
-  };
+    const maxBytes =
+      Number.isInteger(request.maxBytes) && request.maxBytes > 0
+        ? request.maxBytes
+        : null;
+    const prompt = boundText(request.prompt ?? "", maxBytes);
+    const schemaText =
+      request.outputSchema === undefined || request.outputSchema === null
+        ? ""
+        : `${JSON.stringify(request.outputSchema, null, 2)}\n`;
+    const schema = boundText(schemaText, maxBytes);
+
+    const promptPath = join(recordDirectory, "prompt.txt");
+    const schemaPath = join(recordDirectory, "schema.json");
+    const stdoutPath = join(recordDirectory, "stdout.log");
+    const stderrPath = join(recordDirectory, "stderr.log");
+    const recordPath = join(recordDirectory, "record.json");
+
+    const promptWrite = await writeExclusive(promptPath, prompt.text);
+    const schemaWrite = await writeExclusive(schemaPath, schema.text);
+    const stdoutHandle = await open(stdoutPath, "wx", 0o600);
+    const stderrHandle = await open(stderrPath, "wx", 0o600);
+    if (!promptWrite.ok || !schemaWrite.ok) {
+      await closeQuietly(stdoutHandle);
+      await closeQuietly(stderrHandle);
+      return { ok: false, reason: "audit_write_failed", enabled: true };
+    }
+
+    const session = {
+      enabled: true,
+      directory,
+      invocationId,
+      recordDirectory,
+      recordPath,
+      promptPath,
+      schemaPath,
+      stdoutPath,
+      stderrPath,
+      maxBytes,
+      stdoutHandle,
+      stderrHandle,
+      stdoutBytes: 0,
+      stderrBytes: 0,
+      truncated:
+        prompt.truncated || schema.truncated || request.truncated === true,
+      complete: false,
+      closed: false,
+      provider: optionalText(request.provider),
+      model: optionalText(request.model),
+      workspace: optionalText(request.workspace),
+      startedAt: optionalText(request.startedAt) ?? new Date().toISOString(),
+    };
+
+    const initialized = await writeRecord(session, {
+      sessionId: null,
+      response: null,
+      structuredOutput: null,
+      endedAt: null,
+      durationMs: null,
+      exitCode: null,
+      failure: null,
+      usage: null,
+      complete: false,
+    });
+    if (!initialized.ok) {
+      await closeSessionHandles(session);
+      return { ok: false, reason: "audit_write_failed", enabled: true };
+    }
+    return { ok: true, enabled: true, session, auditRef: initialized.auditRef };
+  } catch {
+    return { ok: false, reason: "audit_write_failed", enabled: true };
+  }
+}
+
+export async function appendAuditStdout(session, chunk) {
+  return appendAuditChunk(session, "stdout", chunk);
+}
+
+export async function appendAuditStderr(session, chunk) {
+  return appendAuditChunk(session, "stderr", chunk);
+}
+
+export async function finalizeAuditSession(session, extras = {}) {
+  if (session === null || session === undefined || session.enabled !== true) {
+    return { ok: true, auditRef: null };
+  }
+  try {
+    await closeSessionHandles(session);
+    const written = await writeRecord(session, {
+      sessionId: extras.sessionId ?? null,
+      response: extras.response ?? null,
+      structuredOutput: extras.structuredOutput ?? null,
+      endedAt: extras.endedAt ?? new Date().toISOString(),
+      durationMs: extras.durationMs ?? null,
+      exitCode: extras.exitCode ?? null,
+      failure: extras.failure ?? null,
+      usage: extras.usage ?? null,
+      complete: extras.complete !== false && session.truncated !== true,
+    });
+    return written;
+  } catch {
+    return { ok: false, reason: "audit_write_failed", auditRef: null };
+  }
 }
 
 export async function readAuditRecord(path) {
+  const verified = await verifyAuditReference({ path });
+  if (!verified.ok) {
+    return verified;
+  }
+  return verified;
+}
+
+export async function verifyAuditReference(request) {
+  if (request === null || typeof request !== "object") {
+    return { ok: false, reason: "invalid_audit_ref" };
+  }
+  const path = request.path;
   if (typeof path !== "string" || !isAbsolute(path)) {
     return { ok: false, reason: "invalid_audit_ref" };
   }
-  let text;
+  let real;
   try {
-    text = await readFile(path, "utf8");
+    real = await realpath(path);
   } catch (error) {
     if (error && typeof error === "object" && error.code === "ENOENT") {
       return { ok: false, reason: "missing" };
     }
     return { ok: false, reason: "audit_unreadable" };
   }
+  if (real !== resolve(path)) {
+    return { ok: false, reason: "invalid_audit_ref" };
+  }
+  if (typeof request.directory === "string") {
+    const root = resolve(request.directory);
+    if (real !== root && !real.startsWith(`${root}${sep}`)) {
+      return { ok: false, reason: "invalid_audit_ref" };
+    }
+  }
+
+  let text;
+  try {
+    text = await readFile(real, "utf8");
+  } catch {
+    return { ok: false, reason: "audit_unreadable" };
+  }
+  const hash = hashAuditContents(text);
+  if (request.hash !== undefined && request.hash !== hash) {
+    return { ok: false, reason: "audit_hash_mismatch" };
+  }
+
   let record;
   try {
     record = JSON.parse(text);
   } catch {
     return { ok: false, reason: "audit_unreadable" };
   }
+  if (
+    typeof request.invocationId === "string" &&
+    record.invocationId !== request.invocationId
+  ) {
+    return { ok: false, reason: "audit_identity_mismatch" };
+  }
+
+  const directory = dirname(real);
+  const prompt = await readOptional(join(directory, "prompt.txt"));
+  const stdout = await readOptional(join(directory, "stdout.log"));
+  const stderr = await readOptional(join(directory, "stderr.log"));
+  const schema = await readOptional(join(directory, "schema.json"));
+  if (
+    (record.promptHash !== undefined &&
+      prompt !== null &&
+      hashAuditContents(prompt) !== record.promptHash) ||
+    (record.stdoutHash !== undefined &&
+      stdout !== null &&
+      hashAuditContents(stdout) !== record.stdoutHash) ||
+    (record.stderrHash !== undefined &&
+      stderr !== null &&
+      hashAuditContents(stderr) !== record.stderrHash)
+  ) {
+    return { ok: false, reason: "audit_hash_mismatch" };
+  }
+
   return {
     ok: true,
-    record,
-    hash: hashAuditContents(text),
-    path,
+    record: {
+      ...record,
+      prompt: prompt ?? "",
+      stdout: stdout ?? "",
+      stderr: stderr ?? "",
+      outputSchema: parseSchema(schema),
+    },
+    hash,
+    path: real,
   };
-}
-
-export async function persistAdapterAudit(request) {
-  if (request.audit?.enabled !== true) {
-    return { ok: true, auditRef: null };
-  }
-  try {
-    const written = await writeAuditRecord({
-      directory: request.audit.directory,
-      invocationId: request.audit.invocationId,
-      maxBytes: request.audit.maxBytes,
-      provider: request.provider,
-      model: request.model ?? null,
-      sessionId: request.sessionId ?? null,
-      workspace: request.workspace ?? null,
-      prompt: request.prompt ?? "",
-      outputSchema: request.outputSchema ?? null,
-      stdout: request.stdout ?? "",
-      stderr: request.stderr ?? "",
-      response: request.response ?? null,
-      structuredOutput: request.structuredOutput ?? null,
-      startedAt: request.startedAt ?? null,
-      endedAt: request.endedAt ?? null,
-      durationMs: request.durationMs ?? null,
-      exitCode: request.exitCode ?? null,
-      failure: request.failure ?? null,
-      usage: request.usage ?? null,
-      truncated: request.truncated === true,
-      complete: request.complete !== false,
-    });
-    if (!written.ok) {
-      return { ok: false, reason: written.reason, auditRef: auditReference(written) };
-    }
-    return { ok: true, auditRef: auditReference(written) };
-  } catch {
-    return { ok: false, reason: "audit_write_failed", auditRef: null };
-  }
 }
 
 export function auditReference(written) {
@@ -164,8 +225,99 @@ export function auditReference(written) {
   return {
     path: written.path,
     hash: written.hash,
+    invocationId: written.invocationId ?? null,
     truncated: written.truncated === true,
   };
+}
+
+async function appendAuditChunk(session, stream, chunk) {
+  if (session === null || session?.enabled !== true || session.closed) {
+    return { ok: false, reason: "audit_write_failed" };
+  }
+  const handle = stream === "stdout" ? session.stdoutHandle : session.stderrHandle;
+  const key = stream === "stdout" ? "stdoutBytes" : "stderrBytes";
+  const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+  if (session.maxBytes !== null && session[key] >= session.maxBytes) {
+    session.truncated = true;
+    return { ok: true, truncated: true };
+  }
+  const take =
+    session.maxBytes === null
+      ? buffer.length
+      : Math.min(buffer.length, session.maxBytes - session[key]);
+  if (take < buffer.length) {
+    session.truncated = true;
+  }
+  try {
+    if (take > 0) {
+      await handle.write(buffer.subarray(0, take));
+      session[key] += take;
+    }
+    return { ok: true, truncated: session.truncated };
+  } catch {
+    return { ok: false, reason: "audit_write_failed" };
+  }
+}
+
+async function writeRecord(session, extras) {
+  const prompt = await readOptional(session.promptPath);
+  const stdout = await readOptional(session.stdoutPath);
+  const stderr = await readOptional(session.stderrPath);
+  const schema = await readOptional(session.schemaPath);
+  const record = {
+    schemaVersion: 2,
+    invocationId: session.invocationId,
+    provider: session.provider,
+    model: session.model,
+    sessionId: optionalText(extras.sessionId),
+    workspace: session.workspace,
+    promptRef: "prompt.txt",
+    schemaRef: "schema.json",
+    stdoutRef: "stdout.log",
+    stderrRef: "stderr.log",
+    promptHash: hashAuditContents(prompt ?? ""),
+    schemaHash: hashAuditContents(schema ?? ""),
+    stdoutHash: hashAuditContents(stdout ?? ""),
+    stderrHash: hashAuditContents(stderr ?? ""),
+    response: extras.response ?? null,
+    structuredOutput: extras.structuredOutput ?? null,
+    startedAt: session.startedAt,
+    endedAt: extras.endedAt ?? null,
+    durationMs:
+      Number.isFinite(extras.durationMs) && extras.durationMs >= 0
+        ? extras.durationMs
+        : null,
+    exitCode: Number.isInteger(extras.exitCode) ? extras.exitCode : null,
+    failure: extras.failure ?? null,
+    usage: normalizeUsage(extras.usage),
+    truncated: session.truncated === true,
+    complete: extras.complete === true && session.truncated !== true,
+  };
+  const serialized = `${JSON.stringify(record, null, 2)}\n`;
+  await atomicWrite(session.recordPath, serialized);
+  return {
+    ok: true,
+    path: session.recordPath,
+    hash: hashAuditContents(serialized),
+    truncated: record.truncated,
+    complete: record.complete,
+    invocationId: session.invocationId,
+    auditRef: {
+      path: session.recordPath,
+      hash: hashAuditContents(serialized),
+      invocationId: session.invocationId,
+      truncated: record.truncated,
+    },
+  };
+}
+
+async function closeSessionHandles(session) {
+  if (session.closed) {
+    return;
+  }
+  session.closed = true;
+  await closeQuietly(session.stdoutHandle);
+  await closeQuietly(session.stderrHandle);
 }
 
 async function prepareAuditDirectory(directory) {
@@ -174,14 +326,18 @@ async function prepareAuditDirectory(directory) {
   }
   const resolved = resolve(directory);
   await mkdir(resolved, { recursive: true, mode: 0o700 });
-  const inspected = await lstat(resolved);
+  await assertInside(resolved, resolved);
+  return resolved;
+}
+
+async function assertInside(root, target) {
+  const inspected = await lstat(target);
   if (inspected.isSymbolicLink()) {
-    const real = await realpath(resolved);
-    if (real !== resolved && !real.startsWith(`${resolved}${sep}`)) {
+    const real = await realpath(target);
+    if (real !== root && !real.startsWith(`${root}${sep}`)) {
       throw new Error("Audit directory escaped the requested path");
     }
   }
-  return resolved;
 }
 
 function safeInvocationId(value) {
@@ -199,14 +355,43 @@ async function writeExclusive(path, contents) {
     await handle.close();
     return { ok: true, path };
   } catch {
-    if (handle !== null) {
-      try {
-        await handle.close();
-      } catch {
-        // The handle may already be closed.
-      }
-    }
+    await closeQuietly(handle);
     return { ok: false, path };
+  }
+}
+
+async function atomicWrite(path, contents) {
+  const temporaryPath = `${path}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
+  const handle = await open(temporaryPath, "wx", 0o600);
+  try {
+    await handle.writeFile(contents, "utf8");
+    await handle.close();
+    await rename(temporaryPath, path);
+  } catch (error) {
+    await closeQuietly(handle);
+    throw error;
+  }
+}
+
+async function readOptional(path) {
+  try {
+    return await readFile(path, "utf8");
+  } catch (error) {
+    if (error && typeof error === "object" && error.code === "ENOENT") {
+      return null;
+    }
+    throw error;
+  }
+}
+
+function parseSchema(text) {
+  if (text === null || text.trim() === "") {
+    return null;
+  }
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
   }
 }
 
@@ -248,4 +433,15 @@ function optionalNumber(value) {
 
 function optionalText(value) {
   return typeof value === "string" && value.trim() !== "" ? value : null;
+}
+
+async function closeQuietly(handle) {
+  if (handle === null || handle === undefined) {
+    return;
+  }
+  try {
+    await handle.close();
+  } catch {
+    // The handle may already be closed.
+  }
 }

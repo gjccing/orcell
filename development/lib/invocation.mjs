@@ -1,8 +1,11 @@
 import { createHash } from "node:crypto";
+import { open, readFile } from "node:fs/promises";
+import { verifyAuditReference } from "./audit.mjs";
 import { fingerprintWorkspace, inspectGit } from "./git-workspace.mjs";
 import { isCursorSessionId, isCodexSessionId } from "./request.mjs";
 import {
   loadRun,
+  resolveSafeRunFile,
   saveIntent,
   saveOutcome,
   updateRun,
@@ -11,6 +14,7 @@ import { readWorkspaceLock } from "./workspace-lock.mjs";
 import { currentClock, decideRecovery } from "./recovery.mjs";
 
 const PROVIDERS = new Set(["cursor", "codex"]);
+const INVOCATION_KIND = "agent_invocation";
 
 export function hashPrompt(prompt) {
   return createHash("sha256").update(prompt).digest("hex");
@@ -61,7 +65,14 @@ export async function verifyInvocationIdentity(request, signal) {
   if (!loaded.ok) {
     return loaded;
   }
-  const inspection = await inspectGit({ cwd: request.cwd }, signal);
+  const inspection = await inspectGit(
+    {
+      cwd: request.cwd,
+      remote: request.remote,
+      remoteBranch: request.remoteBranch,
+    },
+    signal,
+  );
   if (
     loaded.state.workspace !== inspection.canonicalRoot ||
     loaded.state.branch !== inspection.branch
@@ -109,6 +120,9 @@ export async function prepareInvocation(request, signal) {
   if (!identity.ok) {
     return identity;
   }
+  if (!PROVIDERS.has(request.provider)) {
+    return { ok: false, reason: "invalid_provider", state: identity.state };
+  }
   if (identity.state.pendingAction?.status === "intent") {
     return {
       ok: false,
@@ -137,22 +151,29 @@ export async function prepareInvocation(request, signal) {
     };
   }
 
+  const promptRecord = await persistInvocationPrompt(request);
+  if (!promptRecord.ok) {
+    return promptRecord;
+  }
+
   const reservedBudget = {
     ...budget,
     remaining:
       budget.remaining === null ? null : Math.max(0, budget.remaining - 1),
     reserved: (budget.reserved ?? 0) + 1,
   };
-  const promptHash = hashPrompt(request.prompt);
+  const providerChanged =
+    identity.state.agent !== null && identity.state.agent !== request.provider;
   const intent = await saveIntent({
     ...request.state,
     attempts: identity.state.attempts + 1,
     budget: reservedBudget,
     agent: request.provider,
+    sessionId: providerChanged ? null : identity.state.sessionId,
     intent: {
       actionId: request.actionId,
-      kind: "agent_invocation",
-      logRef: request.promptRef ?? `prompt:${promptHash}`,
+      kind: INVOCATION_KIND,
+      logRef: promptRecord.path,
     },
   });
   if (!intent.ok) {
@@ -161,17 +182,92 @@ export async function prepareInvocation(request, signal) {
   return {
     ok: true,
     state: intent.state,
-    promptHash,
+    promptHash: promptRecord.hash,
+    promptRef: promptRecord.path,
     budget: reservedBudget,
   };
 }
 
-export async function completeInvocation(request) {
-  const loaded = await loadRun(request.state);
-  if (!loaded.ok) {
-    return loaded;
+export async function completeInvocation(request, signal) {
+  const identity = await verifyInvocationIdentity(request, signal);
+  if (!identity.ok) {
+    return identity;
   }
-  const budget = normalizeBudget(loaded.state.budget);
+  const pending = identity.state.pendingAction;
+  if (pending === null || pending.status !== "intent") {
+    return {
+      ok: false,
+      reason: pending?.status === "outcome" ? "duplicate_outcome" : "no_unfinished_intent",
+      state: identity.state,
+    };
+  }
+  if (pending.kind !== INVOCATION_KIND) {
+    return {
+      ok: false,
+      reason: "action_mismatch",
+      state: identity.state,
+      unfinishedIntent: true,
+    };
+  }
+  if (
+    typeof request.actionId !== "string" ||
+    request.actionId !== pending.actionId ||
+    (request.kind !== undefined && request.kind !== pending.kind)
+  ) {
+    return {
+      ok: false,
+      reason: "action_mismatch",
+      state: identity.state,
+      unfinishedIntent: true,
+    };
+  }
+  if (!PROVIDERS.has(request.provider) || request.provider !== identity.state.agent) {
+    return {
+      ok: false,
+      reason: "provider_mismatch",
+      state: identity.state,
+      unfinishedIntent: true,
+    };
+  }
+  if (request.sessionId !== undefined && request.sessionId !== null) {
+    if (
+      (request.provider === "cursor" && !isCursorSessionId(request.sessionId)) ||
+      (request.provider === "codex" && !isCodexSessionId(request.sessionId))
+    ) {
+      return {
+        ok: false,
+        reason: "session_mismatch",
+        state: identity.state,
+        unfinishedIntent: true,
+      };
+    }
+  }
+  if (request.auditRef !== undefined && request.auditRef !== null) {
+    const verified = await verifyAuditReference({
+      path: request.auditRef.path,
+      hash: request.auditRef.hash,
+      invocationId: request.auditRef.invocationId ?? request.actionId,
+      directory: request.auditDirectory,
+    });
+    if (!verified.ok) {
+      return {
+        ok: false,
+        reason: verified.reason,
+        state: identity.state,
+        unfinishedIntent: true,
+      };
+    }
+  }
+
+  const budget = normalizeBudget(identity.state.budget);
+  if ((budget.reserved ?? 0) <= 0) {
+    return {
+      ok: false,
+      reason: "budget_mismatch",
+      state: identity.state,
+      unfinishedIntent: true,
+    };
+  }
   const usage = mergeUsage(budget.usage, request.usage);
   const nextBudget = {
     ...budget,
@@ -179,24 +275,30 @@ export async function completeInvocation(request) {
     usedInvocations: (budget.usedInvocations ?? 0) + 1,
     usage,
   };
+  const sessionId =
+    request.sessionId !== undefined
+      ? request.sessionId
+      : sessionCompatible(request.provider, identity.state.sessionId)
+        ? identity.state.sessionId
+        : null;
   const outcome = await saveOutcome({
     ...request.state,
     outcome: {
-      actionId: loaded.state.pendingAction?.actionId,
-      kind: loaded.state.pendingAction?.kind,
+      actionId: request.actionId,
+      kind: pending.kind,
       result: request.result,
-      logRef: request.auditRef?.path ?? loaded.state.pendingAction?.logRef,
-      sessionId:
-        request.sessionId !== undefined
-          ? request.sessionId
-          : loaded.state.sessionId,
-      agent: request.provider ?? loaded.state.agent,
+      logRef: request.auditRef?.path ?? pending.logRef,
+      sessionId,
+      agent: request.provider,
       budget: nextBudget,
       status: request.status,
       failureReason: request.failureReason,
       resumeAt: request.resumeAt,
     },
   });
+  if (!outcome.ok) {
+    return outcome;
+  }
   return outcome;
 }
 
@@ -222,6 +324,9 @@ export async function reconcileInvocation(request, signal) {
 }
 
 export async function recheckRestart(request, signal) {
+  if (typeof request.state?.planHash !== "string") {
+    return { ok: false, reason: "invalid_plan_hash" };
+  }
   const identity = await verifyInvocationIdentity(request, signal);
   if (!identity.ok) {
     return identity;
@@ -237,6 +342,32 @@ export async function recheckRestart(request, signal) {
       reason: "resume_wait",
       state: identity.state,
       resumeAt: identity.state.resumeAt,
+    };
+  }
+  const expectedHead =
+    request.headSha ?? identity.state.candidateSha ?? identity.state.baseSha;
+  if (expectedHead !== null && identity.inspection.headSha !== expectedHead) {
+    return { ok: false, reason: "head_mismatch", state: identity.state };
+  }
+  if (request.remoteSha !== undefined) {
+    if (identity.inspection.remoteQuery === "failed") {
+      return { ok: false, reason: "remote_unavailable", state: identity.state };
+    }
+    if (identity.inspection.remoteSha !== request.remoteSha) {
+      return { ok: false, reason: "remote_mismatch", state: identity.state };
+    }
+  }
+  const fingerprint = await fingerprintWorkspace(request.cwd, signal);
+  const expectedFingerprint =
+    request.contentFingerprint ?? request.workspaceFingerprint ?? null;
+  if (
+    expectedFingerprint !== null &&
+    fingerprint.fingerprint !== expectedFingerprint
+  ) {
+    return {
+      ok: false,
+      reason: "workspace_changed",
+      state: identity.state,
     };
   }
   const budget = normalizeBudget(identity.state.budget);
@@ -256,16 +387,6 @@ export async function recheckRestart(request, signal) {
       return { ...resume, state: identity.state };
     }
   }
-  if (request.contentFingerprint !== undefined) {
-    const fingerprint = await fingerprintWorkspace(request.cwd, signal);
-    if (fingerprint.fingerprint !== request.contentFingerprint) {
-      return {
-        ok: false,
-        reason: "workspace_changed",
-        state: identity.state,
-      };
-    }
-  }
   if (identity.state.pendingAction?.status === "intent") {
     return {
       ok: false,
@@ -274,11 +395,27 @@ export async function recheckRestart(request, signal) {
       state: identity.state,
     };
   }
-  return { ok: true, state: identity.state, now };
+  return {
+    ok: true,
+    state: identity.state,
+    now,
+    inspection: identity.inspection,
+    fingerprint: fingerprint.fingerprint,
+  };
 }
 
 export async function applyRecoveryDecision(request) {
   const decision = decideRecovery(request.recovery);
+  if (decision.action === "retry" && request.recovery?.safeToRetry !== true) {
+    return {
+      action: "blocked",
+      reason: "uncertain_result",
+      retryAt: null,
+      resumeAt: null,
+      waitMs: 0,
+      ok: false,
+    };
+  }
   if (decision.action === "pause" || decision.action === "blocked") {
     const updated = await updateRun({
       ...request.state,
@@ -288,9 +425,81 @@ export async function applyRecoveryDecision(request) {
         resumeAt: decision.resumeAt,
       },
     });
-    return { ...decision, state: updated.ok ? updated.state : request.state };
+    if (!updated.ok) {
+      return {
+        ...decision,
+        ok: false,
+        reason: updated.reason ?? "persist_failed",
+        state: updated.state ?? request.state,
+      };
+    }
+    return { ...decision, ok: true, state: updated.state };
   }
-  return decision;
+  return { ...decision, ok: true };
+}
+
+async function persistInvocationPrompt(request) {
+  if (typeof request.prompt !== "string" || request.prompt.trim() === "") {
+    return { ok: false, reason: "invalid_prompt" };
+  }
+  if (typeof request.actionId !== "string") {
+    return { ok: false, reason: "invalid_action" };
+  }
+  try {
+    const promptFile = await resolveSafeRunFile(
+      request.state,
+      `prompt-${request.actionId}.txt`,
+    );
+    const schemaFile = await resolveSafeRunFile(
+      request.state,
+      `schema-${request.actionId}.json`,
+    );
+    const schemaText =
+      request.schema === undefined || request.schema === null
+        ? ""
+        : `${JSON.stringify(request.schema, null, 2)}\n`;
+    await writeExclusiveOrMatch(promptFile.path, request.prompt);
+    await writeExclusiveOrMatch(schemaFile.path, schemaText);
+    return {
+      ok: true,
+      path: promptFile.path,
+      hash: hashPrompt(request.prompt),
+    };
+  } catch {
+    return { ok: false, reason: "prompt_persist_failed" };
+  }
+}
+
+async function writeExclusiveOrMatch(path, contents) {
+  try {
+    const handle = await open(path, "wx", 0o600);
+    try {
+      await handle.writeFile(contents, "utf8");
+    } finally {
+      await handle.close();
+    }
+  } catch (error) {
+    if (!(error && typeof error === "object" && error.code === "EEXIST")) {
+      throw error;
+    }
+    const existing = await readFile(path, "utf8");
+    if (existing !== contents) {
+      throw error;
+    }
+  }
+}
+
+function sessionCompatible(provider, sessionId) {
+  if (sessionId === null || sessionId === undefined) {
+    return true;
+  }
+  if (provider === "cursor") {
+    return isCursorSessionId(sessionId);
+  }
+  if (provider === "codex") {
+    return isCodexSessionId(sessionId);
+  }
+  return false;
 }
 
 function mergeUsage(current, next) {

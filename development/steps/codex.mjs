@@ -2,7 +2,12 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getSignal } from "orcell/runtime";
-import { persistAdapterAudit } from "../lib/audit.mjs";
+import {
+  appendAuditStderr,
+  appendAuditStdout,
+  beginAuditSession,
+  finalizeAuditSession,
+} from "../lib/audit.mjs";
 import { collectBounded, runProcess, throwIfAborted, unknownFailure } from "../lib/process.mjs";
 import { parseUtcInstant, retryAtFromSeconds } from "../lib/recovery.mjs";
 import {
@@ -53,6 +58,21 @@ export default async function codexAdapter(input) {
   let schemaDirectory = null;
   const capture = {};
   const startedAt = new Date().toISOString();
+  const audit = await beginAuditSession({
+    enabled: request.audit?.enabled === true,
+    directory: request.audit?.directory,
+    invocationId: request.audit?.invocationId,
+    maxBytes: request.audit?.maxBytes,
+    provider: "codex",
+    model: request.model ?? null,
+    workspace: request.cwd,
+    prompt: request.prompt,
+    outputSchema: request.schema ?? null,
+    startedAt,
+  });
+  if (request.audit?.enabled === true && !audit.ok) {
+    return unknownFailure("audit_write_failed");
+  }
   try {
     const args = [
       "exec",
@@ -92,25 +112,23 @@ export default async function codexAdapter(input) {
         signal,
         outputLimit: request.audit?.maxBytes,
         capture,
+        onStdout:
+          audit.session === null
+            ? null
+            : (chunk) => appendAuditStdout(audit.session, chunk),
+        onStderr:
+          audit.session === null
+            ? null
+            : (chunk) => appendAuditStderr(audit.session, chunk),
       });
     } catch (error) {
-      await persistAdapterAudit({
-        audit: request.audit,
-        provider: "codex",
-        model: request.model ?? null,
+      await finalizeAuditSession(audit.session, {
         sessionId: readConfirmedSessionId(capture.stdout),
-        workspace: request.cwd,
-        prompt: request.prompt,
-        outputSchema: request.schema ?? null,
-        stdout: capture.stdout ?? "",
-        stderr: capture.stderr ?? "",
-        startedAt,
         endedAt: new Date().toISOString(),
         durationMs: durationMs(capture),
         exitCode: capture.exitCode ?? null,
         failure: { kind: "cancelled", retryAt: null, detail: "cancelled" },
         usage: readCodexUsage(capture.stdout),
-        truncated: capture.truncated === true,
         complete: false,
       });
       throw error;
@@ -120,28 +138,18 @@ export default async function codexAdapter(input) {
     const parsed = processResult.ok
       ? parseCodexOutput(processResult, compiled.validate, request.sessionId)
       : classifyProcessFailure(processResult, sessionId);
-    const audit = await persistAdapterAudit({
-      audit: request.audit,
-      provider: "codex",
-      model: request.model ?? null,
+    const written = await finalizeAuditSession(audit.session, {
       sessionId: parsed.sessionId ?? sessionId,
-      workspace: request.cwd,
-      prompt: request.prompt,
-      outputSchema: request.schema ?? null,
-      stdout: processResult.stdout ?? "",
-      stderr: processResult.stderr ?? "",
       response: parseJsonl(processResult.stdout ?? ""),
       structuredOutput: parsed.ok ? parsed.output : null,
-      startedAt,
       endedAt: new Date().toISOString(),
       durationMs: durationMs(processResult),
       exitCode: processResult.exitCode ?? null,
       failure: parsed.ok ? null : parsed.failure,
       usage: readCodexUsage(processResult.stdout),
-      truncated: processResult.truncated === true,
       complete: processResult.truncated !== true,
     });
-    return attachAudit(parsed, request.audit, audit);
+    return attachAudit(parsed, request.audit, written);
   } finally {
     if (schemaDirectory !== null) {
       await rm(schemaDirectory, { recursive: true, force: true });
@@ -428,7 +436,7 @@ function attachAudit(result, audit, written) {
   if (!written.ok) {
     return {
       ...unknownFailure("audit_write_failed", result.sessionId ?? null),
-      auditRef: written.auditRef,
+      auditRef: written.auditRef ?? null,
     };
   }
   return {
