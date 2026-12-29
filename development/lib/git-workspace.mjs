@@ -788,6 +788,19 @@ async function authorizeWrite(request, operation, signal) {
   if (inspection.detached || inspection.branch !== authorization.branch) {
     return blocked("branch_mismatch", inspection);
   }
+  if (request.state !== undefined && request.state !== null) {
+    const { loadRun } = await import("./run-state.mjs");
+    const loaded = await loadRun(request.state);
+    if (
+      !loaded.ok ||
+      loaded.state.workspace !== inspection.canonicalRoot ||
+      loaded.state.branch !== inspection.branch ||
+      loaded.state.planId !== request.planId ||
+      loaded.state.runId !== request.runId
+    ) {
+      return blocked("identity_mismatch", inspection);
+    }
+  }
   if (inspection.headSha !== request.expectedHead) {
     return blocked("head_mismatch", inspection);
   }

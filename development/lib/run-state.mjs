@@ -396,7 +396,10 @@ export async function saveOutcome(request) {
     outcome.actionId !== current.state.pendingAction.actionId ||
     (outcome.kind !== undefined &&
       outcome.kind !== current.state.pendingAction.kind) ||
-    !isNonblank(outcome.result)
+    !isNonblank(outcome.result) ||
+    (outcome.candidateSha !== undefined &&
+      outcome.candidateSha !== null &&
+      !SHA_PATTERN.test(outcome.candidateSha))
   ) {
     return fail("invalid_outcome");
   }
@@ -414,6 +417,10 @@ export async function saveOutcome(request) {
   };
   const next = {
     ...current.state,
+    candidateSha:
+      outcome.candidateSha !== undefined
+        ? outcome.candidateSha
+        : current.state.candidateSha,
     pendingAction,
     updatedAt: timestamp,
     history: [

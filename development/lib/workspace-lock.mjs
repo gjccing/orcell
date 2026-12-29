@@ -1,11 +1,13 @@
 import { randomBytes } from "node:crypto";
-import { open, readFile, rename, unlink } from "node:fs/promises";
+import { open, readFile, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { resolveWorkspaceIdentity } from "./git-workspace.mjs";
 import { throwIfAborted } from "./process.mjs";
 
 const LOCK_NAME = "orcell-development.lock";
 const managedChildren = new Set();
+const ownerLeases = new Map();
+const releasePromises = new Map();
 
 export function registerManagedChild(child) {
   const record = {
@@ -118,8 +120,15 @@ export async function acquireWorkspaceLock(request, signal) {
     abortSignal.removeEventListener("abort", onAbort);
   }
 
+  ownerLeases.set(lockPath, {
+    ownerToken,
+    pid: process.pid,
+    planId: record.planId,
+    runId: record.runId,
+    workspace: record.workspace,
+  });
+
   let released = false;
-  let releaseInFlight = null;
   return {
     ok: true,
     lock: record,
@@ -129,69 +138,69 @@ export async function acquireWorkspaceLock(request, signal) {
       if (released) {
         return { ok: true, alreadyReleased: true };
       }
-      if (releaseInFlight !== null) {
-        return releaseInFlight;
+      const result = await releaseWorkspaceLock({
+        cwd: identity.canonicalRoot,
+        ownerToken,
+      });
+      if (result.ok || result.reason === "missing") {
+        released = true;
+        return { ok: true, alreadyReleased: result.reason === "missing" };
       }
-      releaseInFlight = (async () => {
-        if (await hasRunningManagedChildren()) {
-          return { ok: false, reason: "children_running" };
-        }
-        const result = await releaseWorkspaceLock({
-          cwd: identity.canonicalRoot,
-          ownerToken,
-        });
-        if (result.ok || result.reason === "missing") {
-          released = true;
-          return { ok: true, alreadyReleased: result.reason === "missing" };
-        }
-        return result;
-      })();
-      try {
-        return await releaseInFlight;
-      } finally {
-        if (!released) {
-          releaseInFlight = null;
-        }
-      }
+      return result;
     },
   };
 }
 
 export async function releaseWorkspaceLock(request) {
-  if (await hasRunningManagedChildren()) {
-    return { ok: false, reason: "children_running" };
-  }
   const identity = await resolveWorkspaceIdentity(
     request.cwd,
     new AbortController().signal,
   );
   const lockPath = join(identity.gitDir, LOCK_NAME);
-  const existing = await readLockFile(lockPath);
-  if (!existing.ok) {
-    return { ok: existing.reason === "missing", reason: existing.reason };
-  }
-  if (existing.lock.ownerToken !== request.ownerToken) {
-    return { ok: false, reason: "not_owner", lock: existing.lock };
-  }
-  const tombstone = `${lockPath}.${request.ownerToken}.${process.pid}.${randomBytes(8).toString("hex")}.release`;
-  try {
-    await rename(lockPath, tombstone);
-  } catch (error) {
-    if (error && typeof error === "object" && error.code === "ENOENT") {
+  const lease = ownerLeases.get(lockPath);
+  if (
+    lease === undefined ||
+    lease.ownerToken !== request.ownerToken ||
+    lease.pid !== process.pid
+  ) {
+    const existing = await readLockFile(lockPath);
+    if (!existing.ok && existing.reason === "missing") {
       return { ok: true, reason: "missing" };
     }
-    throw error;
+    return { ok: false, reason: "not_owner", lock: existing.lock };
   }
-  const moved = await readLockFile(tombstone);
-  if (!moved.ok || moved.lock.ownerToken !== request.ownerToken) {
-    try {
-      await rename(tombstone, lockPath);
-    } catch {
-      // Another holder may already have created a new lock.
+  let pending = releasePromises.get(lockPath);
+  if (pending === undefined) {
+    pending = releaseHeldLock(lockPath, request.ownerToken).finally(() => {
+      if (releasePromises.get(lockPath) === pending) {
+        releasePromises.delete(lockPath);
+      }
+    });
+    releasePromises.set(lockPath, pending);
+  }
+  return pending;
+}
+
+async function releaseHeldLock(lockPath, ownerToken) {
+  if (await hasRunningManagedChildren()) {
+    return { ok: false, reason: "children_running" };
+  }
+  const existing = await readLockFile(lockPath);
+  if (!existing.ok) {
+    if (existing.reason === "missing") {
+      ownerLeases.delete(lockPath);
+      return { ok: true, reason: "missing" };
     }
-    return { ok: false, reason: "not_owner", lock: moved.lock };
+    return { ok: false, reason: existing.reason };
   }
-  await unlink(tombstone);
+  if (
+    existing.lock.ownerToken !== ownerToken ||
+    existing.lock.pid !== process.pid
+  ) {
+    return { ok: false, reason: "not_owner", lock: existing.lock };
+  }
+  await unlink(lockPath);
+  ownerLeases.delete(lockPath);
   return { ok: true };
 }
 

@@ -27,6 +27,10 @@ export async function runAuthorizedGitWrite(request, signal) {
   if (!loaded.ok) {
     return loaded;
   }
+  const identity = await requireRunIdentity(request, loaded.state, signal);
+  if (!identity.ok) {
+    return { ...identity, state: loaded.state };
+  }
   if (loaded.unfinishedIntent) {
     const lock = await requireRunLock(request, loaded.state, signal);
     if (!lock.ok) {
@@ -146,6 +150,10 @@ export async function reconcilePendingGitWrite(request, signal) {
   const loaded = await loadRun(request.state);
   if (!loaded.ok) {
     return loaded;
+  }
+  const identity = await requireRunIdentity(request, loaded.state, signal);
+  if (!identity.ok) {
+    return { ...identity, state: loaded.state };
   }
   const lock = await requireRunLock(request, loaded.state, signal);
   if (!lock.ok) {
@@ -455,6 +463,34 @@ async function locatePersistedCandidate(request, state) {
   };
 }
 
+async function requireRunIdentity(request, state, signal) {
+  const authorization = request.authorization;
+  if (
+    authorization === null ||
+    typeof authorization !== "object" ||
+    authorization.granted !== true
+  ) {
+    return { ok: false, reason: "unauthorized" };
+  }
+  const inspection = await inspectGit(
+    {
+      cwd: request.cwd,
+      remote: authorization.remote ?? request.remote,
+      remoteBranch: authorization.remoteBranch ?? request.remoteBranch,
+    },
+    signal,
+  );
+  if (
+    state.workspace !== inspection.canonicalRoot ||
+    state.branch !== inspection.branch ||
+    authorization.workspace !== inspection.canonicalRoot ||
+    authorization.branch !== inspection.branch
+  ) {
+    return { ok: false, reason: "identity_mismatch", inspection };
+  }
+  return { ok: true, inspection };
+}
+
 async function requireRunLock(request, state, signal) {
   const { readWorkspaceLock } = await import("./workspace-lock.mjs");
   const { resolveWorkspaceIdentity } = await import("./git-workspace.mjs");
@@ -469,7 +505,8 @@ async function requireRunLock(request, state, signal) {
     lock.lock.ownerToken !== request.lockOwnerToken ||
     lock.lock.workspace !== identity.canonicalRoot ||
     lock.lock.planId !== state.planId ||
-    lock.lock.runId !== state.runId
+    lock.lock.runId !== state.runId ||
+    (state.workspace !== null && lock.lock.workspace !== state.workspace)
   ) {
     return { ok: false, reason: "lock_required" };
   }
@@ -541,6 +578,8 @@ async function persistSuccessfulOutcome({
       kind: intentState.pendingAction.kind,
       result: "completed",
       logRef: outcomeRef,
+      candidateSha:
+        intentState.pendingAction.kind === "git_commit" ? candidateSha : undefined,
     },
   });
   if (!outcome.ok) {
@@ -555,20 +594,9 @@ async function persistSuccessfulOutcome({
     };
   }
 
-  let nextState = outcome.state;
-  if (candidateSha !== null && intentState.pendingAction.kind === "git_commit") {
-    const updated = await updateRun({
-      ...state,
-      patch: { candidateSha },
-    });
-    if (updated.ok) {
-      nextState = updated.state;
-    }
-  }
-
   return {
     ok: true,
-    state: nextState,
+    state: outcome.state,
     candidateSha,
     remoteSha: result.remoteSha,
     commitOutcomeRef:

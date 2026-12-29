@@ -899,7 +899,12 @@ test("does not treat an unrelated commit as the pending result", async () => {
       git(repo.root, ["add", "--", "other.txt", "work.txt"]);
       git(repo.root, ["commit", "-m", "unrelated"]);
       const reconciled = await writeApi.reconcilePendingGitWrite(
-        { cwd: repo.root, lockOwnerToken: lock.lock.ownerToken, state },
+        {
+          cwd: repo.root,
+          lockOwnerToken: lock.lock.ownerToken,
+          authorization: authorization(repo),
+          state,
+        },
         signal,
       );
       assert.equal(reconciled.ok, false);
@@ -957,11 +962,21 @@ test("keeps unfinished intent when outcome persistence fails", async () => {
 
       const loaded = await stateApi.loadRun(state);
       assert.equal(loaded.unfinishedIntent, true);
+      assert.equal(loaded.state.candidateSha, null);
+      assert.equal(loaded.state.pendingAction.status, "intent");
       const reconciled = await writeApi.reconcilePendingGitWrite(
-        { cwd: repo.root, lockOwnerToken: lock.lock.ownerToken, state },
+        {
+          cwd: repo.root,
+          lockOwnerToken: lock.lock.ownerToken,
+          authorization: authorization(repo),
+          state,
+        },
         signal,
       );
       assert.equal(reconciled.status, "completed_unrecorded");
+      const recovered = await stateApi.loadRun(state);
+      assert.equal(recovered.unfinishedIntent, false);
+      assert.equal(recovered.state.candidateSha, git(repo.root, ["rev-parse", "HEAD"]));
     });
   });
 });
@@ -1135,7 +1150,12 @@ test("blocks reconciliation when intent evidence is modified", async () => {
       intentEvidence.expectedHead = "0".repeat(40);
       await writeFile(logRef, `${JSON.stringify(intentEvidence, null, 2)}\n`);
       const reconciled = await writeApi.reconcilePendingGitWrite(
-        { cwd: repo.root, lockOwnerToken: lock.lock.ownerToken, state },
+        {
+          cwd: repo.root,
+          lockOwnerToken: lock.lock.ownerToken,
+          authorization: authorization(repo),
+          state,
+        },
         signal,
       );
       assert.equal(reconciled.ok, false);
@@ -1270,7 +1290,12 @@ test("blocks recovery when HEAD is unchanged but workspace content changed", asy
       });
       await writeFile(join(repo.root, "work.txt"), "changed-after-intent\n");
       const reconciled = await writeApi.reconcilePendingGitWrite(
-        { cwd: repo.root, lockOwnerToken: lock.lock.ownerToken, state },
+        {
+          cwd: repo.root,
+          lockOwnerToken: lock.lock.ownerToken,
+          authorization: authorization(repo),
+          state,
+        },
         signal,
       );
       assert.equal(reconciled.ok, false);
@@ -1544,5 +1569,130 @@ test("refuses git writes and checkpoint updates when the lock run does not match
     } finally {
       await acquired.release();
     }
+  });
+});
+
+test("concurrent lock release does not drop a later run lock", async () => {
+  await withRepo(async (repo) => {
+    const first = await lockApi.acquireWorkspaceLock({
+      cwd: repo.root,
+      planId: "plan-1",
+      runId: "run-1",
+    });
+    assert.equal(first.ok, true);
+    const [left, right] = await Promise.all([
+      first.release(),
+      lockApi.releaseWorkspaceLock({
+        cwd: repo.root,
+        ownerToken: first.lock.ownerToken,
+      }),
+    ]);
+    assert.equal(left.ok, true);
+    assert.equal(right.ok, true);
+
+    const second = await lockApi.acquireWorkspaceLock({
+      cwd: repo.root,
+      planId: "plan-2",
+      runId: "run-2",
+    });
+    assert.equal(second.ok, true);
+    const stale = await lockApi.releaseWorkspaceLock({
+      cwd: repo.root,
+      ownerToken: first.lock.ownerToken,
+    });
+    assert.equal(stale.ok, false);
+    assert.equal(stale.reason, "not_owner");
+    const lateHandle = await first.release();
+    assert.equal(lateHandle.alreadyReleased, true);
+    const held = await lockApi.readWorkspaceLock({ cwd: repo.root });
+    assert.equal(held.lock.ownerToken, second.lock.ownerToken);
+    assert.equal(held.lock.runId, "run-2");
+    await second.release();
+  });
+});
+
+test("rejects git writes when a custom state root belongs to another workspace", async () => {
+  await withRepo(async (repoA) => {
+    await withRepo(async (repoB) => {
+      const signal = new AbortController().signal;
+      const plan = planApi.parsePlan(`# Fixture
+
+## Manifest
+
+\`\`\`json
+{
+  "planId": "fixture-plan",
+  "phases": [
+    {
+      "phaseId": "fixture.1",
+      "goal": "Commit a fixture.",
+      "scope": "Fixture repo only.",
+      "constraints": "No real repository mutation.",
+      "acceptance": ["The candidate is pushed."]
+    }
+  ]
+}
+\`\`\`
+`);
+      const stateRoot = join(repoB.root, ".orcell-other-state");
+      const initialized = await stateApi.initializeRun({
+        stateRoot,
+        planId: plan.plan.planId,
+        runId: "run-b",
+        plan: plan.plan,
+        planHash: plan.hash,
+        workspace: repoB.canonicalRoot,
+        branch: "main",
+      });
+      assert.equal(initialized.ok, true);
+      const state = {
+        stateRoot,
+        planId: plan.plan.planId,
+        runId: "run-b",
+      };
+      const lock = await lockApi.acquireWorkspaceLock({
+        cwd: repoA.root,
+        planId: state.planId,
+        runId: state.runId,
+      });
+      assert.equal(lock.ok, true);
+      try {
+        await writeFile(join(repoA.root, "work.txt"), "work\n");
+        const staged = await writeApi.runAuthorizedGitWrite(
+          writeRequest(repoA, lock, {
+            kind: "git_stage",
+            actionId: "stage-foreign",
+            files: ["work.txt"],
+            state,
+          }),
+          signal,
+        );
+        assert.equal(staged.ok, false);
+        assert.equal(staged.reason, "identity_mismatch");
+        const inspection = await gitApi.inspectGit({ cwd: repoA.root }, signal);
+        assert.equal(inspection.staged.length, 0);
+        assert.equal(git(repoA.root, ["rev-parse", "HEAD"]), repoA.baseSha);
+        const loaded = await stateApi.loadRun(state);
+        assert.equal(loaded.unfinishedIntent, false);
+        assert.equal(loaded.state.history.length, 1);
+        assert.equal(loaded.state.workspace, repoB.canonicalRoot);
+        const reconciled = await writeApi.reconcilePendingGitWrite(
+          {
+            cwd: repoA.root,
+            lockOwnerToken: lock.lock.ownerToken,
+            authorization: authorization(repoA),
+            state,
+          },
+          signal,
+        );
+        assert.equal(reconciled.ok, false);
+        assert.equal(reconciled.reason, "identity_mismatch");
+        const after = await stateApi.loadRun(state);
+        assert.equal(after.unfinishedIntent, false);
+        assert.equal(after.state.history.length, 1);
+      } finally {
+        await lock.release();
+      }
+    });
   });
 });
