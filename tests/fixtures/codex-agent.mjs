@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 const fixtureDirectory = process.env.ORCELL_CODEX_FIXTURE_DIR;
@@ -153,6 +153,25 @@ if (mode === "hang") {
       independentWork: "CLI verification is complete.",
     },
   });
+} else if (mode === "planner-decision-then-ready") {
+  const launches = readLaunchCount(fixtureDirectory);
+  if (launches <= 1) {
+    writeJsonl({
+      role: "planner",
+      phase: readField(stdin, "Phase"),
+      status: "decision_request",
+      prompt: null,
+      decision: {
+        question: "Which sandbox should the adapter use?",
+        options: ["read-only", "workspace-write"],
+        recommendation: "read-only",
+        evidence: "Planner and reviewer must not edit the tree.",
+        independentWork: "CLI verification is complete.",
+      },
+    });
+  } else {
+    writeJsonl(successPlanner(stdin));
+  }
 } else if (mode === "review-pass") {
   writeJsonl(successReview(stdin, "PASS"));
 } else if (mode === "review-changes") {
@@ -407,6 +426,15 @@ function successReview(stdinText, verdict) {
 function readField(text, label) {
   const match = text.match(new RegExp(`^${label}: (.+)$`, "m"));
   return match?.[1] ?? "";
+}
+
+function readLaunchCount(directory) {
+  try {
+    const text = readFileSync(join(directory, "launches.log"), "utf8");
+    return text.trim() === "" ? 0 : text.trim().split("\n").length;
+  } catch {
+    return 0;
+  }
 }
 
 function writeJsonl(output) {
