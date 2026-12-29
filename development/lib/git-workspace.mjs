@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { lstat, readFile, realpath } from "node:fs/promises";
-import { isAbsolute, join, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import { runProcess, throwIfAborted } from "./process.mjs";
 
 const EVIDENCE_SCHEMA_VERSION = 1;
@@ -73,6 +73,46 @@ export async function fingerprintWorkspace(cwd, signal) {
     fingerprint: hash.digest("hex"),
     indexTree,
     ...changes,
+  };
+}
+
+export async function fingerprintRecoveryWorkspace(request, signal) {
+  const identity = await resolveWorkspaceIdentity(request.cwd, signal);
+  const root = identity.canonicalRoot;
+  const exclude = recoveryExcludePath(root, request.stateDirectory);
+  const pathspec = exclude === null ? [] : [".", `:(exclude)${exclude}`, `:(exclude)${exclude}/**`];
+  const stagedDiff = await gitOutput(
+    root,
+    ["diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv", "--", ...pathspec],
+    signal,
+  );
+  const unstagedDiff = await gitOutput(
+    root,
+    ["diff", "--binary", "--no-ext-diff", "--no-textconv", "--", ...pathspec],
+    signal,
+  );
+  const indexTree = await gitOutput(root, ["write-tree"], signal);
+  const changes = await readChanges(root, signal);
+  const untracked = [];
+  for (const path of changes.untracked) {
+    if (exclude !== null && isInsideRelative(path, exclude)) {
+      continue;
+    }
+    untracked.push(`${path}\0${await hashPath(join(root, path))}`);
+  }
+  const hash = createHash("sha256");
+  hash.update(`index:${indexTree}\n`);
+  hash.update(`staged:${stagedDiff}\n`);
+  hash.update(`unstaged:${unstagedDiff}\n`);
+  hash.update(`untracked:${untracked.join("\n")}\n`);
+  return {
+    fingerprint: hash.digest("hex"),
+    indexTree,
+    staged: changes.staged,
+    unstaged: changes.unstaged,
+    untracked: changes.untracked.filter(
+      (path) => exclude === null || !isInsideRelative(path, exclude),
+    ),
   };
 }
 
@@ -969,12 +1009,6 @@ async function readChanges(cwd, signal) {
     const record = records[index];
     const code = record.slice(0, 2);
     const path = record.slice(3);
-    if (isProtectedPath(path)) {
-      if (code[0] === "R" || code[0] === "C" || code[1] === "R" || code[1] === "C") {
-        index += 1;
-      }
-      continue;
-    }
     if (code === "??") {
       untracked.push(path);
       continue;
@@ -1055,6 +1089,26 @@ function requireAbsolute(value, field) {
 
 function uniqueSorted(values) {
   return [...new Set(values)].sort();
+}
+
+function recoveryExcludePath(root, stateDirectory) {
+  if (typeof stateDirectory !== "string" || !isAbsolute(stateDirectory)) {
+    throw new Error("Recovery fingerprint requires an absolute state directory");
+  }
+  const relativePath = relative(root, resolve(stateDirectory)).replaceAll("\\", "/");
+  if (
+    relativePath === "" ||
+    relativePath.startsWith("..") ||
+    isAbsolute(relativePath)
+  ) {
+    return null;
+  }
+  return relativePath;
+}
+
+function isInsideRelative(path, directory) {
+  const normalized = path.replaceAll("\\", "/");
+  return normalized === directory || normalized.startsWith(`${directory}/`);
 }
 
 function sameList(left, right) {

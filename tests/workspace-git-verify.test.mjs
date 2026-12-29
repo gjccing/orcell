@@ -673,6 +673,33 @@ test("rejects unauthorized git writes and mismatched evidence", async () => {
   });
 });
 
+test("rejects a staged protected .env file before commit", async () => {
+  await withRepo(async (repo) => {
+    const signal = new AbortController().signal;
+    await writeFile(join(repo.root, ".env"), "SECRET=1\n");
+    git(repo.root, ["add", "--", ".env"]);
+    const inspection = await gitApi.inspectGit(
+      { cwd: repo.root, remote: "origin", remoteBranch: "main" },
+      signal,
+    );
+    assert.equal(inspection.staged.includes(".env"), true);
+    await withLock(repo, async (lock) => {
+      const evidence = await currentEvidence(repo);
+      const committed = await gitApi.commitAuthorized(
+        writeRequest(repo, lock, {
+          message: "candidate",
+          evidence,
+          authorization: { allowedFiles: [".env", "work.txt"] },
+        }),
+        signal,
+      );
+      assert.equal(committed.ok, false);
+      assert.equal(committed.reason, "unauthorized_path");
+      assert.equal(git(repo.root, ["rev-parse", "HEAD"]), repo.baseSha);
+    });
+  });
+});
+
 test("rejects pathspec magic, extra staged files and changed content before commit", async () => {
   await withRepo(async (repo) => {
     const signal = new AbortController().signal;

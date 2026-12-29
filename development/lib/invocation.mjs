@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { open, readFile, realpath, writeFile } from "node:fs/promises";
 import { verifyAuditReference } from "./audit.mjs";
-import { fingerprintWorkspace, inspectGit } from "./git-workspace.mjs";
+import { fingerprintRecoveryWorkspace, inspectGit } from "./git-workspace.mjs";
 import { isCursorSessionId, isCodexSessionId } from "./request.mjs";
 import {
   loadRun,
@@ -147,6 +147,26 @@ export async function prepareInvocation(request, signal) {
     return {
       ok: false,
       reason: "retry_limit",
+      state: identity.state,
+    };
+  }
+
+  const existingEvidence = await loadEnvironmentEvidence(request.state);
+  if (existingEvidence.ok) {
+    const preserved = await assertRecoveryEvidence(
+      request,
+      identity,
+      existingEvidence.evidence,
+      signal,
+    );
+    if (!preserved.ok) {
+      return preserved;
+    }
+  } else if (identity.state.pendingAction !== null) {
+    return {
+      ok: false,
+      reason: "blocked",
+      detail: "evidence_missing",
       state: identity.state,
     };
   }
@@ -392,43 +412,16 @@ export async function recheckRestart(request, signal) {
       state: identity.state,
     };
   }
-  if (
-    evidence.evidence.planHash !== identity.state.planHash ||
-    evidence.evidence.workspace !== identity.inspection.canonicalRoot ||
-    evidence.evidence.branch !== identity.inspection.branch ||
-    evidence.evidence.headSha !== identity.inspection.headSha ||
-    evidence.evidence.remoteQuery !== identity.inspection.remoteQuery ||
-    evidence.evidence.remoteSha !== identity.inspection.remoteSha
-  ) {
-    return {
-      ok: false,
-      reason: "blocked",
-      detail: "environment_mismatch",
-      state: identity.state,
-    };
+  const preserved = await assertRecoveryEvidence(
+    request,
+    identity,
+    evidence.evidence,
+    signal,
+  );
+  if (!preserved.ok) {
+    return preserved;
   }
-  const fingerprint = await fingerprintWorkspace(request.cwd, signal);
-  if (fingerprint.fingerprint !== evidence.evidence.fingerprint) {
-    return {
-      ok: false,
-      reason: "blocked",
-      detail: "workspace_changed",
-      state: identity.state,
-    };
-  }
-  if (evidence.evidence.sessionId !== null) {
-    const resume = verifyResumeIdentity({
-      provider: evidence.evidence.provider,
-      sessionProvider: identity.state.agent,
-      sessionId: identity.state.sessionId,
-      confirmedSessionId: evidence.evidence.sessionId,
-      workspace: identity.inspection.canonicalRoot,
-      sessionWorkspace: identity.state.workspace,
-    });
-    if (!resume.ok) {
-      return { ...resume, action: "blocked", state: identity.state };
-    }
-  }
+  const fingerprint = { fingerprint: preserved.fingerprint };
   const budget = normalizeBudget(identity.state.budget);
   if (budget.limit !== null && (budget.remaining ?? 0) <= 0) {
     return { ok: false, reason: "budget_exhausted", state: identity.state };
@@ -507,28 +500,104 @@ export async function applyRecoveryDecision(request) {
 }
 
 async function persistEnvironmentEvidence(request, identity, signal) {
-  const fingerprint = await fingerprintWorkspace(request.cwd, signal);
-  const evidence = {
-    planHash: identity.state.planHash,
-    workspace: identity.inspection.canonicalRoot,
-    branch: identity.inspection.branch,
-    headSha: identity.inspection.headSha,
-    remoteQuery: identity.inspection.remoteQuery,
-    remoteSha: identity.inspection.remoteSha,
-    fingerprint: fingerprint.fingerprint,
-    provider: request.provider,
-    sessionId: identity.state.sessionId,
-  };
   try {
     const file = await resolveSafeRunFile(request.state, "environment.json");
-    await writeFile(file.path, `${JSON.stringify(evidence, null, 2)}\n`, {
-      encoding: "utf8",
-      mode: 0o600,
-    });
+    const fingerprint = await fingerprintRecoveryWorkspace(
+      {
+        cwd: request.cwd,
+        stateDirectory: file.directory,
+      },
+      signal,
+    );
+    const evidence = {
+      planId: identity.state.planId,
+      runId: identity.state.runId,
+      actionId: request.actionId,
+      planHash: identity.state.planHash,
+      workspace: identity.inspection.canonicalRoot,
+      branch: identity.inspection.branch,
+      headSha: identity.inspection.headSha,
+      remoteQuery: identity.inspection.remoteQuery,
+      remoteSha: identity.inspection.remoteSha,
+      fingerprint: fingerprint.fingerprint,
+      provider: request.provider,
+      sessionId: identity.state.sessionId,
+    };
+    const serialized = `${JSON.stringify(evidence, null, 2)}\n`;
+    const existing = await loadEnvironmentEvidence(request.state);
+    if (existing.ok && existing.evidence.actionId !== request.actionId) {
+      await writeFileExclusiveReplace(file.path, serialized);
+    } else {
+      await writeExclusiveOrMatch(file.path, serialized);
+    }
     return { ok: true, evidence };
   } catch {
     return { ok: false, reason: "evidence_persist_failed" };
   }
+}
+
+async function assertRecoveryEvidence(request, identity, evidence, signal) {
+  if (
+    identity.inspection.remoteQuery === "failed" ||
+    evidence.remoteQuery === "failed"
+  ) {
+    return {
+      ok: false,
+      reason: "blocked",
+      detail: "remote_unavailable",
+      state: identity.state,
+    };
+  }
+  const boundActionId =
+    identity.state.pendingAction?.actionId ?? evidence.actionId;
+  if (
+    evidence.planId !== identity.state.planId ||
+    evidence.runId !== identity.state.runId ||
+    evidence.actionId !== boundActionId ||
+    evidence.planHash !== identity.state.planHash ||
+    evidence.workspace !== identity.inspection.canonicalRoot ||
+    evidence.branch !== identity.inspection.branch ||
+    evidence.headSha !== identity.inspection.headSha ||
+    evidence.remoteQuery !== identity.inspection.remoteQuery ||
+    evidence.remoteSha !== identity.inspection.remoteSha
+  ) {
+    return {
+      ok: false,
+      reason: "blocked",
+      detail: "environment_mismatch",
+      state: identity.state,
+    };
+  }
+  const file = await resolveSafeRunFile(request.state, "environment.json");
+  const fingerprint = await fingerprintRecoveryWorkspace(
+    {
+      cwd: request.cwd,
+      stateDirectory: file.directory,
+    },
+    signal,
+  );
+  if (fingerprint.fingerprint !== evidence.fingerprint) {
+    return {
+      ok: false,
+      reason: "blocked",
+      detail: "workspace_changed",
+      state: identity.state,
+    };
+  }
+  if (evidence.sessionId !== null) {
+    const resume = verifyResumeIdentity({
+      provider: evidence.provider,
+      sessionProvider: identity.state.agent,
+      sessionId: identity.state.sessionId,
+      confirmedSessionId: evidence.sessionId,
+      workspace: identity.inspection.canonicalRoot,
+      sessionWorkspace: identity.state.workspace,
+    });
+    if (!resume.ok) {
+      return { ...resume, action: "blocked", state: identity.state };
+    }
+  }
+  return { ok: true, fingerprint: fingerprint.fingerprint };
 }
 
 async function loadEnvironmentEvidence(state) {
@@ -539,6 +608,9 @@ async function loadEnvironmentEvidence(state) {
     if (
       evidence === null ||
       typeof evidence !== "object" ||
+      typeof evidence.planId !== "string" ||
+      typeof evidence.runId !== "string" ||
+      typeof evidence.actionId !== "string" ||
       typeof evidence.planHash !== "string" ||
       typeof evidence.workspace !== "string" ||
       typeof evidence.branch !== "string" ||
@@ -586,6 +658,10 @@ async function persistInvocationPrompt(request) {
   } catch {
     return { ok: false, reason: "prompt_persist_failed" };
   }
+}
+
+async function writeFileExclusiveReplace(path, contents) {
+  await writeFile(path, contents, { encoding: "utf8", mode: 0o600 });
 }
 
 async function writeExclusiveOrMatch(path, contents) {

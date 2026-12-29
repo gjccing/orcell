@@ -191,12 +191,28 @@ export async function verifyAuditReference(request) {
 
   const loaded = await loadAuditFiles(dirname(real), record);
   if (!loaded.ok) {
-    return { ...loaded, hash, path: real };
+    return {
+      ...loaded,
+      verified: false,
+      hash,
+      path: real,
+    };
+  }
+  if (loaded.hashesMatch !== true) {
+    return {
+      ok: false,
+      reason: "audit_hash_mismatch",
+      verified: false,
+      record: loaded.record,
+      hash,
+      path: real,
+    };
   }
   if (record.complete !== true) {
     return {
       ok: false,
       reason: "audit_incomplete",
+      verified: false,
       record: loaded.record,
       hash,
       path: real,
@@ -204,6 +220,7 @@ export async function verifyAuditReference(request) {
   }
   return {
     ok: true,
+    verified: true,
     record: loaded.record,
     hash,
     path: real,
@@ -230,11 +247,17 @@ async function loadAuditRecord(path) {
     return { ok: false, reason: "audit_unreadable" };
   }
   const files = await loadAuditFiles(dirname(path), record, { allowMissing: true });
+  const verified =
+    files.ok === true &&
+    files.hashesMatch === true &&
+    record.complete === true;
   return {
     ok: true,
+    readable: true,
+    verified,
     record: {
       ...files.record,
-      complete: files.ok && record.complete === true,
+      complete: verified,
     },
     hash: hashAuditContents(text),
     path,
@@ -248,37 +271,41 @@ async function loadAuditFiles(directory, record, options = {}) {
   const schema = await readOptional(join(directory, "schema.json"));
   const missing =
     prompt === null || stdout === null || stderr === null || schema === null;
+  const hashesMatch =
+    (prompt === null || hashAuditContents(prompt) === record.promptHash) &&
+    (schema === null || hashAuditContents(schema) === record.schemaHash) &&
+    (stdout === null || hashAuditContents(stdout) === record.stdoutHash) &&
+    (stderr === null || hashAuditContents(stderr) === record.stderrHash);
+  const readable = {
+    ...record,
+    prompt: prompt ?? "",
+    stdout: stdout ?? "",
+    stderr: stderr ?? "",
+    outputSchema: parseSchema(schema),
+    complete: false,
+  };
   if (missing && options.allowMissing !== true) {
     return {
       ok: false,
       reason: "audit_incomplete",
-      record: {
-        ...record,
-        prompt: prompt ?? "",
-        stdout: stdout ?? "",
-        stderr: stderr ?? "",
-        outputSchema: parseSchema(schema),
-        complete: false,
-      },
+      hashesMatch,
+      record: readable,
     };
   }
-  if (
-    (prompt !== null && hashAuditContents(prompt) !== record.promptHash) ||
-    (schema !== null && hashAuditContents(schema) !== record.schemaHash) ||
-    (stdout !== null && hashAuditContents(stdout) !== record.stdoutHash) ||
-    (stderr !== null && hashAuditContents(stderr) !== record.stderrHash)
-  ) {
-    return { ok: false, reason: "audit_hash_mismatch" };
+  if (!hashesMatch && options.allowMissing !== true) {
+    return {
+      ok: false,
+      reason: "audit_hash_mismatch",
+      hashesMatch,
+      record: readable,
+    };
   }
   return {
     ok: !missing,
+    hashesMatch,
     record: {
-      ...record,
-      prompt: prompt ?? "",
-      stdout: stdout ?? "",
-      stderr: stderr ?? "",
-      outputSchema: parseSchema(schema),
-      complete: !missing && record.complete === true,
+      ...readable,
+      complete: !missing && hashesMatch && record.complete === true,
     },
   };
 }

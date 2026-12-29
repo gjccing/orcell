@@ -257,6 +257,8 @@ export function collectBounded(stream, limit, onChunk = null) {
   let total = 0;
   let overflow = false;
   let writes = Promise.resolve();
+  let writeError = null;
+  writes.catch(() => {});
 
   if (stream === null) {
     return {
@@ -288,6 +290,9 @@ export function collectBounded(stream, limit, onChunk = null) {
           throw new Error(result.reason ?? "audit_write_failed");
         }
       });
+      writes = writes.catch((error) => {
+        writeError = error;
+      });
     }
   };
 
@@ -317,17 +322,25 @@ export function collectBounded(stream, limit, onChunk = null) {
     const onEnd = () => {
       ended = true;
       settle(() => {
-        writes.then(resolve, (error) => {
-          reject(error);
-        });
+        writes.then(() => {
+          if (writeError !== null) {
+            reject(writeError);
+            return;
+          }
+          resolve();
+        }, reject);
       });
     };
     const onClose = () => {
       if (ended || stream.readableEnded) {
         settle(() => {
-          writes.then(resolve, (error) => {
-            reject(error);
-          });
+          writes.then(() => {
+            if (writeError !== null) {
+              reject(writeError);
+              return;
+            }
+            resolve();
+          }, reject);
         });
         return;
       }

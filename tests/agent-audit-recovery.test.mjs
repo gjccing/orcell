@@ -13,6 +13,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { pathToFileURL } from "node:url";
 import {
   CancellationError,
@@ -47,6 +48,9 @@ const planApi = await import(
 const gitApi = await import(
   pathToFileURL(join(process.cwd(), "development/lib/git-workspace.mjs")).href
 );
+const processApi = await import(
+  pathToFileURL(join(process.cwd(), "development/lib/process.mjs")).href
+);
 
 await chmod(cursorFixture, 0o755);
 await chmod(codexFixture, 0o755);
@@ -66,20 +70,25 @@ function git(cwd, args) {
 
 async function withRepo(run) {
   const root = await mkdtemp(join(tmpdir(), "orcell-audit-"));
+  const remote = await mkdtemp(join(tmpdir(), "orcell-audit-remote-"));
+  git(remote, ["init", "--bare", "-b", "main"]);
   git(root, ["init", "-b", "main"]);
   git(root, ["config", "user.name", "Fixture"]);
   git(root, ["config", "user.email", "fixture@example.test"]);
   await writeFile(join(root, "readme.txt"), "base\n");
   git(root, ["add", "--", "readme.txt"]);
   git(root, ["commit", "-m", "base"]);
+  git(root, ["remote", "add", "origin", remote]);
+  git(root, ["push", "origin", "main"]);
   const identity = await gitApi.resolveWorkspaceIdentity(
     root,
     new AbortController().signal,
   );
   try {
-    await run({ root, ...identity });
+    await run({ root, remote, ...identity });
   } finally {
     await rm(root, { recursive: true, force: true });
+    await rm(remote, { recursive: true, force: true });
   }
 }
 
@@ -1190,7 +1199,10 @@ test("does not treat failed or missing audit files as complete evidence", async 
     assert.equal(missing.reason, "audit_incomplete");
     const readable = await auditApi.readAuditRecord(partial.path);
     assert.equal(readable.ok, true);
+    assert.equal(readable.readable, true);
+    assert.equal(readable.verified, false);
     assert.equal(readable.record.complete, false);
+    assert.equal(readable.record.prompt, "audit prompt");
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
@@ -1330,6 +1342,189 @@ test("applies retry limits and persisted evidence to the wait path", async () =>
       });
       assert.equal(applied.ok, false);
       assert.equal(applied.action, "blocked");
+    } finally {
+      await lock.release();
+    }
+  });
+});
+
+test("keeps interrupted audit files readable without treating them as verified evidence", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "orcell-audit-partial-"));
+  try {
+    const begun = await auditApi.beginAuditSession({
+      enabled: true,
+      directory,
+      invocationId: "partial-read",
+      provider: "cursor",
+      workspace: process.cwd(),
+      prompt: "partial prompt",
+      outputSchema: SCHEMA,
+    });
+    assert.equal(begun.ok, true);
+    assert.equal((await auditApi.appendAuditStdout(begun.session, "partial stdout")).ok, true);
+    assert.equal((await auditApi.appendAuditStderr(begun.session, "partial stderr")).ok, true);
+    const loaded = await auditApi.readAuditRecord(begun.session.recordPath);
+    assert.equal(loaded.ok, true);
+    assert.equal(loaded.readable, true);
+    assert.equal(loaded.verified, false);
+    assert.equal(loaded.record.prompt, "partial prompt");
+    assert.deepEqual(loaded.record.outputSchema, SCHEMA);
+    assert.equal(loaded.record.stdout, "partial stdout");
+    assert.equal(loaded.record.stderr, "partial stderr");
+    const verified = await auditApi.verifyAuditReference({
+      path: begun.session.recordPath,
+      invocationId: "partial-read",
+    });
+    assert.equal(verified.ok, false);
+    await auditApi.finalizeAuditSession(begun.session, { complete: false });
+
+    const complete = await writeCompleteAudit(directory, {
+      invocationId: "hash-mismatch",
+      provider: "cursor",
+      workspace: process.cwd(),
+      sessionId: null,
+    });
+    await writeFile(join(directory, "hash-mismatch", "stdout.log"), "tampered\n");
+    const mismatched = await auditApi.readAuditRecord(complete.path);
+    assert.equal(mismatched.ok, true);
+    assert.equal(mismatched.verified, false);
+    assert.equal(mismatched.record.stdout, "tampered\n");
+    const rejected = await auditApi.verifyAuditReference({
+      path: complete.path,
+      hash: complete.hash,
+      invocationId: "hash-mismatch",
+    });
+    assert.equal(rejected.ok, false);
+    assert.equal(rejected.reason, "audit_hash_mismatch");
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("does not emit an unhandled rejection when incremental audit writes fail", async () => {
+  const rejections = [];
+  const onUnhandled = (reason) => {
+    rejections.push(reason);
+  };
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const stream = new PassThrough();
+    const collected = processApi.collectBounded(stream, 1024, async () => ({
+      ok: false,
+      reason: "audit_write_failed",
+    }));
+    stream.write("chunk");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    stream.end();
+    await assert.rejects(() => collected.done);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(rejections, []);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+});
+
+test("blocks recovery when remote query fails or evidence is rebound", async () => {
+  await withRepo(async (repo) => {
+    const state = await initializeRun(repo);
+    const lock = await lockApi.acquireWorkspaceLock({
+      cwd: repo.root,
+      planId: state.planId,
+      runId: state.runId,
+    });
+    const signal = new AbortController().signal;
+    try {
+      const prepared = await invocationApi.prepareInvocation(
+        {
+          cwd: repo.root,
+          lockOwnerToken: lock.lock.ownerToken,
+          state,
+          provider: "cursor",
+          prompt: "bind evidence",
+          actionId: "invoke-bind",
+        },
+        signal,
+      );
+      assert.equal(prepared.ok, true);
+      const auditDirectory = await mkdtemp(join(tmpdir(), "orcell-bind-audit-"));
+      const auditRef = await writeCompleteAudit(auditDirectory, {
+        invocationId: "invoke-bind",
+        provider: "cursor",
+        workspace: repo.root,
+        sessionId: null,
+      });
+      const completed = await invocationApi.completeInvocation(
+        {
+          cwd: repo.root,
+          lockOwnerToken: lock.lock.ownerToken,
+          state,
+          actionId: "invoke-bind",
+          kind: "agent_invocation",
+          provider: "cursor",
+          result: "completed",
+          auditRef,
+        },
+        signal,
+      );
+      assert.equal(completed.ok, true);
+
+      const evidencePath = join(
+        state.stateRoot,
+        state.planId,
+        state.runId,
+        "environment.json",
+      );
+      const original = JSON.parse(await readFile(evidencePath, "utf8"));
+      assert.equal(original.planId, state.planId);
+      assert.equal(original.runId, state.runId);
+      assert.equal(original.actionId, "invoke-bind");
+
+      await writeFile(join(repo.root, "dirty.txt"), "changed\n");
+      const blockedPrepare = await invocationApi.prepareInvocation(
+        {
+          cwd: repo.root,
+          lockOwnerToken: lock.lock.ownerToken,
+          state,
+          provider: "cursor",
+          prompt: "overwrite evidence",
+          actionId: "invoke-overwrite",
+        },
+        signal,
+      );
+      assert.equal(blockedPrepare.ok, false);
+      assert.equal(blockedPrepare.reason, "blocked");
+      const preserved = JSON.parse(await readFile(evidencePath, "utf8"));
+      assert.equal(preserved.actionId, "invoke-bind");
+      assert.equal(preserved.fingerprint, original.fingerprint);
+
+      await unlink(join(repo.root, "dirty.txt"));
+      git(repo.root, ["remote", "remove", "origin"]);
+      const remoteFailed = await invocationApi.recheckRestart(
+        {
+          cwd: repo.root,
+          lockOwnerToken: lock.lock.ownerToken,
+          state,
+        },
+        signal,
+      );
+      assert.equal(remoteFailed.ok, false);
+      assert.equal(remoteFailed.reason, "blocked");
+      assert.equal(remoteFailed.detail, "remote_unavailable");
+
+      git(repo.root, ["remote", "add", "origin", repo.remote]);
+      const rebound = { ...original, runId: "other-run" };
+      await writeFile(evidencePath, `${JSON.stringify(rebound, null, 2)}\n`);
+      const mismatched = await invocationApi.recheckRestart(
+        {
+          cwd: repo.root,
+          lockOwnerToken: lock.lock.ownerToken,
+          state,
+        },
+        signal,
+      );
+      assert.equal(mismatched.ok, false);
+      assert.equal(mismatched.reason, "blocked");
+      await rm(auditDirectory, { recursive: true, force: true });
     } finally {
       await lock.release();
     }
