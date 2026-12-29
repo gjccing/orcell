@@ -7,7 +7,7 @@ import codexAdapter from "../steps/codex.mjs";
 import { verifyAuditReference } from "./audit.mjs";
 import { authorizeGitWrite, inspectGit, readGitEvidence } from "./git-workspace.mjs";
 import { readReviewDiff } from "./git-review.mjs";
-import { runAuthorizedGitWrite } from "./git-write.mjs";
+import { runAuthorizedGitWrite, verifyPersistedCandidate } from "./git-write.mjs";
 import {
   applyRecoveryDecision,
   completeInvocation,
@@ -343,6 +343,8 @@ async function executeFix(request, state, signal) {
     prompt,
     actionPrefix: "fix",
     kind: "fix",
+    sourceActionId: source.actionId,
+    sourceEvidenceHash: source.evidenceHash,
   });
 }
 
@@ -465,16 +467,23 @@ async function executeVerify(request, state, signal) {
       return marked;
     }
   }
-  const latest = await loadRun(request.state);
   if (!verified.ok) {
+    const cleared = await updateRun({
+      ...request.state,
+      patch: { testEvidence: null },
+    });
+    if (!cleared.ok) {
+      return cleared;
+    }
     return {
       ok: false,
       reason: verified.reason ?? "check_failed",
       summary,
       results: verified.results,
-      state: latest.ok ? latest.state : outcome.state,
+      state: cleared.state,
     };
   }
+  const latest = await loadRun(request.state);
   return {
     ok: true,
     reused: false,
@@ -727,10 +736,20 @@ async function invokeImplementer(request, state, signal, invocation) {
       auditHash: invoked.auditRef.hash,
       headSha: after.headSha,
       fingerprint: after.contentFingerprint,
+      sourceActionId: invocation.sourceActionId ?? null,
+      sourceEvidenceHash: invocation.sourceEvidenceHash ?? null,
     },
   );
   if (!written.ok) {
     return written;
+  }
+  const checkpointed = await persistOperationCheckpoint(
+    request,
+    invoked.actionId,
+    written,
+  );
+  if (!checkpointed.ok) {
+    return checkpointed;
   }
   const updated = await updateRun({
     ...request.state,
@@ -1129,7 +1148,17 @@ async function restoreAgentOperation(request, state, signal, spec) {
 
 async function restoreFixOperation(request, state, signal, source) {
   const completed = lastOutcomeForPrefix(state, "fix", "completed");
-  if (completed === null || completed.at < source.failedAt) {
+  if (completed === null) {
+    return null;
+  }
+  const bound = await loadCheckpointedEvidence(request, state, completed);
+  if (!bound.ok) {
+    return bound;
+  }
+  if (
+    bound.record.sourceActionId !== source.actionId ||
+    bound.record.sourceEvidenceHash !== source.evidenceHash
+  ) {
     return null;
   }
   return restoreAgentOperation(request, state, signal, {
@@ -1175,6 +1204,18 @@ async function restoreReviewOperation(request, state, signal, confirmed) {
   }
   if (inspection.clean !== true) {
     return { ok: false, reason: "workspace_changed", state };
+  }
+  if (
+    state.currentStage !== "reviewed" ||
+    state.reviewVerdict !== restored.result.verdict ||
+    state.candidateSha !== confirmed.candidateSha
+  ) {
+    return {
+      ok: false,
+      reason: "blocked",
+      detail: "checkpoint_incomplete",
+      state,
+    };
   }
   return {
     ok: restored.result.verdict === "PASS",
@@ -1238,12 +1279,9 @@ async function restoreAgentResult(request, state, completed, spec) {
   if (!audit.ok) {
     return { ok: false, reason: "blocked", detail: audit.reason ?? "audit_unverified", state };
   }
-  const evidence = await loadNamedEvidence(
-    request.state,
-    `${spec.kind}-${completed.actionId}.json`,
-  );
+  const evidence = await loadCheckpointedEvidence(request, state, completed);
   if (!evidence.ok) {
-    return { ok: false, reason: "blocked", detail: "evidence_missing", state };
+    return evidence;
   }
   if (
     evidence.record.auditPath !== completed.logRef ||
@@ -1371,7 +1409,7 @@ async function resolveFixSource(request, state) {
       ok: true,
       source: "review",
       actionId: current.event.actionId,
-      failedAt: current.event.at,
+      evidenceHash: current.event.outcome?.hash ?? null,
       findings: restored.result.findings ?? [],
       fixPrompt: restored.result.fixPrompt ?? null,
     };
@@ -1387,7 +1425,7 @@ async function resolveFixSource(request, state) {
     ok: true,
     source: "verification",
     actionId: current.event.actionId,
-    failedAt: current.event.at,
+    evidenceHash: current.event.outcome?.hash ?? evidence.hash,
     summary: evidence.record.summary ?? {
       command: null,
       exitCode: null,
@@ -1449,6 +1487,10 @@ function confirmReviewTargets(request, state) {
 }
 
 async function requireSuccessfulVerification(request, state, confirmed, signal) {
+  const latestVerify = lastOutcomeForPrefix(state, "verify");
+  if (latestVerify !== null && latestVerify.outcome?.result !== "completed") {
+    return { ok: false, reason: "verification_required", state };
+  }
   const checkpoint = state.testEvidence;
   if (
     checkpoint === null ||
@@ -1458,46 +1500,39 @@ async function requireSuccessfulVerification(request, state, confirmed, signal) 
   ) {
     return { ok: false, reason: "verification_required", state };
   }
-  const sealed = await readGitEvidence(checkpoint.logRef);
-  if (
-    sealed.ok &&
-    sealed.evidence.hash === checkpoint.hash &&
-    sealed.evidence.kind === "verification_evidence" &&
-    sealed.evidence.passed === true &&
-    sealed.evidence.failed === 0
-  ) {
-    const inspection = await inspectGit(
-      {
-        cwd: request.cwd,
-        remote: request.remote,
-        remoteBranch: request.remoteBranch,
-      },
-      signal,
-    );
-    if (inspection.headSha !== confirmed.candidateSha) {
-      return { ok: false, reason: "candidate_mismatch", state };
-    }
-    return { ok: true, hash: checkpoint.hash, evidence: sealed.evidence };
-  }
-  const evidence = await loadEvidenceByRef(checkpoint.logRef, checkpoint.hash);
-  if (!evidence.ok) {
-    return { ok: false, reason: "blocked", detail: evidence.reason, state };
-  }
-  if (evidence.record.ok !== true) {
-    return { ok: false, reason: "verification_required", state };
-  }
-  const inspection = await inspectGit(
+  const verified = await verifyPersistedCandidate(
     {
+      state: request.state,
       cwd: request.cwd,
       remote: request.remote,
       remoteBranch: request.remoteBranch,
     },
     signal,
   );
-  if (inspection.headSha !== confirmed.candidateSha) {
-    return { ok: false, reason: "candidate_mismatch", state };
+  if (!verified.ok) {
+    return {
+      ok: false,
+      reason:
+        verified.reason === "candidate_mismatch"
+          ? "candidate_mismatch"
+          : "verification_required",
+      state,
+    };
   }
-  return { ok: true, hash: checkpoint.hash, evidence: evidence.record };
+  if (
+    verified.candidateSha !== confirmed.candidateSha ||
+    verified.hash !== checkpoint.hash
+  ) {
+    return {
+      ok: false,
+      reason:
+        verified.candidateSha !== confirmed.candidateSha
+          ? "candidate_mismatch"
+          : "verification_required",
+      state,
+    };
+  }
+  return { ok: true, hash: verified.hash, evidence: verified.evidence };
 }
 
 async function assertReviewIdentity(request, confirmed, signal) {
@@ -1833,6 +1868,59 @@ async function runAuditDirectory(state) {
   const directory = join(file.directory, "audit");
   await mkdir(directory, { recursive: true, mode: 0o700 });
   return directory;
+}
+
+async function persistOperationCheckpoint(request, actionId, written) {
+  const checkpointId = `opcheck-${actionId}`;
+  if (!isSafeIdentifier(checkpointId)) {
+    return { ok: false, reason: "invalid_action" };
+  }
+  const intent = await saveIntent({
+    ...request.state,
+    intent: {
+      actionId: checkpointId,
+      kind: "operation_checkpoint",
+      logRef: written.path,
+    },
+  });
+  if (!intent.ok) {
+    return intent;
+  }
+  return saveOutcome({
+    ...request.state,
+    outcome: {
+      actionId: checkpointId,
+      kind: "operation_checkpoint",
+      result: "completed",
+      logRef: written.path,
+      hash: written.hash,
+      status: "running",
+    },
+  });
+}
+
+async function loadCheckpointedEvidence(request, state, completed) {
+  const checkpoint = outcomeForAction(state, `opcheck-${completed.actionId}`);
+  if (
+    checkpoint === null ||
+    checkpoint.kind !== "operation_checkpoint" ||
+    checkpoint.outcome?.result !== "completed" ||
+    typeof checkpoint.logRef !== "string" ||
+    typeof checkpoint.outcome?.hash !== "string"
+  ) {
+    return { ok: false, reason: "blocked", detail: "checkpoint_incomplete", state };
+  }
+  const evidence = await loadEvidenceByRef(
+    checkpoint.logRef,
+    checkpoint.outcome.hash,
+  );
+  if (!evidence.ok) {
+    return { ok: false, reason: "blocked", detail: evidence.reason, state };
+  }
+  if (evidence.record.actionId !== completed.actionId) {
+    return { ok: false, reason: "blocked", detail: "result_unbound", state };
+  }
+  return evidence;
 }
 
 async function persistOperationEvidence(request, actionId, evidence, suffix = "intent") {

@@ -463,6 +463,84 @@ async function locatePersistedCandidate(request, state) {
   };
 }
 
+export async function verifyPersistedCandidate(request, signal) {
+  const loaded = await loadRun(request.state);
+  if (!loaded.ok) {
+    return loaded;
+  }
+  const state = loaded.state;
+  const located = await locatePersistedCandidate(request, state);
+  if (!located.ok) {
+    return located;
+  }
+  const outcomeRead = await readGitEvidence(located.commitOutcomeRef);
+  if (!outcomeRead.ok) {
+    return { ok: false, reason: "unverified_candidate" };
+  }
+  const outcome = outcomeRead.evidence;
+  if (
+    outcome.kind !== "git_commit_outcome" ||
+    outcome.planId !== state.planId ||
+    outcome.runId !== state.runId ||
+    outcome.candidateSha !== located.candidateSha ||
+    outcome.candidateSha !== state.candidateSha ||
+    outcome.verificationEvidenceRef !== located.verificationEvidenceRef ||
+    outcome.verificationEvidenceHash !== located.verificationEvidenceHash ||
+    typeof outcome.parent !== "string" ||
+    typeof outcome.tree !== "string"
+  ) {
+    return { ok: false, reason: "unverified_candidate" };
+  }
+  const inspection = await inspectGit(
+    {
+      cwd: request.cwd,
+      remote: request.remote,
+      remoteBranch: request.remoteBranch,
+    },
+    signal,
+  );
+  if (inspection.headSha !== outcome.candidateSha) {
+    return { ok: false, reason: "candidate_mismatch" };
+  }
+  if (
+    inspection.canonicalRoot !== outcome.workspace ||
+    inspection.branch !== outcome.branch ||
+    inspection.indexTree !== outcome.tree
+  ) {
+    return { ok: false, reason: "unverified_candidate" };
+  }
+  const verification = await readGitEvidence(located.verificationEvidenceRef);
+  if (!verification.ok) {
+    return { ok: false, reason: "unverified_candidate" };
+  }
+  const evidence = verification.evidence;
+  if (
+    evidence.kind !== "verification_evidence" ||
+    evidence.planId !== state.planId ||
+    evidence.runId !== state.runId ||
+    evidence.hash !== located.verificationEvidenceHash ||
+    evidence.passed !== true ||
+    evidence.failed !== 0 ||
+    evidence.workspace !== inspection.canonicalRoot ||
+    evidence.branch !== inspection.branch ||
+    evidence.headSha !== outcome.parent ||
+    evidence.indexTree !== outcome.tree ||
+    !Array.isArray(evidence.logRefs) ||
+    evidence.logRefs.length === 0
+  ) {
+    return { ok: false, reason: "unverified_candidate" };
+  }
+  return {
+    ok: true,
+    candidateSha: outcome.candidateSha,
+    hash: evidence.hash,
+    evidence,
+    inspection,
+    commitOutcomeRef: located.commitOutcomeRef,
+    verificationEvidenceRef: located.verificationEvidenceRef,
+  };
+}
+
 async function requireRunIdentity(request, state, signal) {
   const authorization = request.authorization;
   if (
