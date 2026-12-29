@@ -14,6 +14,7 @@ Goal: reduce manual handoffs before the full project refactor. Use existing Java
 | [10.5.7](10.5.7.md) | Codex and Cursor agent adapters | Verify local availability separately. Keep generic adapters separate from planner/reviewer helpers. Test PASS, CHANGES_REQUESTED and BLOCKED. Require usable structured output. No working-tree edits by reviewer |
 | [10.5.8](10.5.8.md) | Terminal human interaction | Show a focused question and alternatives, wait for an explicit answer, record it and resume the same phase. Cover cancel and EOF. No silent default |
 | [10.5.9.1](10.5.9.1.md) | Plan contract and persistent run state | Load a shared Markdown plan, persist isolated run checkpoints outside tracked source, and keep unfinished intent. No controller, Git automation or workspace lock |
+| [10.5.9.2](10.5.9.2.md) | Workspace lock, Git operations and verification runner | Lock one workspace, inspect and write Git with authorization, and run caller-supplied checks. No controller loop or agent invocation |
 | 10.5.9 | Development controller and XML entry | Execute one authorized phase. Acquire baseline, plan, clarify, implement, verify candidate, review, repair or pause. Persist run-specific progress outside tracked source. Never trust agent-reported SHAs without checking Git |
 | 10.5.10 | Acceptance | Use an isolated fixture repository. Demonstrate a question, failed review, repair, pass and final notification. Also cover malformed responses, stale base, cancellation, exhausted budget and cleanup. Live execution requires owner approval |
 

@@ -37,11 +37,12 @@ State may store a log reference. It must not store an API key, a complete prompt
 - Every mutation requires a SHA-256 `planHash`.
 - Corrupt, illegal, JSON `null` or unsupported-version records stay on disk and are not overwritten.
 - Initialize and every write use the same state validation.
-- Workspace and branch identity cannot change after they are set. Actual Git identity checks belong to 10.5.9.2.
+- Workspace and branch identity cannot change after they are set. Git identity checks live in the 10.5.9.2 helpers.
+- `pendingAction` and the matching history event must agree on outcome metadata and log reference.
 - A completed run is immutable.
 - An unfinished intent cannot be cleared, skipped or used to enter the next phase. Only paused or blocked status, pending decision, failure reason and resume time may be updated while that intent remains open.
 - Outcome must match the pending action.
 - Intent is saved before an external operation. Outcome is saved afterwards. An unfinished intent remains on reload and is not treated as success.
 - Atomic write uses a unique exclusive temporary file. This call removes that temporary file only after creating it.
 
-Workspace locking belongs to 10.5.9.2.
+Workspace locking is implemented by the 10.5.9.2 helpers and is independent of this state root.

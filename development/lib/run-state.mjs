@@ -720,11 +720,27 @@ function isHistoryConsistent(state) {
 }
 
 function pendingMatches(pendingAction, event, status) {
+  if (
+    pendingAction === null ||
+    pendingAction.status !== status ||
+    pendingAction.actionId !== event.actionId ||
+    pendingAction.kind !== event.kind ||
+    pendingAction.logRef !== event.logRef
+  ) {
+    return false;
+  }
+  if (status === "intent") {
+    return pendingAction.outcome === null && event.outcome === null;
+  }
+  return outcomesEqual(pendingAction.outcome, event.outcome);
+}
+
+function outcomesEqual(left, right) {
   return (
-    pendingAction !== null &&
-    pendingAction.status === status &&
-    pendingAction.actionId === event.actionId &&
-    pendingAction.kind === event.kind
+    left !== null &&
+    right !== null &&
+    left.result === right.result &&
+    left.recordedAt === right.recordedAt
   );
 }
 
