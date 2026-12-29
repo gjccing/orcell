@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
-import { open, readFile, realpath, writeFile } from "node:fs/promises";
+import { open, readFile, realpath } from "node:fs/promises";
 import { verifyAuditReference } from "./audit.mjs";
 import { fingerprintRecoveryWorkspace, inspectGit } from "./git-workspace.mjs";
+import { isSafeIdentifier } from "./plan.mjs";
 import { isCursorSessionId, isCodexSessionId } from "./request.mjs";
 import {
   loadRun,
@@ -151,24 +152,38 @@ export async function prepareInvocation(request, signal) {
     };
   }
 
-  const existingEvidence = await loadEnvironmentEvidence(request.state);
-  if (existingEvidence.ok) {
+  if (isRetryInvocation(request, identity.state)) {
+    const previousActionId = lastInvocationActionId(identity.state);
+    if (previousActionId === null) {
+      return {
+        ok: false,
+        reason: "blocked",
+        detail: "evidence_missing",
+        state: identity.state,
+      };
+    }
+    const previousEvidence = await loadEnvironmentEvidence(
+      request.state,
+      previousActionId,
+    );
+    if (!previousEvidence.ok) {
+      return {
+        ok: false,
+        reason: "blocked",
+        detail: previousEvidence.reason,
+        state: identity.state,
+      };
+    }
     const preserved = await assertRecoveryEvidence(
       request,
       identity,
-      existingEvidence.evidence,
+      previousEvidence.evidence,
+      previousActionId,
       signal,
     );
     if (!preserved.ok) {
       return preserved;
     }
-  } else if (identity.state.pendingAction !== null) {
-    return {
-      ok: false,
-      reason: "blocked",
-      detail: "evidence_missing",
-      state: identity.state,
-    };
   }
 
   const promptRecord = await persistInvocationPrompt(request);
@@ -403,7 +418,16 @@ export async function recheckRestart(request, signal) {
       resumeAt: identity.state.resumeAt,
     };
   }
-  const evidence = await loadEnvironmentEvidence(request.state);
+  const actionId = lastInvocationActionId(identity.state);
+  if (actionId === null) {
+    return {
+      ok: false,
+      reason: "blocked",
+      detail: "evidence_missing",
+      state: identity.state,
+    };
+  }
+  const evidence = await loadEnvironmentEvidence(request.state, actionId);
   if (!evidence.ok) {
     return {
       ok: false,
@@ -416,6 +440,7 @@ export async function recheckRestart(request, signal) {
     request,
     identity,
     evidence.evidence,
+    actionId,
     signal,
   );
   if (!preserved.ok) {
@@ -500,8 +525,14 @@ export async function applyRecoveryDecision(request) {
 }
 
 async function persistEnvironmentEvidence(request, identity, signal) {
+  if (!isSafeIdentifier(request.actionId)) {
+    return { ok: false, reason: "invalid_action" };
+  }
   try {
-    const file = await resolveSafeRunFile(request.state, "environment.json");
+    const file = await resolveSafeRunFile(
+      request.state,
+      environmentFileName(request.actionId),
+    );
     const fingerprint = await fingerprintRecoveryWorkspace(
       {
         cwd: request.cwd,
@@ -523,20 +554,23 @@ async function persistEnvironmentEvidence(request, identity, signal) {
       provider: request.provider,
       sessionId: identity.state.sessionId,
     };
-    const serialized = `${JSON.stringify(evidence, null, 2)}\n`;
-    const existing = await loadEnvironmentEvidence(request.state);
-    if (existing.ok && existing.evidence.actionId !== request.actionId) {
-      await writeFileExclusiveReplace(file.path, serialized);
-    } else {
-      await writeExclusiveOrMatch(file.path, serialized);
-    }
+    await writeExclusiveOrMatch(
+      file.path,
+      `${JSON.stringify(evidence, null, 2)}\n`,
+    );
     return { ok: true, evidence };
   } catch {
     return { ok: false, reason: "evidence_persist_failed" };
   }
 }
 
-async function assertRecoveryEvidence(request, identity, evidence, signal) {
+async function assertRecoveryEvidence(
+  request,
+  identity,
+  evidence,
+  actionId,
+  signal,
+) {
   if (
     identity.inspection.remoteQuery === "failed" ||
     evidence.remoteQuery === "failed"
@@ -548,12 +582,10 @@ async function assertRecoveryEvidence(request, identity, evidence, signal) {
       state: identity.state,
     };
   }
-  const boundActionId =
-    identity.state.pendingAction?.actionId ?? evidence.actionId;
   if (
     evidence.planId !== identity.state.planId ||
     evidence.runId !== identity.state.runId ||
-    evidence.actionId !== boundActionId ||
+    evidence.actionId !== actionId ||
     evidence.planHash !== identity.state.planHash ||
     evidence.workspace !== identity.inspection.canonicalRoot ||
     evidence.branch !== identity.inspection.branch ||
@@ -568,7 +600,10 @@ async function assertRecoveryEvidence(request, identity, evidence, signal) {
       state: identity.state,
     };
   }
-  const file = await resolveSafeRunFile(request.state, "environment.json");
+  const file = await resolveSafeRunFile(
+    request.state,
+    environmentFileName(actionId),
+  );
   const fingerprint = await fingerprintRecoveryWorkspace(
     {
       cwd: request.cwd,
@@ -600,9 +635,12 @@ async function assertRecoveryEvidence(request, identity, evidence, signal) {
   return { ok: true, fingerprint: fingerprint.fingerprint };
 }
 
-async function loadEnvironmentEvidence(state) {
+async function loadEnvironmentEvidence(state, actionId) {
+  if (!isSafeIdentifier(actionId)) {
+    return { ok: false, reason: "evidence_missing" };
+  }
   try {
-    const file = await resolveSafeRunFile(state, "environment.json");
+    const file = await resolveSafeRunFile(state, environmentFileName(actionId));
     const text = await readFile(file.path, "utf8");
     const evidence = JSON.parse(text);
     if (
@@ -611,6 +649,7 @@ async function loadEnvironmentEvidence(state) {
       typeof evidence.planId !== "string" ||
       typeof evidence.runId !== "string" ||
       typeof evidence.actionId !== "string" ||
+      evidence.actionId !== actionId ||
       typeof evidence.planHash !== "string" ||
       typeof evidence.workspace !== "string" ||
       typeof evidence.branch !== "string" ||
@@ -626,6 +665,40 @@ async function loadEnvironmentEvidence(state) {
   } catch {
     return { ok: false, reason: "evidence_missing" };
   }
+}
+
+function environmentFileName(actionId) {
+  return `environment-${actionId}.json`;
+}
+
+function lastInvocationActionId(state) {
+  if (state.pendingAction?.kind === INVOCATION_KIND) {
+    return state.pendingAction.actionId;
+  }
+  for (let index = state.history.length - 1; index >= 0; index -= 1) {
+    const event = state.history[index];
+    if (event?.kind === INVOCATION_KIND && typeof event.actionId === "string") {
+      return event.actionId;
+    }
+  }
+  return null;
+}
+
+function isRetryInvocation(request, state) {
+  if (request?.retry === true) {
+    return true;
+  }
+  if (state.status === "paused" || state.status === "blocked") {
+    return true;
+  }
+  const pending = state.pendingAction;
+  return (
+    pending !== null &&
+    pending.kind === INVOCATION_KIND &&
+    pending.status === "outcome" &&
+    pending.outcome !== null &&
+    pending.outcome.result !== "completed"
+  );
 }
 
 async function persistInvocationPrompt(request) {
@@ -658,10 +731,6 @@ async function persistInvocationPrompt(request) {
   } catch {
     return { ok: false, reason: "prompt_persist_failed" };
   }
-}
-
-async function writeFileExclusiveReplace(path, contents) {
-  await writeFile(path, contents, { encoding: "utf8", mode: 0o600 });
 }
 
 async function writeExclusiveOrMatch(path, contents) {

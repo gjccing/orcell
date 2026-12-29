@@ -48,9 +48,16 @@ const planApi = await import(
 const gitApi = await import(
   pathToFileURL(join(process.cwd(), "development/lib/git-workspace.mjs")).href
 );
+const writeApi = await import(
+  pathToFileURL(join(process.cwd(), "development/lib/git-write.mjs")).href
+);
+const verifyApi = await import(
+  pathToFileURL(join(process.cwd(), "development/lib/verify.mjs")).href
+);
 const processApi = await import(
   pathToFileURL(join(process.cwd(), "development/lib/process.mjs")).href
 );
+const verifyOk = join(process.cwd(), "tests/fixtures/verify-ok.mjs");
 
 await chmod(cursorFixture, 0o755);
 await chmod(codexFixture, 0o755);
@@ -76,7 +83,8 @@ async function withRepo(run) {
   git(root, ["config", "user.name", "Fixture"]);
   git(root, ["config", "user.email", "fixture@example.test"]);
   await writeFile(join(root, "readme.txt"), "base\n");
-  git(root, ["add", "--", "readme.txt"]);
+  await writeFile(join(root, ".gitignore"), ".workflow/\n");
+  git(root, ["add", "--", "readme.txt", ".gitignore"]);
   git(root, ["commit", "-m", "base"]);
   git(root, ["remote", "add", "origin", remote]);
   git(root, ["push", "origin", "main"]);
@@ -1472,7 +1480,7 @@ test("blocks recovery when remote query fails or evidence is rebound", async () 
         state.stateRoot,
         state.planId,
         state.runId,
-        "environment.json",
+        "environment-invoke-bind.json",
       );
       const original = JSON.parse(await readFile(evidencePath, "utf8"));
       assert.equal(original.planId, state.planId);
@@ -1480,7 +1488,18 @@ test("blocks recovery when remote query fails or evidence is rebound", async () 
       assert.equal(original.actionId, "invoke-bind");
 
       await writeFile(join(repo.root, "dirty.txt"), "changed\n");
-      const blockedPrepare = await invocationApi.prepareInvocation(
+      const blockedRecovery = await invocationApi.recheckRestart(
+        {
+          cwd: repo.root,
+          lockOwnerToken: lock.lock.ownerToken,
+          state,
+        },
+        signal,
+      );
+      assert.equal(blockedRecovery.ok, false);
+      assert.equal(blockedRecovery.reason, "blocked");
+      assert.equal(blockedRecovery.detail, "workspace_changed");
+      const blockedRetry = await invocationApi.prepareInvocation(
         {
           cwd: repo.root,
           lockOwnerToken: lock.lock.ownerToken,
@@ -1488,11 +1507,12 @@ test("blocks recovery when remote query fails or evidence is rebound", async () 
           provider: "cursor",
           prompt: "overwrite evidence",
           actionId: "invoke-overwrite",
+          retry: true,
         },
         signal,
       );
-      assert.equal(blockedPrepare.ok, false);
-      assert.equal(blockedPrepare.reason, "blocked");
+      assert.equal(blockedRetry.ok, false);
+      assert.equal(blockedRetry.reason, "blocked");
       const preserved = JSON.parse(await readFile(evidencePath, "utf8"));
       assert.equal(preserved.actionId, "invoke-bind");
       assert.equal(preserved.fingerprint, original.fingerprint);
@@ -1525,6 +1545,300 @@ test("blocks recovery when remote query fails or evidence is rebound", async () 
       assert.equal(mismatched.ok, false);
       assert.equal(mismatched.reason, "blocked");
       await rm(auditDirectory, { recursive: true, force: true });
+    } finally {
+      await lock.release();
+    }
+  });
+});
+
+function environmentEvidencePath(state, actionId) {
+  return join(state.stateRoot, state.planId, state.runId, `environment-${actionId}.json`);
+}
+
+async function completePreparedInvocation(repo, lock, state, actionId, provider = "cursor") {
+  const auditDirectory = await mkdtemp(join(tmpdir(), "orcell-advance-audit-"));
+  try {
+    const auditRef = await writeCompleteAudit(auditDirectory, {
+      invocationId: actionId,
+      provider,
+      workspace: repo.root,
+      sessionId: null,
+    });
+    return await invocationApi.completeInvocation(
+      {
+        cwd: repo.root,
+        lockOwnerToken: lock.lock.ownerToken,
+        state,
+        actionId,
+        kind: "agent_invocation",
+        provider,
+        result: "completed",
+        auditRef,
+        auditDirectory,
+      },
+      new AbortController().signal,
+    );
+  } finally {
+    await rm(auditDirectory, { recursive: true, force: true });
+  }
+}
+
+test("advances to the next authorized invocation after an agent modifies files", async () => {
+  await withRepo(async (repo) => {
+    const state = await initializeRun(repo);
+    const lock = await lockApi.acquireWorkspaceLock({
+      cwd: repo.root,
+      planId: state.planId,
+      runId: state.runId,
+    });
+    const signal = new AbortController().signal;
+    try {
+      const prepared = await invocationApi.prepareInvocation(
+        {
+          cwd: repo.root,
+          lockOwnerToken: lock.lock.ownerToken,
+          state,
+          provider: "cursor",
+          prompt: "implement changes",
+          actionId: "invoke-implement",
+        },
+        signal,
+      );
+      assert.equal(prepared.ok, true);
+      const original = JSON.parse(
+        await readFile(environmentEvidencePath(state, "invoke-implement"), "utf8"),
+      );
+
+      await writeFile(join(repo.root, "readme.txt"), "agent edit\n");
+      const completed = await completePreparedInvocation(
+        repo,
+        lock,
+        state,
+        "invoke-implement",
+      );
+      assert.equal(completed.ok, true);
+
+      const next = await invocationApi.prepareInvocation(
+        {
+          cwd: repo.root,
+          lockOwnerToken: lock.lock.ownerToken,
+          state,
+          provider: "cursor",
+          prompt: "continue after authorized edits",
+          actionId: "invoke-next",
+        },
+        signal,
+      );
+      assert.equal(next.ok, true);
+      const preserved = JSON.parse(
+        await readFile(environmentEvidencePath(state, "invoke-implement"), "utf8"),
+      );
+      const advanced = JSON.parse(
+        await readFile(environmentEvidencePath(state, "invoke-next"), "utf8"),
+      );
+      assert.equal(preserved.fingerprint, original.fingerprint);
+      assert.equal(preserved.actionId, "invoke-implement");
+      assert.equal(advanced.actionId, "invoke-next");
+      assert.notEqual(advanced.fingerprint, original.fingerprint);
+    } finally {
+      await lock.release();
+    }
+  });
+});
+
+test("advances to the reviewer invocation after an authorized git commit", async () => {
+  await withRepo(async (repo) => {
+    const state = await initializeRun(repo);
+    const lock = await lockApi.acquireWorkspaceLock({
+      cwd: repo.root,
+      planId: state.planId,
+      runId: state.runId,
+    });
+    const signal = new AbortController().signal;
+    try {
+      const prepared = await invocationApi.prepareInvocation(
+        {
+          cwd: repo.root,
+          lockOwnerToken: lock.lock.ownerToken,
+          state,
+          provider: "cursor",
+          prompt: "implement before commit",
+          actionId: "invoke-before-commit",
+        },
+        signal,
+      );
+      assert.equal(prepared.ok, true);
+      await writeFile(join(repo.root, "work.txt"), "candidate\n");
+      const completed = await completePreparedInvocation(
+        repo,
+        lock,
+        state,
+        "invoke-before-commit",
+      );
+      assert.equal(completed.ok, true);
+      const implementerEvidence = JSON.parse(
+        await readFile(environmentEvidencePath(state, "invoke-before-commit"), "utf8"),
+      );
+
+      const staged = await writeApi.runAuthorizedGitWrite(
+        {
+          cwd: repo.root,
+          lockOwnerToken: lock.lock.ownerToken,
+          planId: state.planId,
+          runId: state.runId,
+          expectedHead: git(repo.root, ["rev-parse", "HEAD"]),
+          kind: "git_stage",
+          actionId: "stage-review",
+          files: ["work.txt"],
+          state,
+          authorization: {
+            granted: true,
+            workspace: repo.canonicalRoot,
+            branch: "main",
+            baseSha: git(repo.root, ["rev-parse", "HEAD"]),
+            allowedFiles: ["work.txt"],
+            remote: "origin",
+            remoteBranch: "main",
+            operations: ["stage", "commit", "push"],
+          },
+        },
+        signal,
+      );
+      assert.equal(staged.ok, true);
+
+      const verified = await verifyApi.runVerification(
+        {
+          cwd: repo.root,
+          logDirectory: join(repo.root, ".workflow", "verify-review"),
+          commands: [{ executable: process.execPath, args: [verifyOk] }],
+        },
+        signal,
+      );
+      assert.equal(verified.ok, true);
+      const committed = await writeApi.runAuthorizedGitWrite(
+        {
+          cwd: repo.root,
+          lockOwnerToken: lock.lock.ownerToken,
+          planId: state.planId,
+          runId: state.runId,
+          expectedHead: git(repo.root, ["rev-parse", "HEAD"]),
+          kind: "git_commit",
+          actionId: "commit-review",
+          message: "candidate",
+          evidence: verified.evidence,
+          state,
+          authorization: {
+            granted: true,
+            workspace: repo.canonicalRoot,
+            branch: "main",
+            baseSha: implementerEvidence.headSha,
+            allowedFiles: ["work.txt"],
+            remote: "origin",
+            remoteBranch: "main",
+            operations: ["stage", "commit", "push"],
+          },
+        },
+        signal,
+      );
+      assert.equal(committed.ok, true);
+      assert.notEqual(committed.candidateSha, implementerEvidence.headSha);
+
+      const reviewer = await invocationApi.prepareInvocation(
+        {
+          cwd: repo.root,
+          lockOwnerToken: lock.lock.ownerToken,
+          state,
+          provider: "codex",
+          prompt: "review candidate",
+          actionId: "invoke-reviewer",
+        },
+        signal,
+      );
+      assert.equal(reviewer.ok, true);
+      const preserved = JSON.parse(
+        await readFile(environmentEvidencePath(state, "invoke-before-commit"), "utf8"),
+      );
+      const reviewerEvidence = JSON.parse(
+        await readFile(environmentEvidencePath(state, "invoke-reviewer"), "utf8"),
+      );
+      assert.equal(preserved.headSha, implementerEvidence.headSha);
+      assert.equal(preserved.fingerprint, implementerEvidence.fingerprint);
+      assert.equal(reviewerEvidence.actionId, "invoke-reviewer");
+      assert.equal(reviewerEvidence.headSha, committed.candidateSha);
+    } finally {
+      await lock.release();
+    }
+  });
+});
+
+test("blocks recovery when the workspace has unexpected modifications", async () => {
+  await withRepo(async (repo) => {
+    const state = await initializeRun(repo);
+    const lock = await lockApi.acquireWorkspaceLock({
+      cwd: repo.root,
+      planId: state.planId,
+      runId: state.runId,
+    });
+    const signal = new AbortController().signal;
+    try {
+      const prepared = await invocationApi.prepareInvocation(
+        {
+          cwd: repo.root,
+          lockOwnerToken: lock.lock.ownerToken,
+          state,
+          provider: "cursor",
+          prompt: "recover me",
+          actionId: "invoke-recover",
+        },
+        signal,
+      );
+      assert.equal(prepared.ok, true);
+      const completed = await completePreparedInvocation(
+        repo,
+        lock,
+        state,
+        "invoke-recover",
+      );
+      assert.equal(completed.ok, true);
+      const original = JSON.parse(
+        await readFile(environmentEvidencePath(state, "invoke-recover"), "utf8"),
+      );
+
+      await writeFile(join(repo.root, "unexpected.txt"), "tampered\n");
+      const recovered = await invocationApi.recheckRestart(
+        {
+          cwd: repo.root,
+          lockOwnerToken: lock.lock.ownerToken,
+          state,
+        },
+        signal,
+      );
+      assert.equal(recovered.ok, false);
+      assert.equal(recovered.reason, "blocked");
+      assert.equal(recovered.detail, "workspace_changed");
+
+      const retry = await invocationApi.prepareInvocation(
+        {
+          cwd: repo.root,
+          lockOwnerToken: lock.lock.ownerToken,
+          state,
+          provider: "cursor",
+          prompt: "retry after tamper",
+          actionId: "invoke-retry",
+          retry: true,
+        },
+        signal,
+      );
+      assert.equal(retry.ok, false);
+      assert.equal(retry.reason, "blocked");
+      assert.equal(retry.detail, "workspace_changed");
+      const preserved = JSON.parse(
+        await readFile(environmentEvidencePath(state, "invoke-recover"), "utf8"),
+      );
+      assert.equal(preserved.fingerprint, original.fingerprint);
+      await assert.rejects(
+        readFile(environmentEvidencePath(state, "invoke-retry"), "utf8"),
+      );
     } finally {
       await lock.release();
     }
