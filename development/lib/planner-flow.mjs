@@ -1,13 +1,18 @@
-import { mkdir, open, readFile } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
+import { mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { getSignal } from "orcell/runtime";
 import cursorAdapter from "../steps/cursor.mjs";
 import codexAdapter from "../steps/codex.mjs";
 import askHuman from "../steps/ask-human.mjs";
+import { verifyAuditReference } from "./audit.mjs";
 import { inspectGit } from "./git-workspace.mjs";
 import {
+  applyRecoveryDecision,
   completeInvocation,
+  emptyUsage,
+  normalizeBudget,
   prepareInvocation,
   recheckRestart,
   verifyResumeIdentity,
@@ -25,7 +30,7 @@ import {
   updateRun,
 } from "./run-state.mjs";
 import { acquireWorkspaceLock, readWorkspaceLock } from "./workspace-lock.mjs";
-import { currentClock } from "./recovery.mjs";
+import { currentClock, waitForRecovery } from "./recovery.mjs";
 
 const PROVIDERS = new Set(["cursor", "codex"]);
 const DEVELOPMENT_ROOT = dirname(fileURLToPath(new URL(".", import.meta.url)));
@@ -50,38 +55,81 @@ export async function runPlannerFlow(request, signal = getSignal()) {
     },
     signal,
   );
-  const stateRef = {
-    stateRoot: checked.stateRoot,
-    planId: plan.plan.planId,
-    runId: checked.runId,
-    planHash: plan.hash,
-  };
-
-  let loaded = await loadRun(stateRef);
-  if (!loaded.ok && loaded.reason === "missing") {
-    const initialized = await initializeRun({
-      ...stateRef,
-      plan: plan.plan,
-      workspace: inspection.canonicalRoot,
-      branch: inspection.branch,
-    });
-    if (!initialized.ok) {
-      return initialized;
-    }
-    loaded = initialized;
-  } else if (!loaded.ok) {
-    return loaded;
-  }
-  if (loaded.state.planHash !== plan.hash) {
-    return { ok: false, reason: "plan_changed", state: loaded.state };
-  }
-
   const lock = await holdLock(checked, plan.plan.planId, inspection, signal);
   if (!lock.ok) {
     return lock;
   }
 
   try {
+    if (inspection.remoteQuery === "failed") {
+      return { ok: false, reason: "remote_unavailable" };
+    }
+
+    const stateRef = {
+      stateRoot: checked.stateRoot,
+      planId: plan.plan.planId,
+      runId: checked.runId,
+      planHash: plan.hash,
+    };
+    let loaded = await loadRun(stateRef);
+    if (!loaded.ok && loaded.reason === "missing") {
+      const budget = authorizedBudget(checked.budget);
+      if (budget === null) {
+        return { ok: false, reason: "budget_required" };
+      }
+      const initialized = await initializeRun({
+        ...stateRef,
+        plan: plan.plan,
+        workspace: inspection.canonicalRoot,
+        branch: inspection.branch,
+      });
+      if (!initialized.ok) {
+        return initialized;
+      }
+      const funded = await updateRun({
+        ...stateRef,
+        patch: { budget },
+      });
+      if (!funded.ok) {
+        return funded;
+      }
+      loaded = funded;
+    } else if (!loaded.ok) {
+      return loaded;
+    }
+    if (loaded.state.planHash !== plan.hash) {
+      return { ok: false, reason: "plan_changed", state: loaded.state };
+    }
+    if (!hasFiniteBudget(loaded.state.budget)) {
+      if (
+        loaded.state.attempts === 0 &&
+        loaded.state.status === "initialized"
+      ) {
+        const budget = authorizedBudget(checked.budget);
+        if (budget === null) {
+          return {
+            ok: false,
+            reason: "budget_required",
+            state: loaded.state,
+          };
+        }
+        const funded = await updateRun({
+          ...stateRef,
+          patch: { budget },
+        });
+        if (!funded.ok) {
+          return funded;
+        }
+        loaded = funded;
+      } else {
+        return {
+          ok: false,
+          reason: "budget_required",
+          state: loaded.state,
+        };
+      }
+    }
+
     return await runHeldPlannerFlow(
       {
         ...checked,
@@ -124,7 +172,7 @@ async function runHeldPlannerFlow(request, signal) {
 
   if (needsRecovery(loaded.state, request)) {
     const recovered = await recoverBeforeContinue(request, loaded.state, signal);
-    if (!recovered.ok) {
+    if (!recovered.ok && recovered.reason !== "budget_exhausted") {
       return recovered;
     }
     loaded = await loadRun(request.state);
@@ -133,21 +181,43 @@ async function runHeldPlannerFlow(request, signal) {
     }
   }
 
-  const saved = await loadPlannerResult(request.state);
+  const restored = await restorePlannerResult(request, loaded.state, phase);
+  if (!restored.ok) {
+    return restored;
+  }
+  loaded = await loadRun(request.state);
+  if (!loaded.ok) {
+    return loaded;
+  }
+
   if (
-    saved.ok &&
-    saved.result.status === "ready" &&
-    saved.result.planHash === request.plan.hash &&
-    saved.result.phase === phase.phaseId &&
+    restored.result !== null &&
+    restored.result.status === "ready" &&
+    restored.result.planHash === request.plan.hash &&
+    restored.result.phase === phase.phaseId &&
     loaded.state.pendingDecision === null
   ) {
     return {
       ok: true,
       status: "ready",
-      prompt: saved.result.prompt,
+      prompt: restored.result.prompt,
       reused: true,
       state: loaded.state,
     };
+  }
+
+  if (
+    loaded.state.pendingAction?.status === "outcome" &&
+    loaded.state.pendingAction.kind === "agent_invocation" &&
+    loaded.state.pendingAction.outcome?.result !== "completed"
+  ) {
+    const recovered = await recoverFailedInvocation(request, loaded.state, signal);
+    if (!recovered.ok) {
+      return recovered;
+    }
+    if (recovered.retry === true) {
+      return invokePlanner(request, phase, signal, null, true);
+    }
   }
 
   if (loaded.state.pendingDecision !== null) {
@@ -158,32 +228,54 @@ async function runHeldPlannerFlow(request, signal) {
     return invokePlanner(request, phase, signal, resumed.answer);
   }
 
-  const answered = await latestAnsweredDecision(request.state, phase.phaseId);
-  if (answered !== null && saved.ok && saved.result.status === "decision_request") {
+  const history = await loadDecisionHistory(request.state);
+  if (!history.ok) {
+    return history;
+  }
+  const answered = latestAnsweredDecision(history, phase.phaseId);
+  if (
+    answered !== null &&
+    restored.result !== null &&
+    restored.result.status === "decision_request"
+  ) {
     return invokePlanner(request, phase, signal, answered.answer);
+  }
+
+  const answeredRecord = await answeredDecisionRecord(request, phase);
+  if (!answeredRecord.ok) {
+    return answeredRecord;
+  }
+  if (answeredRecord.record !== null) {
+    return invokePlanner(request, phase, signal, answeredRecord.record.answer);
   }
 
   return invokePlanner(request, phase, signal, null);
 }
 
-async function invokePlanner(request, phase, signal, answer) {
+async function invokePlanner(request, phase, signal, answer, retry = false) {
   throwIfAborted(signal);
   const loaded = await loadRun(request.state);
   if (!loaded.ok) {
     return loaded;
   }
-  if (
-    loaded.state.agent !== null &&
-    loaded.state.agent !== request.provider
-  ) {
+  if (!hasFiniteBudget(loaded.state.budget)) {
+    return { ok: false, reason: "budget_required", state: loaded.state };
+  }
+  if (loaded.state.agent !== null && loaded.state.agent !== request.provider) {
     return {
       ok: false,
       reason: "provider_mismatch",
       state: loaded.state,
     };
   }
+  if (request.inspection.remoteQuery === "failed") {
+    return { ok: false, reason: "remote_unavailable", state: loaded.state };
+  }
 
   const history = await loadDecisionHistory(request.state);
+  if (!history.ok) {
+    return history;
+  }
   const callerPrompt = await buildCallerPrompt(request, phase, history, answer);
   const preparedRole = preparePlanner({
     phase: phase.phaseId,
@@ -208,6 +300,7 @@ async function invokePlanner(request, phase, signal, answer) {
       prompt: preparedRole.prompt,
       schema: plannerSchema,
       actionId,
+      retry,
     },
     signal,
   );
@@ -242,7 +335,27 @@ async function invokePlanner(request, phase, signal, answer) {
     };
   }
 
-  const interpreted = interpretPlannerResult(adapterResult, preparedRole);
+  const verified = await verifyAuditReference({
+    path: adapterResult.auditRef.path,
+    hash: adapterResult.auditRef.hash,
+    invocationId: actionId,
+    directory: auditDirectory,
+  });
+  const interpreted = verified.ok
+    ? interpretPlannerResult(
+        {
+          ok: adapterResult.ok,
+          output: verified.record.structuredOutput ?? adapterResult.output,
+          text: adapterResult.text,
+          sessionId: verified.record.sessionId ?? adapterResult.sessionId,
+          failure: adapterResult.failure,
+        },
+        preparedRole,
+      )
+    : {
+        ok: false,
+        failure: { kind: "unknown_failure", detail: verified.reason },
+      };
   const completed = await completeInvocation(
     {
       cwd: request.cwd,
@@ -258,11 +371,13 @@ async function invokePlanner(request, phase, signal, answer) {
       status: interpreted.ok ? "running" : "blocked",
       failureReason: interpreted.ok
         ? null
-        : interpreted.failure?.detail ?? "invalid_structured_output",
-      resumeAt: interpreted.ok ? null : interpreted.failure?.retryAt ?? null,
+        : interpreted.failure?.detail ??
+          adapterResult.failure?.kind ??
+          "invalid_structured_output",
+      resumeAt: null,
       auditRef: adapterResult.auditRef,
       auditDirectory,
-      usage: adapterResult.usage,
+      usage: verified.ok ? verified.record.usage : emptyUsage(),
     },
     signal,
   );
@@ -271,12 +386,23 @@ async function invokePlanner(request, phase, signal, answer) {
   }
 
   if (!adapterResult.ok) {
-    return {
-      ok: false,
-      reason: adapterResult.failure?.kind ?? "unknown_failure",
-      failure: adapterResult.failure,
-      state: completed.state,
-    };
+    const recovered = await recoverFailedInvocation(
+      request,
+      completed.state,
+      signal,
+      adapterResult.failure,
+    );
+    if (recovered.ok && recovered.retry === true) {
+      return invokePlanner(request, phase, signal, answer, true);
+    }
+    return recovered.ok === false
+      ? recovered
+      : {
+          ok: false,
+          reason: adapterResult.failure?.kind ?? "unknown_failure",
+          failure: adapterResult.failure,
+          state: recovered.state ?? completed.state,
+        };
   }
   if (!interpreted.ok) {
     return {
@@ -286,13 +412,50 @@ async function invokePlanner(request, phase, signal, answer) {
     };
   }
 
+  const persisted = await persistInterpretedResult(
+    request,
+    phase,
+    interpreted.output,
+    actionId,
+    adapterResult.auditRef,
+  );
+  if (!persisted.ok) {
+    return persisted;
+  }
   if (interpreted.output.status === "ready") {
+    return {
+      ok: true,
+      status: "ready",
+      prompt: interpreted.output.prompt,
+      reused: false,
+      state: persisted.state,
+    };
+  }
+  return openDecision(
+    request,
+    phase,
+    interpreted.output.decision,
+    actionId,
+    signal,
+  );
+}
+
+async function persistInterpretedResult(
+  request,
+  phase,
+  output,
+  actionId,
+  auditRef,
+) {
+  if (output.status === "ready") {
     const saved = await savePlannerResult(request.state, {
       planHash: request.plan.hash,
       phase: phase.phaseId,
       status: "ready",
-      prompt: interpreted.output.prompt,
+      prompt: output.prompt,
       actionId,
+      auditPath: auditRef.path,
+      auditHash: auditRef.hash,
     });
     if (!saved.ok) {
       return saved;
@@ -306,23 +469,13 @@ async function invokePlanner(request, phase, signal, answer) {
         failureReason: null,
       },
     });
-    if (!updated.ok) {
-      return updated;
-    }
-    return {
-      ok: true,
-      status: "ready",
-      prompt: interpreted.output.prompt,
-      reused: false,
-      state: updated.state,
-    };
+    return updated.ok ? { ok: true, state: updated.state } : updated;
   }
 
-  return openDecision(request, phase, interpreted.output.decision, actionId, signal);
-}
-
-async function openDecision(request, phase, decision, actionId, signal) {
   const history = await loadDecisionHistory(request.state);
+  if (!history.ok) {
+    return history;
+  }
   const decisionId = `decision-${history.entries.length + 1}`;
   const requestFile = await resolveSafeRunFile(
     request.state,
@@ -332,17 +485,21 @@ async function openDecision(request, phase, decision, actionId, signal) {
     decisionId,
     phase: phase.phaseId,
     planHash: request.plan.hash,
-    question: decision.question,
-    options: decision.options,
-    recommendation: decision.recommendation,
-    evidence: decision.evidence,
-    independentWork: decision.independentWork,
+    question: output.decision.question,
+    options: output.decision.options,
+    recommendation: output.decision.recommendation,
+    evidence: output.decision.evidence,
+    independentWork: output.decision.independentWork,
     actionId,
   };
-  await writeExclusiveOrMatch(
-    requestFile.path,
-    `${JSON.stringify(record, null, 2)}\n`,
-  );
+  try {
+    await writeExclusiveOrMatch(
+      requestFile.path,
+      `${JSON.stringify(record, null, 2)}\n`,
+    );
+  } catch {
+    return { ok: false, reason: "persist_failed" };
+  }
   const saved = await savePlannerResult(request.state, {
     planHash: request.plan.hash,
     phase: phase.phaseId,
@@ -350,6 +507,8 @@ async function openDecision(request, phase, decision, actionId, signal) {
     prompt: null,
     decisionId,
     actionId,
+    auditPath: auditRef.path,
+    auditHash: auditRef.hash,
   });
   if (!saved.ok) {
     return saved;
@@ -365,12 +524,194 @@ async function openDecision(request, phase, decision, actionId, signal) {
       },
     },
   });
-  if (!updated.ok) {
-    return updated;
+  return updated.ok ? { ok: true, state: updated.state } : updated;
+}
+
+async function restorePlannerResult(request, state, phase) {
+  const saved = await loadPlannerResult(request.state);
+  if (!saved.ok && saved.reason !== "missing") {
+    return saved;
+  }
+  const pending = state.pendingAction;
+  if (
+    pending === null ||
+    pending.kind !== "agent_invocation" ||
+    pending.status !== "outcome" ||
+    pending.outcome?.result !== "completed"
+  ) {
+    return { ok: true, result: saved.ok ? saved.result : null };
+  }
+  if (
+    saved.ok &&
+    saved.result.actionId === pending.actionId &&
+    saved.result.planHash === request.plan.hash &&
+    saved.result.phase === phase.phaseId
+  ) {
+    const bound = await bindSavedResult(request, saved.result, pending);
+    if (!bound.ok) {
+      return bound;
+    }
+    return { ok: true, result: saved.result };
+  }
+  const recovered = await recoverResultFromAudit(request, pending, phase);
+  if (!recovered.ok) {
+    return recovered;
+  }
+  return { ok: true, result: recovered.result };
+}
+
+async function recoverResultFromAudit(request, pending, phase) {
+  if (typeof pending.logRef !== "string") {
+    return { ok: false, reason: "blocked", detail: "audit_required" };
+  }
+  const auditDirectory = await runAuditDirectory(request.state);
+  const verified = await verifyAuditReference({
+    path: pending.logRef,
+    invocationId: pending.actionId,
+    directory: auditDirectory,
+  });
+  if (!verified.ok) {
+    return { ok: false, reason: "blocked", detail: verified.reason };
+  }
+  const interpreted = interpretPlannerResult(
+    {
+      ok: true,
+      output: verified.record.structuredOutput,
+      sessionId: verified.record.sessionId,
+    },
+    { phase: phase.phaseId },
+  );
+  if (!interpreted.ok) {
+    return {
+      ok: false,
+      reason: interpreted.failure?.detail ?? "invalid_structured_output",
+    };
+  }
+  const persisted = await persistInterpretedResult(
+    request,
+    phase,
+    interpreted.output,
+    pending.actionId,
+    { path: verified.path, hash: verified.hash },
+  );
+  if (!persisted.ok) {
+    return persisted;
+  }
+  const saved = await loadPlannerResult(request.state);
+  return saved.ok ? { ok: true, result: saved.result } : saved;
+}
+
+async function bindSavedResult(request, result, pending) {
+  if (
+    typeof result.auditPath !== "string" ||
+    typeof result.auditHash !== "string" ||
+    result.actionId !== pending.actionId
+  ) {
+    return { ok: false, reason: "blocked", detail: "result_unbound" };
+  }
+  const verified = await verifyAuditReference({
+    path: result.auditPath,
+    hash: result.auditHash,
+    invocationId: result.actionId,
+    directory: await runAuditDirectory(request.state),
+  });
+  if (!verified.ok) {
+    return { ok: false, reason: "blocked", detail: verified.reason };
+  }
+  return { ok: true };
+}
+
+async function recoverFailedInvocation(request, state, signal, failure) {
+  const budget = normalizeBudget(state.budget);
+  const auditFailure = failure ?? (await failureFromAudit(request, state));
+  const applied = await applyRecoveryDecision({
+    cwd: request.cwd,
+    remote: request.remote,
+    remoteBranch: request.remoteBranch,
+    lockOwnerToken: request.lockOwnerToken,
+    state: request.state,
+    signal,
+    recovery: {
+      failure: auditFailure,
+      attempt: Math.max(0, state.attempts - 1),
+      maxAttempts: budget.maxAttempts ?? 0,
+      safeToRetry: true,
+      previousInvocationComplete: true,
+      budgetExhausted:
+        budget.limit !== null && (budget.remaining ?? 0) <= 0,
+      unfinishedIntent: false,
+    },
+  });
+  if (
+    applied.action === "wait" ||
+    (applied.action === "retry" && (applied.waitMs ?? 0) > 0)
+  ) {
+    const waited = await waitForRecovery(
+      {
+        waitMs: applied.waitMs,
+        clock: request.clock ?? currentClock(),
+      },
+      signal,
+    );
+    if (!waited.ok) {
+      return waited;
+    }
+    return { ok: true, retry: true, state: applied.state ?? state };
+  }
+  if (applied.action === "retry") {
+    return { ok: true, retry: true, state: applied.state ?? state };
+  }
+  return {
+    ok: false,
+    reason: applied.reason ?? "blocked",
+    action: applied.action,
+    state: applied.state ?? state,
+  };
+}
+
+async function failureFromAudit(request, state) {
+  const pending = state.pendingAction;
+  if (typeof pending?.logRef !== "string") {
+    return { kind: "unknown_failure", retryAt: null };
+  }
+  const verified = await verifyAuditReference({
+    path: pending.logRef,
+    invocationId: pending.actionId,
+    directory: await runAuditDirectory(request.state),
+  });
+  if (verified.ok && verified.record.failure !== null) {
+    return verified.record.failure;
+  }
+  return { kind: "unknown_failure", retryAt: null };
+}
+
+async function openDecision(request, phase, decision, actionId, signal) {
+  const loaded = await loadRun(request.state);
+  if (!loaded.ok) {
+    return loaded;
+  }
+  if (loaded.state.pendingDecision === null) {
+    const persisted = await persistInterpretedResult(
+      request,
+      phase,
+      { status: "decision_request", decision, prompt: null },
+      actionId,
+      {
+        path: loaded.state.pendingAction?.logRef,
+        hash: null,
+      },
+    );
+    if (!persisted.ok) {
+      return persisted;
+    }
+  }
+  const current = await loadRun(request.state);
+  if (!current.ok) {
+    return current;
   }
   const resumed = await resumePendingDecision(
     request,
-    updated.state,
+    current.state,
     phase,
     signal,
   );
@@ -401,6 +742,20 @@ async function resumePendingDecision(request, state, phase, signal) {
   const answerPath = (
     await resolveSafeRunFile(request.state, `${pending.decisionId}.json`)
   ).path;
+  const existingAnswer = await readOptionalRecord(answerPath);
+  if (!existingAnswer.ok && existingAnswer.reason !== "missing") {
+    return existingAnswer;
+  }
+  if (existingAnswer.ok && existingAnswer.record?.status === "answered") {
+    return persistAnsweredDecision(
+      request,
+      phase,
+      pending,
+      loadedRequest.record,
+      existingAnswer.record,
+    );
+  }
+
   let human;
   try {
     human = await askHuman({
@@ -422,11 +777,7 @@ async function resumePendingDecision(request, state, phase, signal) {
   }
 
   if (human.status !== "answered") {
-    await pauseRun(
-      request.state,
-      human.reason ?? human.status,
-      null,
-    );
+    await pauseRun(request.state, human.reason ?? human.status, null);
     const paused = await loadRun(request.state);
     return {
       ok: false,
@@ -437,22 +788,49 @@ async function resumePendingDecision(request, state, phase, signal) {
     };
   }
 
+  return persistAnsweredDecision(
+    request,
+    phase,
+    pending,
+    loadedRequest.record,
+    human,
+  );
+}
+
+async function persistAnsweredDecision(
+  request,
+  phase,
+  pending,
+  decision,
+  human,
+) {
   const history = await loadDecisionHistory(request.state);
+  if (!history.ok) {
+    return history;
+  }
   if (!history.entries.some((entry) => entry.decisionId === pending.decisionId)) {
     history.entries.push({
       decisionId: pending.decisionId,
       phase: phase.phaseId,
       planHash: request.plan.hash,
-      question: loadedRequest.record.question,
-      options: loadedRequest.record.options,
-      recommendation: loadedRequest.record.recommendation,
-      evidence: loadedRequest.record.evidence,
-      independentWork: loadedRequest.record.independentWork,
+      question: decision.question,
+      options: decision.options,
+      recommendation: decision.recommendation,
+      evidence: decision.evidence,
+      independentWork: decision.independentWork,
       answer: human.answer,
       answeredAt: human.answeredAt,
     });
     const historyFile = await resolveSafeRunFile(request.state, "decisions.json");
-    await writeReplace(historyFile.path, `${JSON.stringify(history, null, 2)}\n`);
+    const existingHistory = await loadDecisionHistory(request.state);
+    if (!existingHistory.ok) {
+      return existingHistory;
+    }
+    try {
+      await writeAtomic(historyFile.path, `${JSON.stringify({ entries: history.entries }, null, 2)}\n`);
+    } catch {
+      return { ok: false, reason: "persist_failed" };
+    }
   }
 
   const cleared = await updateRun({
@@ -553,10 +931,7 @@ async function buildCallerPrompt(request, phase, history, answer) {
   );
   const agents = await readOptional(join(request.cwd, "AGENTS.md"));
   const decisions = history.entries
-    .map(
-      (entry) =>
-        `- ${entry.decisionId}: ${entry.question} => ${entry.answer}`,
-    )
+    .map((entry) => `- ${entry.decisionId}: ${entry.question} => ${entry.answer}`)
     .join("\n");
 
   return [
@@ -626,6 +1001,38 @@ function currentPhase(plan, phaseId) {
   return plan.phases.find((phase) => phase.phaseId === phaseId) ?? null;
 }
 
+function authorizedBudget(value) {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return null;
+  }
+  if (!Number.isFinite(value.limit) || value.limit < 1) {
+    return null;
+  }
+  const remaining =
+    value.remaining === undefined ? value.limit : value.remaining;
+  if (!Number.isFinite(remaining) || remaining < 0) {
+    return null;
+  }
+  return {
+    remaining,
+    limit: value.limit,
+    maxAttempts:
+      value.maxAttempts === undefined ? value.limit : value.maxAttempts,
+    usedInvocations: 0,
+    reserved: 0,
+    usage: emptyUsage(),
+  };
+}
+
+function hasFiniteBudget(budget) {
+  return (
+    budget !== null &&
+    typeof budget === "object" &&
+    Number.isFinite(budget.limit) &&
+    budget.limit >= 1
+  );
+}
+
 async function holdLock(request, planId, inspection, signal) {
   if (typeof request.lockOwnerToken === "string") {
     const existing = await readWorkspaceLock({ cwd: request.cwd }, signal);
@@ -672,31 +1079,36 @@ async function runAuditDirectory(state) {
 }
 
 async function loadPlannerResult(state) {
-  try {
-    const file = await resolveSafeRunFile(state, "planner-result.json");
-    const result = JSON.parse(await readFile(file.path, "utf8"));
-    if (
-      result === null ||
-      typeof result !== "object" ||
-      typeof result.planHash !== "string" ||
-      typeof result.phase !== "string" ||
-      (result.status !== "ready" && result.status !== "decision_request")
-    ) {
-      return { ok: false, reason: "invalid_planner_result" };
-    }
-    if (result.status === "ready" && typeof result.prompt !== "string") {
-      return { ok: false, reason: "invalid_planner_result" };
-    }
-    return { ok: true, result };
-  } catch {
-    return { ok: false, reason: "missing" };
+  const file = await resolveSafeRunFile(state, "planner-result.json");
+  const loaded = await readJsonRecord(file.path);
+  if (!loaded.ok) {
+    return loaded;
   }
+  const result = loaded.value;
+  if (
+    result === null ||
+    typeof result !== "object" ||
+    typeof result.planHash !== "string" ||
+    typeof result.phase !== "string" ||
+    typeof result.actionId !== "string" ||
+    (result.status !== "ready" && result.status !== "decision_request")
+  ) {
+    return { ok: false, reason: "invalid_planner_result" };
+  }
+  if (result.status === "ready" && typeof result.prompt !== "string") {
+    return { ok: false, reason: "invalid_planner_result" };
+  }
+  return { ok: true, result };
 }
 
 async function savePlannerResult(state, result) {
   try {
     const file = await resolveSafeRunFile(state, "planner-result.json");
-    await writeReplace(file.path, `${JSON.stringify(result, null, 2)}\n`);
+    const existing = await loadPlannerResult(state);
+    if (!existing.ok && existing.reason !== "missing") {
+      return existing;
+    }
+    await writeAtomic(file.path, `${JSON.stringify(result, null, 2)}\n`);
     return { ok: true };
   } catch {
     return { ok: false, reason: "persist_failed" };
@@ -704,20 +1116,21 @@ async function savePlannerResult(state, result) {
 }
 
 async function loadDecisionHistory(state) {
-  try {
-    const file = await resolveSafeRunFile(state, "decisions.json");
-    const history = JSON.parse(await readFile(file.path, "utf8"));
-    if (!Array.isArray(history?.entries)) {
-      return { entries: [] };
-    }
-    return { entries: history.entries };
-  } catch {
-    return { entries: [] };
+  const file = await resolveSafeRunFile(state, "decisions.json");
+  const loaded = await readJsonRecord(file.path);
+  if (!loaded.ok && loaded.reason === "missing") {
+    return { ok: true, entries: [] };
   }
+  if (!loaded.ok) {
+    return loaded;
+  }
+  if (!Array.isArray(loaded.value?.entries)) {
+    return { ok: false, reason: "invalid_decision_history" };
+  }
+  return { ok: true, entries: loaded.value.entries };
 }
 
-async function latestAnsweredDecision(state, phase) {
-  const history = await loadDecisionHistory(state);
+function latestAnsweredDecision(history, phase) {
   for (let index = history.entries.length - 1; index >= 0; index -= 1) {
     const entry = history.entries[index];
     if (entry.phase === phase && typeof entry.answer === "string") {
@@ -727,23 +1140,61 @@ async function latestAnsweredDecision(state, phase) {
   return null;
 }
 
-async function loadDecisionRequest(state, pending) {
-  try {
-    const file = await resolveSafeRunFile(state, `${pending.decisionId}-request.json`);
-    const record = JSON.parse(await readFile(file.path, "utf8"));
-    if (
-      record === null ||
-      typeof record !== "object" ||
-      record.decisionId !== pending.decisionId ||
-      typeof record.question !== "string" ||
-      !Array.isArray(record.options)
-    ) {
-      return { ok: false, reason: "invalid_decision" };
-    }
-    return { ok: true, record };
-  } catch {
-    return { ok: false, reason: "missing_decision" };
+async function answeredDecisionRecord(request, phase) {
+  const history = await loadDecisionHistory(request.state);
+  if (!history.ok) {
+    return history;
   }
+  const latest = latestAnsweredDecision(history, phase.phaseId);
+  if (latest !== null) {
+    return { ok: true, record: latest };
+  }
+  try {
+    const file = await resolveSafeRunFile(request.state, "decision-1.json");
+    const loaded = await readJsonRecord(file.path);
+    if (!loaded.ok && loaded.reason === "missing") {
+      return { ok: true, record: null };
+    }
+    if (!loaded.ok) {
+      return loaded;
+    }
+    if (loaded.value?.status === "answered") {
+      return {
+        ok: true,
+        record: {
+          ...loaded.value,
+          phase: loaded.value.phase,
+        },
+      };
+    }
+    return { ok: true, record: null };
+  } catch {
+    return { ok: false, reason: "invalid_decision" };
+  }
+}
+
+async function loadDecisionRequest(state, pending) {
+  const file = await resolveSafeRunFile(
+    state,
+    `${pending.decisionId}-request.json`,
+  );
+  const loaded = await readJsonRecord(file.path);
+  if (!loaded.ok) {
+    return loaded.reason === "missing"
+      ? { ok: false, reason: "missing_decision" }
+      : loaded;
+  }
+  const record = loaded.value;
+  if (
+    record === null ||
+    typeof record !== "object" ||
+    record.decisionId !== pending.decisionId ||
+    typeof record.question !== "string" ||
+    !Array.isArray(record.options)
+  ) {
+    return { ok: false, reason: "invalid_decision" };
+  }
+  return { ok: true, record };
 }
 
 async function pauseRun(state, reason, resumeAt) {
@@ -800,6 +1251,7 @@ function readRequest(request) {
     lockOwnerToken: request.lockOwnerToken,
     remote: request.remote,
     remoteBranch: request.remoteBranch,
+    budget: request.budget,
     restart: request.restart === true,
     retry: request.retry === true,
     clock: request.clock,
@@ -815,6 +1267,26 @@ async function readOptional(path) {
   } catch {
     return null;
   }
+}
+
+async function readJsonRecord(path) {
+  try {
+    const text = await readFile(path, "utf8");
+    try {
+      return { ok: true, value: JSON.parse(text) };
+    } catch {
+      return { ok: false, reason: "invalid_record" };
+    }
+  } catch (error) {
+    if (error && typeof error === "object" && error.code === "ENOENT") {
+      return { ok: false, reason: "missing" };
+    }
+    return { ok: false, reason: "unreadable_record" };
+  }
+}
+
+async function readOptionalRecord(path) {
+  return readJsonRecord(path);
 }
 
 async function writeExclusiveOrMatch(path, contents) {
@@ -836,12 +1308,34 @@ async function writeExclusiveOrMatch(path, contents) {
   }
 }
 
-async function writeReplace(path, contents) {
-  const handle = await open(path, "w", 0o600);
+async function writeAtomic(path, contents) {
+  await mkdir(dirname(path), { recursive: true });
+  const temporaryPath = `${path}.${process.pid}.${randomBytes(16).toString("hex")}.tmp`;
+  let handle = null;
+  let created = false;
   try {
+    handle = await open(temporaryPath, "wx", 0o600);
+    created = true;
     await handle.writeFile(contents, "utf8");
-  } finally {
     await handle.close();
+    handle = null;
+    await rename(temporaryPath, path);
+  } catch (error) {
+    if (handle !== null) {
+      try {
+        await handle.close();
+      } catch {
+        // The handle may already be closed.
+      }
+    }
+    if (created) {
+      try {
+        await unlink(temporaryPath);
+      } catch {
+        // The temporary file may already have been moved or removed.
+      }
+    }
+    throw error;
   }
 }
 

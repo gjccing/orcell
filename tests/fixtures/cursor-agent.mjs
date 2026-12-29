@@ -84,6 +84,14 @@ if (mode === "hang") {
     output_tokens: 7,
     total_tokens: 18,
   });
+} else if (mode === "planner-success") {
+  writeResult(JSON.stringify({
+    role: "planner",
+    phase: readField(stdin, "Phase"),
+    status: "ready",
+    prompt: "Implement the assigned phase.",
+    decision: null,
+  }));
 } else if (mode === "quota-text") {
   process.stderr.write("quota exceeded please retry\n");
   process.exit(1);
@@ -106,6 +114,11 @@ function callerPrompt(stdinText) {
   const marker = "\nReturn only JSON that matches this JSON Schema.\n";
   const index = stdinText.indexOf(marker);
   return index === -1 ? stdinText : stdinText.slice(0, index);
+}
+
+function readField(text, label) {
+  const match = text.match(new RegExp(`^${label}: (.+)$`, "m"));
+  return match?.[1] ?? "";
 }
 
 function writeResult(

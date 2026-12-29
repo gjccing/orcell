@@ -153,6 +153,21 @@ if (mode === "hang") {
       independentWork: "CLI verification is complete.",
     },
   });
+} else if (mode === "planner-quota-then-ready") {
+  const launches = readLaunchCount(fixtureDirectory);
+  if (launches <= 1) {
+    writeEvent({ type: "thread.started", thread_id: "codex-fixture-session" });
+    writeEvent({
+      type: "turn.failed",
+      error: {
+        code: "usage_limit_exceeded",
+        reset_at: process.env.ORCELL_CODEX_FIXTURE_RETRY_AT ?? "2026-12-29T00:00:30Z",
+      },
+    });
+    process.exit(1);
+  } else {
+    writeJsonl(successPlanner(stdin));
+  }
 } else if (mode === "planner-decision-then-ready") {
   const launches = readLaunchCount(fixtureDirectory);
   if (launches <= 1) {

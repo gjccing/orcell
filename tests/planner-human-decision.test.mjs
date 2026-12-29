@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -22,6 +22,12 @@ const gitApi = await import(
 );
 const stateApi = await import(
   pathToFileURL(join(process.cwd(), "development/lib/run-state.mjs")).href
+);
+const lockApi = await import(
+  pathToFileURL(join(process.cwd(), "development/lib/workspace-lock.mjs")).href
+);
+const recoveryApi = await import(
+  pathToFileURL(join(process.cwd(), "development/lib/recovery.mjs")).href
 );
 
 await chmod(cursorFixture, 0o755);
@@ -108,6 +114,7 @@ async function withPlannerRuntime(run) {
     cursorOutput: process.env.ORCELL_CURSOR_FIXTURE_OUTPUT,
     codexDir: process.env.ORCELL_CODEX_FIXTURE_DIR,
     codexMode: process.env.ORCELL_CODEX_FIXTURE_MODE,
+    codexRetryAt: process.env.ORCELL_CODEX_FIXTURE_RETRY_AT,
   };
   process.env.ORCELL_CURSOR_FIXTURE_DIR = fixtureDirectory;
   process.env.ORCELL_CODEX_FIXTURE_DIR = fixtureDirectory;
@@ -134,11 +141,13 @@ async function withPlannerRuntime(run) {
     cursorAdapter.setCursorAdapterExecutableForTest(null);
     codexAdapter.setCodexAdapterExecutableForTest(null);
     askHuman.setAskHumanIoForTest(null);
+    recoveryApi.setRecoveryClockForTest(null);
     restoreEnv("ORCELL_CURSOR_FIXTURE_DIR", previous.cursorDir);
     restoreEnv("ORCELL_CURSOR_FIXTURE_MODE", previous.cursorMode);
     restoreEnv("ORCELL_CURSOR_FIXTURE_OUTPUT", previous.cursorOutput);
     restoreEnv("ORCELL_CODEX_FIXTURE_DIR", previous.codexDir);
     restoreEnv("ORCELL_CODEX_FIXTURE_MODE", previous.codexMode);
+    restoreEnv("ORCELL_CODEX_FIXTURE_RETRY_AT", previous.codexRetryAt);
     stdin.end();
     stderr.end();
     await rm(sourceDirectory, { recursive: true, force: true });
@@ -170,6 +179,7 @@ function plannerWorkflow() {
     <input name="runId"/>
     <input name="provider"/>
     <input name="model"/>
+    <input name="budget"/>
     <step id="plan" src=${JSON.stringify(stepPath)}>
       <input name="cwd"><![CDATA[input.cwd]]></input>
       <input name="planPath"><![CDATA[input.planPath]]></input>
@@ -177,6 +187,7 @@ function plannerWorkflow() {
       <input name="runId"><![CDATA[input.runId]]></input>
       <input name="provider"><![CDATA[input.provider]]></input>
       <input name="model"><![CDATA[input.model]]></input>
+      <input name="budget"><![CDATA[input.budget]]></input>
     </step>
     <output><![CDATA[nodes.plan]]></output>
   </workflow>`;
@@ -190,6 +201,7 @@ function flowInput(repo, extras = {}) {
     runId: repo.runId,
     provider: extras.provider ?? "codex",
     model: extras.model,
+    budget: extras.budget ?? { limit: 4, remaining: 4, maxAttempts: 4 },
   };
 }
 
@@ -360,7 +372,7 @@ test("blocks planner flow on plan hash change, exhausted budget, cancel and rest
         patch: {
           budget: {
             remaining: 0,
-            limit: 0,
+            limit: 1,
             maxAttempts: 1,
             usedInvocations: 0,
             reserved: 0,
@@ -426,6 +438,316 @@ test("saves pending state in a noninteractive environment", async () => {
       });
       assert.equal(loaded.state.pendingDecision.decisionId, "decision-1");
       assert.equal(loaded.state.status, "paused");
+    });
+  });
+});
+
+test("requires an authorized finite budget and does not reset it on restart", async () => {
+  await withRepo(async (repo) => {
+    await withPlannerRuntime(async ({ artifact, fixtureDirectory }) => {
+      const missing = await runWorkflow(
+        artifact.entryPath,
+        { ...flowInput(repo), budget: undefined },
+      );
+      assert.equal(missing.ok, false);
+      assert.equal(missing.reason, "budget_required");
+      assert.equal(await launchCount(fixtureDirectory), 0);
+
+      const first = await runWorkflow(artifact.entryPath, flowInput(repo, {
+        budget: { limit: 3, remaining: 3, maxAttempts: 3 },
+      }));
+      assert.equal(first.ok, true);
+      const afterFirst = await stateApi.loadRun({
+        stateRoot: repo.stateRoot,
+        planId: "fixture-plan",
+        runId: repo.runId,
+      });
+      assert.equal(afterFirst.state.budget.limit, 3);
+      assert.equal(afterFirst.state.budget.remaining, 2);
+      assert.equal(afterFirst.state.budget.usedInvocations, 1);
+      assert.equal(afterFirst.state.budget.usage.inputTokens, 1);
+
+      const reused = await runWorkflow(
+        artifact.entryPath,
+        flowInput(repo, { budget: { limit: 9, remaining: 9, maxAttempts: 9 } }),
+      );
+      assert.equal(reused.ok, true);
+      assert.equal(reused.reused, true);
+      assert.equal(await launchCount(fixtureDirectory), 1);
+      const afterReuse = await stateApi.loadRun({
+        stateRoot: repo.stateRoot,
+        planId: "fixture-plan",
+        runId: repo.runId,
+      });
+      assert.equal(afterReuse.state.budget.limit, 3);
+      assert.equal(afterReuse.state.budget.remaining, 2);
+      assert.equal(afterReuse.state.budget.usedInvocations, 1);
+    });
+  });
+});
+
+test("recovers a completed planner result from audit without a new invocation", async () => {
+  await withRepo(async (repo) => {
+    await withPlannerRuntime(async ({ artifact, fixtureDirectory }) => {
+      const first = await runWorkflow(artifact.entryPath, flowInput(repo));
+      assert.equal(first.ok, true);
+      const resultPath = join(
+        repo.stateRoot,
+        "fixture-plan",
+        repo.runId,
+        "planner-result.json",
+      );
+      await unlink(resultPath);
+      const recovered = await runWorkflow(artifact.entryPath, flowInput(repo));
+      assert.equal(recovered.ok, true);
+      assert.equal(recovered.status, "ready");
+      assert.equal(recovered.prompt, "Implement the assigned phase.");
+      assert.equal(recovered.reused, true);
+      assert.equal(await launchCount(fixtureDirectory), 1);
+      const saved = JSON.parse(await readFile(resultPath, "utf8"));
+      assert.equal(saved.actionId, "planner-1");
+      assert.equal(typeof saved.auditHash, "string");
+    });
+  });
+});
+
+test("blocks and preserves corrupt planner result and decision history", async () => {
+  await withRepo(async (repo) => {
+    await withPlannerRuntime(async ({ artifact, fixtureDirectory }) => {
+      const first = await runWorkflow(artifact.entryPath, flowInput(repo));
+      assert.equal(first.ok, true);
+      const resultPath = join(
+        repo.stateRoot,
+        "fixture-plan",
+        repo.runId,
+        "planner-result.json",
+      );
+      await writeFile(resultPath, "{");
+      const blocked = await runWorkflow(artifact.entryPath, flowInput(repo));
+      assert.equal(blocked.ok, false);
+      assert.equal(await launchCount(fixtureDirectory), 1);
+      assert.equal(await readFile(resultPath, "utf8"), "{");
+    });
+  });
+
+  await withRepo(async (repo) => {
+    await withPlannerRuntime(async ({ artifact, fixtureDirectory, stdin, stderrText }) => {
+      process.env.ORCELL_CODEX_FIXTURE_MODE = "planner-decision-then-ready";
+      const first = runWorkflow(artifact.entryPath, flowInput(repo));
+      await waitForText(stderrText, "Which sandbox should the adapter use?");
+      stdin.end();
+      const pending = await first;
+      assert.equal(pending.ok, false);
+      const historyPath = join(
+        repo.stateRoot,
+        "fixture-plan",
+        repo.runId,
+        "decisions.json",
+      );
+      await writeFile(historyPath, "{");
+      const resumedStdin = new PassThrough();
+      askHuman.setAskHumanIoForTest({
+        stdin: resumedStdin,
+        stderr: new PassThrough(),
+        interactive: true,
+      });
+      const second = runWorkflow(artifact.entryPath, flowInput(repo));
+      resumedStdin.write("1\n");
+      const blocked = await second;
+      resumedStdin.end();
+      assert.equal(blocked.ok, false);
+      assert.equal(await launchCount(fixtureDirectory), 1);
+      assert.equal(await readFile(historyPath, "utf8"), "{");
+    });
+  });
+});
+
+test("does not re-ask an already answered question", async () => {
+  await withRepo(async (repo) => {
+    await withPlannerRuntime(async ({ artifact, fixtureDirectory }) => {
+      process.env.ORCELL_CODEX_FIXTURE_MODE = "planner-decision-then-ready";
+      askHuman.setAskHumanIoForTest({
+        stdin: new PassThrough(),
+        stderr: new PassThrough(),
+        interactive: false,
+      });
+      const pending = await runWorkflow(artifact.entryPath, flowInput(repo));
+      assert.equal(pending.ok, false);
+      const answerPath = join(
+        repo.stateRoot,
+        "fixture-plan",
+        repo.runId,
+        "decision-1.json",
+      );
+      const pendingRecord = JSON.parse(await readFile(answerPath, "utf8"));
+      await writeFile(
+        answerPath,
+        `${JSON.stringify({
+          ...pendingRecord,
+          status: "answered",
+          answer: "read-only",
+          answeredAt: "2026-12-29T08:00:00.000Z",
+        }, null, 2)}\n`,
+      );
+      const stderr = new PassThrough();
+      const chunks = [];
+      stderr.on("data", (chunk) => {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      });
+      askHuman.setAskHumanIoForTest({
+        stdin: new PassThrough(),
+        stderr,
+        interactive: true,
+      });
+      const result = await runWorkflow(artifact.entryPath, flowInput(repo));
+      assert.equal(result.ok, true);
+      assert.equal(result.status, "ready");
+      assert.equal(await launchCount(fixtureDirectory), 2);
+      assert.equal(Buffer.concat(chunks).toString("utf8").includes("Which sandbox"), false);
+    });
+  });
+});
+
+test("acquires the workspace lock before initializing run state", async () => {
+  await withRepo(async (repo) => {
+    await withPlannerRuntime(async ({ artifact, fixtureDirectory }) => {
+      const lock = await lockApi.acquireWorkspaceLock(
+        {
+          cwd: repo.root,
+          planId: "fixture-plan",
+          runId: repo.runId,
+        },
+        new AbortController().signal,
+      );
+      assert.equal(lock.ok, true);
+      try {
+        const blocked = await runWorkflow(artifact.entryPath, flowInput(repo));
+        assert.equal(blocked.ok, false);
+        assert.equal(blocked.reason, "lock_held");
+        assert.equal(await launchCount(fixtureDirectory), 0);
+        await assert.rejects(
+          readFile(join(repo.stateRoot, "fixture-plan", repo.runId, "state.json")),
+          (error) => error && error.code === "ENOENT",
+        );
+      } finally {
+        await lock.release();
+      }
+    });
+  });
+});
+
+test("does not launch the planner when the remote query fails", async () => {
+  await withRepo(async (repo) => {
+    await withPlannerRuntime(async ({ artifact, fixtureDirectory }) => {
+      git(repo.root, ["remote", "remove", "origin"]);
+      const blocked = await runWorkflow(artifact.entryPath, flowInput(repo));
+      assert.equal(blocked.ok, false);
+      assert.equal(blocked.reason, "remote_unavailable");
+      assert.equal(await launchCount(fixtureDirectory), 0);
+      await assert.rejects(
+        readFile(join(repo.stateRoot, "fixture-plan", repo.runId, "state.json")),
+        (error) => error && error.code === "ENOENT",
+      );
+    });
+  });
+});
+
+test("waits a known short recovery and retries, but pauses long or unknown waits", async () => {
+  await withRepo(async (repo) => {
+    await withPlannerRuntime(async ({ artifact, fixtureDirectory }) => {
+      let now = Date.parse("2026-12-29T08:00:00.000Z");
+      recoveryApi.setRecoveryClockForTest({
+        now: () => now,
+        sleep: async (ms) => {
+          now += ms;
+        },
+      });
+      process.env.ORCELL_CODEX_FIXTURE_MODE = "planner-quota-then-ready";
+      process.env.ORCELL_CODEX_FIXTURE_RETRY_AT = "2026-12-29T08:00:20.000Z";
+      const result = await runWorkflow(artifact.entryPath, flowInput(repo));
+      assert.equal(result.ok, true);
+      assert.equal(result.status, "ready");
+      assert.equal(await launchCount(fixtureDirectory), 2);
+    });
+  });
+
+  await withRepo(async (repo) => {
+    await withPlannerRuntime(async ({ artifact, fixtureDirectory }) => {
+      recoveryApi.setRecoveryClockForTest({
+        now: () => Date.parse("2026-12-29T08:00:00.000Z"),
+        sleep: async () => {},
+      });
+      process.env.ORCELL_CODEX_FIXTURE_MODE = "quota-long";
+      process.env.ORCELL_CODEX_FIXTURE_RETRY_AT = "2026-12-29T10:00:00.000Z";
+      const paused = await runWorkflow(artifact.entryPath, flowInput(repo));
+      assert.equal(paused.ok, false);
+      assert.equal(paused.reason, "long_wait");
+      assert.equal(await launchCount(fixtureDirectory), 1);
+      const loaded = await stateApi.loadRun({
+        stateRoot: repo.stateRoot,
+        planId: "fixture-plan",
+        runId: repo.runId,
+      });
+      assert.equal(loaded.state.status, "paused");
+      const restart = await runWorkflow(artifact.entryPath, flowInput(repo));
+      assert.equal(restart.ok, false);
+      assert.equal(restart.reason, "resume_wait");
+      assert.equal(await launchCount(fixtureDirectory), 1);
+    });
+  });
+
+  await withRepo(async (repo) => {
+    await withPlannerRuntime(async ({ artifact, fixtureDirectory }) => {
+      process.env.ORCELL_CODEX_FIXTURE_MODE = "quota-unknown";
+      const paused = await runWorkflow(artifact.entryPath, flowInput(repo));
+      assert.equal(paused.ok, false);
+      assert.equal(paused.reason, "unknown_recovery_time");
+      assert.equal(await launchCount(fixtureDirectory), 1);
+    });
+  });
+});
+
+test("does not retry an unknown planner failure", async () => {
+  await withRepo(async (repo) => {
+    await withPlannerRuntime(async ({ artifact, fixtureDirectory }) => {
+      process.env.ORCELL_CODEX_FIXTURE_MODE = "unknown";
+      const failed = await runWorkflow(artifact.entryPath, flowInput(repo));
+      assert.equal(failed.ok, false);
+      assert.equal(failed.reason, "unknown_failure");
+      assert.equal(await launchCount(fixtureDirectory), 1);
+      const loaded = await stateApi.loadRun({
+        stateRoot: repo.stateRoot,
+        planId: "fixture-plan",
+        runId: repo.runId,
+      });
+      assert.equal(loaded.state.status, "blocked");
+      const restart = await runWorkflow(artifact.entryPath, flowInput(repo));
+      assert.equal(restart.ok, false);
+      assert.equal(restart.reason, "unknown_failure");
+      assert.equal(await launchCount(fixtureDirectory), 1);
+    });
+  });
+});
+
+test("keeps unknown usage unknown", async () => {
+  await withRepo(async (repo) => {
+    await withPlannerRuntime(async ({ artifact, fixtureDirectory }) => {
+      process.env.ORCELL_CURSOR_FIXTURE_MODE = "planner-success";
+      const result = await runWorkflow(
+        artifact.entryPath,
+        flowInput(repo, { provider: "cursor" }),
+      );
+      assert.equal(result.ok, true);
+      assert.equal(await launchCount(fixtureDirectory), 1);
+      const loaded = await stateApi.loadRun({
+        stateRoot: repo.stateRoot,
+        planId: "fixture-plan",
+        runId: repo.runId,
+      });
+      assert.equal(loaded.state.budget.usage.inputTokens, null);
+      assert.equal(loaded.state.budget.usage.outputTokens, null);
+      assert.equal(loaded.state.budget.usage.totalTokens, null);
+      assert.equal(loaded.state.budget.usage.cost, null);
     });
   });
 });
