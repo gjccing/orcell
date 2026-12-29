@@ -24,7 +24,7 @@ User IDs are unique among the direct executable children of their container. Ano
 
 If `id`, `name`, or `src` is present, its value must not be empty or whitespace-only. A missing `id` remains valid. A missing output `name` still declares an anonymous output. An output with an explicit empty or whitespace-only `name` is not anonymous. No other character restrictions are defined for these attributes in this phase.
 
-Core workflow XML does not support `DOCTYPE`. Processing instructions are not supported, except for the XML declaration. XML comments are legal. XML comments are not function source or expression source.
+Core workflow XML does not support `DOCTYPE`. Processing instructions are not supported, except for the XML declaration and processing instructions inside Disabled Content. XML comments are legal. XML comments are not function source or expression source.
 
 Physical ordering of input and output elements relative to executable children does not change their phase. Direct executable children retain their relative XML order.
 
@@ -54,7 +54,7 @@ Physical ordering of input and output elements relative to executable children d
 
 `comment` is a transparent metadata wrapper. After the opening and closing tags are removed, the inner content is treated as direct content of the original parent. Validation and transformation share that expansion.
 
-When `disabled="true"`, the comment ignores all inner content. That Disabled Content must still be XML well-formed. Inner structure and expressions are not validated. Disabled Content does not enter the Executable Model, generate code, register nodes, or execute. The original content and explanatory `text` stay in Metadata. After Disabled Content is removed, the remaining valid structure must still pass validation. An inner `comment` with `disabled="false"` cannot re-enable content inside an outer `disabled="true"` comment.
+When `disabled="true"`, the comment ignores all inner content. That Disabled Content must still be XML well-formed. Inner structure and expressions are not validated. Processing instructions inside Disabled Content skip Orcell syntax validation. Disabled Content does not enter the Executable Model, generate code, register nodes, or execute. Metadata keeps the explanatory `text` and the full XML structure of Disabled Content, including attributes, nested elements, text, CDATA, XML comments, processing instructions, and source locations, using the existing XML model. After Disabled Content is removed, the remaining valid structure must still pass validation. An inner `comment` with `disabled="false"` cannot re-enable content inside an outer `disabled="true"` comment. Processing instructions outside Disabled Content, and document-level `DOCTYPE`, keep the existing rejection rules.
 
 ```xml
 <workflow>

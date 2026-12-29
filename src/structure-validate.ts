@@ -657,6 +657,10 @@ function rejectProcessingInstructions(
     return;
   }
 
+  if (isDisabledComment(node)) {
+    return;
+  }
+
   for (const child of node.children) {
     rejectProcessingInstructions(child, issues);
   }

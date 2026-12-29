@@ -1,4 +1,4 @@
-import type { SourceLocation } from "./xml-parse.js";
+import type { SourceLocation, XmlChild } from "./xml-parse.js";
 
 export type InputDefinition = {
   name: string;
@@ -84,14 +84,26 @@ export type DescriptionMetadata = {
   location?: SourceLocation;
 };
 
-export type CommentMetadata = {
+export type EnabledCommentMetadata = {
   kind: "comment";
   text: string;
   type?: string;
-  disabled?: boolean;
+  disabled?: false;
   children: MetadataNode[];
   content: MetadataContent[];
   location?: SourceLocation;
 };
+
+export type DisabledCommentMetadata = {
+  kind: "comment";
+  text: string;
+  type?: string;
+  disabled: true;
+  children: MetadataNode[];
+  content: XmlChild[];
+  location?: SourceLocation;
+};
+
+export type CommentMetadata = EnabledCommentMetadata | DisabledCommentMetadata;
 
 export type MetadataNode = DescriptionMetadata | CommentMetadata;

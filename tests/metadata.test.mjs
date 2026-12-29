@@ -781,25 +781,118 @@ test("validate skips expressions and inline syntax inside disabled comments", as
 });
 
 test("preserves disabled comment content and explanatory text in metadata", () => {
-  const model = assertTransformed(`<workflow>
+  const xml = `<workflow>
     <comment type="intent" text="skip draft">
-      <comment text="parked" disabled="true">prefix<![CDATA[<step />]]><!-- note --><parallel /></comment>
+      <comment text="parked" disabled="true">prefix<![CDATA[<step />]]><!-- note --><parallel id="draft" /></comment>
     </comment>
     ${INLINE_STEP}
-  </workflow>`);
+  </workflow>`;
+  const document = parseXml(xml);
+  const model = transformWorkflow(document, "workflow.xml").model;
+  const parkedElement = elementChildren(
+    elementChildren(document.root)[0],
+  ).find((child) => child.name === "comment");
   const parked = model.metadata[0].children[0];
   assert.equal(parked.kind, "comment");
   assert.equal(parked.text, "parked");
   assert.equal(parked.disabled, true);
-  assert.deepEqual(contentKinds(parked.content), [
-    "text",
-    "cdata",
-    "xml-comment",
-    "element:parallel",
-  ]);
+  assert.deepEqual(
+    parked.content.map((child) =>
+      child.type === "element" ? `element:${child.name}` : child.type,
+    ),
+    ["text", "cdata", "comment", "element:parallel"],
+  );
   assert.equal(parked.content[0].value, "prefix");
   assert.equal(parked.content[1].value, "<step />");
+  assert.equal(parked.content[2].value, " note ");
+  assert.equal(parked.content[3].attributes[0].name, "id");
+  assert.equal(parked.content[3].attributes[0].value, "draft");
+  assert.deepEqual(
+    parked.content.map((child) => child.location),
+    parkedElement.children.map((child) => child.location),
+  );
   assert.equal(model.children[0].id, "calc");
+});
+
+test("saves the full XML structure of disabled content in metadata", () => {
+  const xml = `<workflow>
+    <comment text="parked" disabled="true">
+      prefix
+      <![CDATA[<kept>]]>
+      <!-- note -->
+      <?park value?>
+      <step id="hidden" src="./hidden.ts">
+        <input name="n"><![CDATA[1 +]]></input>
+      </step>
+    </comment>
+    ${INLINE_STEP}
+  </workflow>`;
+  const document = parseXml(xml);
+  const before = structuredClone(document);
+  const result = transformWorkflow(document, "workflow.xml");
+  assert.equal(result.ok, true, JSON.stringify(result, null, 2));
+  assert.deepEqual(document, before);
+
+  const parkedElement = elementChildren(document.root).find(
+    (child) => child.name === "comment",
+  );
+  const parked = result.model.metadata[0];
+  const hidden = parked.content.find(
+    (child) => child.type === "element" && child.name === "step",
+  );
+  const sourceHidden = parkedElement.children.find(
+    (child) => child.type === "element" && child.name === "step",
+  );
+
+  assert.equal(parked.disabled, true);
+  assert.equal(parked.text, "parked");
+  assert.deepEqual(
+    parked.content.map((child) => child.type),
+    parkedElement.children.map((child) => child.type),
+  );
+  assert.equal(
+    parked.content.some((child) => child.type === "processing-instruction"),
+    true,
+  );
+  assert.equal(hidden.attributes[0].name, "id");
+  assert.equal(hidden.attributes[0].value, "hidden");
+  assert.equal(hidden.attributes[1].name, "src");
+  assert.equal(hidden.attributes[1].value, "./hidden.ts");
+  assert.deepEqual(hidden.location, sourceHidden.location);
+  assert.deepEqual(hidden.attributes[0].location, sourceHidden.attributes[0].location);
+  assert.equal(hidden.children.some((child) => child.type === "element" && child.name === "input"), true);
+  assert.equal(result.model.children[0].id, "calc");
+});
+
+test("skips processing instructions inside disabled content and still rejects them elsewhere", () => {
+  assertValid(`<workflow>
+    <comment text="parked" disabled="true"><?pi parked?><step src="./a.ts"><?pi nested?></step></comment>
+    ${INLINE_STEP}
+  </workflow>`);
+  assertValid(`<workflow>
+    <comment text="outer">
+      <comment text="inner" disabled="true"><?pi inner?></comment>
+    </comment>
+    ${INLINE_STEP}
+  </workflow>`);
+  assertInvalid(`<!DOCTYPE workflow><workflow>
+    <comment text="parked" disabled="true"><?pi parked?></comment>
+    ${INLINE_STEP}
+  </workflow>`, ["unsupported-doctype"]);
+  assertInvalid(`<?pi before?><workflow>
+    <comment text="parked" disabled="true"><?pi parked?></comment>
+  </workflow>`, ["unsupported-processing-instruction"]);
+  assertInvalid(`<workflow><?pi outside?><comment text="parked" disabled="true"><?pi parked?></comment></workflow>`, [
+    "unsupported-processing-instruction",
+  ]);
+  assertInvalid(
+    `<workflow><comment text="enabled"><?pi enabled?></comment>${INLINE_STEP}</workflow>`,
+    ["unsupported-processing-instruction"],
+  );
+  assert.throws(
+    () => parseXml(`<workflow><comment text="off" disabled="true"><?pi</comment>${INLINE_STEP}</workflow>`),
+    /./,
+  );
 });
 
 test("disabled comments do not generate or execute omitted nodes", async () => {

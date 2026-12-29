@@ -1,6 +1,8 @@
 import type {
   CommentMetadata,
   DescriptionMetadata,
+  DisabledCommentMetadata,
+  EnabledCommentMetadata,
   ExecutableNode,
   InputDefinition,
   MetadataNode,
@@ -9,13 +11,14 @@ import type {
   StepNode,
   WorkflowNode,
 } from "../src/core-model.js";
+import type { XmlChild } from "../src/xml-parse.js";
 
 const description: DescriptionMetadata = {
   kind: "description",
   text: "workflow note",
 };
 
-const comment: CommentMetadata = {
+const comment: EnabledCommentMetadata = {
   kind: "comment",
   text: "avoid double charge",
   type: "intent",
@@ -23,20 +26,37 @@ const comment: CommentMetadata = {
   content: [{ kind: "element", name: "step" }],
 };
 
-const emptyComment: CommentMetadata = {
+const emptyComment: EnabledCommentMetadata = {
   kind: "comment",
   text: "todo",
   children: [],
   content: [],
 };
 
-const disabledComment: CommentMetadata = {
+const disabledContent: XmlChild[] = [
+  {
+    type: "element",
+    name: "step",
+    attributes: [{ name: "id", value: "hidden" }],
+    children: [{ type: "cdata", value: "export default function () { return 1; }" }],
+  },
+];
+
+const disabledComment: DisabledCommentMetadata = {
   kind: "comment",
   text: "parked",
   disabled: true,
   children: [],
-  content: [{ kind: "element", name: "step" }],
+  content: disabledContent,
 };
+
+const disabledAsComment: CommentMetadata = disabledComment;
+
+const disabledSummaryContent = { kind: "element" as const, name: "step" };
+const disabledWithSummaryContent: DisabledCommentMetadata["content"] = [
+  // @ts-expect-error Disabled Content must keep the XML model, not MetadataContent
+  disabledSummaryContent,
+];
 
 const workflowWithMetadata: WorkflowNode = {
   kind: "workflow",
@@ -108,3 +128,5 @@ void executableChildren;
 void commentWithoutText;
 void descriptionAsStep;
 void disabledComment;
+void disabledAsComment;
+void disabledWithSummaryContent;

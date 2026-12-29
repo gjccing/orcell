@@ -6,8 +6,13 @@ import type {
 } from "./core-model.js";
 import type {
   SourceLocation,
+  XmlAttribute,
+  XmlCData,
   XmlChild,
+  XmlComment,
   XmlElement,
+  XmlProcessingInstruction,
+  XmlText,
 } from "./xml-parse.js";
 
 export const COMMENT_ELEMENT = "comment";
@@ -95,20 +100,34 @@ function collectDescription(element: XmlElement): DescriptionMetadata {
 }
 
 function collectComment(element: XmlElement): CommentMetadata {
+  const text = getAttribute(element, "text") ?? "";
+  const children = collectNestedMetadata(element.children);
+  const type = getAttribute(element, "type");
+
+  if (isDisabledComment(element)) {
+    const comment: CommentMetadata = {
+      kind: "comment",
+      text,
+      disabled: true,
+      children,
+      content: cloneXmlChildren(element.children),
+    };
+    if (type !== undefined) {
+      comment.type = type;
+    }
+    assignLocation(comment, element.location);
+    return comment;
+  }
+
   const comment: CommentMetadata = {
     kind: "comment",
-    text: getAttribute(element, "text") ?? "",
-    children: collectNestedMetadata(element.children),
+    text,
+    children,
     content: collectContent(element.children),
   };
 
-  const type = getAttribute(element, "type");
   if (type !== undefined) {
     comment.type = type;
-  }
-
-  if (isDisabledComment(element)) {
-    comment.disabled = true;
   }
 
   assignLocation(comment, element.location);
@@ -169,6 +188,47 @@ function collectContent(children: readonly XmlChild[]): MetadataContent[] {
     }
   }
   return content;
+}
+
+function cloneXmlChildren(children: readonly XmlChild[]): XmlChild[] {
+  return children.map(cloneXmlChild);
+}
+
+function cloneXmlChild(child: XmlChild): XmlChild {
+  if (child.type === "element") {
+    const element: XmlElement = {
+      type: "element",
+      name: child.name,
+      attributes: child.attributes.map((attribute) => {
+        const cloned: XmlAttribute = {
+          name: attribute.name,
+          value: attribute.value,
+        };
+        assignLocation(cloned, attribute.location);
+        return cloned;
+      }),
+      children: cloneXmlChildren(child.children),
+    };
+    assignLocation(element, child.location);
+    return element;
+  }
+
+  if (child.type === "processing-instruction") {
+    const instruction: XmlProcessingInstruction = {
+      type: "processing-instruction",
+      target: child.target,
+      value: child.value,
+    };
+    assignLocation(instruction, child.location);
+    return instruction;
+  }
+
+  const cloned: XmlText | XmlCData | XmlComment = {
+    type: child.type,
+    value: child.value,
+  };
+  assignLocation(cloned, child.location);
+  return cloned;
 }
 
 function getAttribute(element: XmlElement, name: string): string | undefined {
