@@ -51,6 +51,10 @@ const verifyDescendant = join(
   process.cwd(),
   "tests/fixtures/verify-descendant.mjs",
 );
+const verifyParentExit = join(
+  process.cwd(),
+  "tests/fixtures/verify-parent-exit.mjs",
+);
 
 function git(cwd, args) {
   return execFileSync("git", ["-C", cwd, "-c", "commit.gpgsign=false", ...args], {
@@ -132,6 +136,42 @@ async function currentEvidence(repo, logRef = "fixture-log") {
     indexTree: inspection.indexTree,
     logRefs: [logRef],
   };
+}
+
+async function persistCandidate(state, actionId, repo, committed, evidence) {
+  return writeApi.persistCommitRecords(state, actionId, {
+    evidence,
+    candidateSha: committed.candidateSha,
+    parent: committed.parent,
+    tree: committed.tree,
+  });
+}
+
+async function sealedIntent(state, actionId, kind, extras) {
+  const inspection = extras.inspection;
+  return gitApi.sealGitEvidence({
+    kind: "git_intent",
+    actionId,
+    operation: kind,
+    planId: state.planId,
+    runId: state.runId,
+    workspace: inspection.canonicalRoot,
+    branch: inspection.branch,
+    expectedHead: extras.expectedHead ?? inspection.headSha,
+    remote: "origin",
+    remoteBranch: "main",
+    expectedRemoteSha: extras.expectedRemoteSha ?? inspection.remoteSha,
+    contentFingerprint: inspection.contentFingerprint,
+    expectedTree: inspection.indexTree,
+    staged: inspection.staged,
+    unstaged: inspection.unstaged,
+    untracked: inspection.untracked,
+    files: extras.files ?? [],
+    fileHashes: extras.fileHashes ?? {},
+    candidateSha: extras.candidateSha ?? null,
+    evidenceRef: extras.evidenceRef ?? "verify-x",
+    expectedResult: extras.expectedResult ?? "committed",
+  });
 }
 
 function writeRequest(repo, lock, extras) {
@@ -741,7 +781,6 @@ test("commits, pushes and reconciles an interrupted write", async () => {
           actionId: "push-1",
           expectedHead: candidateSha,
           candidateSha,
-          verifiedCandidateSha: candidateSha,
           expectedRemoteSha: repo.baseSha,
           state,
         }),
@@ -777,21 +816,18 @@ test("commits, pushes and reconciles an interrupted write", async () => {
       );
       assert.equal(second.ok, true);
 
-      const intentEvidence = {
-        workspace: repo.canonicalRoot,
-        branch: "main",
+      const inspection = await gitApi.inspectGit(
+        { cwd: repo.root, remote: "origin", remoteBranch: "main" },
+        signal,
+      );
+      const intentEvidence = await sealedIntent(state, "push-2", "git_push", {
+        inspection,
         expectedHead: second.candidateSha,
-        remote: "origin",
-        remoteBranch: "main",
         expectedRemoteSha: candidateSha,
-        contentFingerprint: (await currentEvidence(repo)).contentFingerprint,
-        expectedTree: git(repo.root, ["rev-parse", "HEAD^{tree}"]),
-        files: [],
-        fileHashes: {},
         candidateSha: second.candidateSha,
         evidenceRef: "verify-2",
         expectedResult: "pushed",
-      };
+      });
       const logRef = join(state.stateRoot, state.planId, state.runId, "intent-push-2.json");
       await mkdir(join(state.stateRoot, state.planId, state.runId), { recursive: true });
       await writeFile(logRef, `${JSON.stringify(intentEvidence, null, 2)}\n`);
@@ -826,32 +862,19 @@ test("does not treat an unrelated commit as the pending result", async () => {
         signal,
       );
       const inspection = await gitApi.inspectGit(
-        { cwd: repo.root, remote: "origin" },
+        { cwd: repo.root, remote: "origin", remoteBranch: "main" },
         signal,
       );
       const logRef = join(state.stateRoot, state.planId, state.runId, "intent-commit-x.json");
-      await writeFile(
-        logRef,
-        `${JSON.stringify(
-          {
-            workspace: repo.canonicalRoot,
-            branch: "main",
-            expectedHead: repo.baseSha,
-            remote: "origin",
-            remoteBranch: "main",
-            expectedRemoteSha: repo.baseSha,
-            contentFingerprint: inspection.contentFingerprint,
-            expectedTree: inspection.indexTree,
-            files: ["work.txt"],
-            fileHashes: {},
-            candidateSha: null,
-            evidenceRef: "verify-x",
-            expectedResult: "committed",
-          },
-          null,
-          2,
-        )}\n`,
-      );
+      const intentEvidence = await sealedIntent(state, "commit-x", "git_commit", {
+        inspection,
+        expectedHead: repo.baseSha,
+        expectedRemoteSha: repo.baseSha,
+        files: ["work.txt"],
+        evidenceRef: "verify-x",
+        expectedResult: "committed",
+      });
+      await writeFile(logRef, `${JSON.stringify(intentEvidence, null, 2)}\n`);
       await stateApi.saveIntent({
         ...state,
         intent: { actionId: "commit-x", kind: "git_commit", logRef },
@@ -937,14 +960,24 @@ test("refuses push when the remote branch changed first", async () => {
         signal,
       );
       assert.equal(staged.ok, true);
+      const evidence = await currentEvidence(repo);
       const committed = await gitApi.commitAuthorized(
         writeRequest(repo, lock, {
           message: "candidate",
-          evidence: await currentEvidence(repo),
+          evidence,
         }),
         signal,
       );
       assert.equal(committed.ok, true);
+      const state = await initializeFixtureRun(repo);
+      const persisted = await persistCandidate(
+        state,
+        "commit-remote",
+        repo,
+        committed,
+        evidence,
+      );
+      assert.equal(persisted.ok, true);
 
       const other = await mkdtemp(join(tmpdir(), "orcell-git-other-"));
       try {
@@ -961,6 +994,8 @@ test("refuses push when the remote branch changed first", async () => {
             candidateSha: committed.candidateSha,
             verifiedCandidateSha: committed.candidateSha,
             expectedRemoteSha: repo.baseSha,
+            commitOutcomeRef: persisted.commitOutcomeRef,
+            verificationEvidenceRef: persisted.verificationEvidenceRef,
           }),
           signal,
         );
@@ -969,6 +1004,306 @@ test("refuses push when the remote branch changed first", async () => {
       } finally {
         await rm(other, { recursive: true, force: true });
       }
+    });
+  });
+});
+
+test("refuses push when caller SHAs match without persisted candidate evidence", async () => {
+  await withRepo(async (repo) => {
+    const signal = new AbortController().signal;
+    await writeFile(join(repo.root, "work.txt"), "work\n");
+    await withLock(repo, async (lock) => {
+      const staged = await gitApi.stageAuthorizedFiles(
+        writeRequest(repo, lock, { files: ["work.txt"] }),
+        signal,
+      );
+      assert.equal(staged.ok, true);
+      const committed = await gitApi.commitAuthorized(
+        writeRequest(repo, lock, {
+          message: "candidate",
+          evidence: await currentEvidence(repo),
+        }),
+        signal,
+      );
+      assert.equal(committed.ok, true);
+      const pushed = await gitApi.pushAuthorized(
+        writeRequest(repo, lock, {
+          expectedHead: committed.candidateSha,
+          candidateSha: committed.candidateSha,
+          verifiedCandidateSha: committed.candidateSha,
+          expectedRemoteSha: repo.baseSha,
+        }),
+        signal,
+      );
+      assert.equal(pushed.ok, false);
+      assert.equal(pushed.reason, "unverified_candidate");
+      assert.equal(git(repo.remote, ["rev-parse", "refs/heads/main"]), repo.baseSha);
+    });
+  });
+});
+
+test("rejects illegal action IDs and escaped intent evidence paths", async () => {
+  await withRepo(async (repo) => {
+    const signal = new AbortController().signal;
+    const state = await initializeFixtureRun(repo);
+    await writeFile(join(repo.root, "work.txt"), "work\n");
+    await withLock(repo, async (lock) => {
+      const illegal = await writeApi.runAuthorizedGitWrite(
+        writeRequest(repo, lock, {
+          kind: "git_stage",
+          actionId: "../escape",
+          files: ["work.txt"],
+          state,
+        }),
+        signal,
+      );
+      assert.equal(illegal.ok, false);
+      assert.equal(illegal.reason, "invalid_action");
+      const loaded = await stateApi.loadRun(state);
+      assert.equal(loaded.unfinishedIntent, false);
+
+      const unauthorized = await writeApi.runAuthorizedGitWrite(
+        writeRequest(repo, lock, {
+          kind: "git_stage",
+          actionId: "stage-denied",
+          files: ["work.txt"],
+          state,
+          authorization: { granted: false },
+        }),
+        signal,
+      );
+      assert.equal(unauthorized.reason, "unauthorized");
+      const afterDenied = await stateApi.loadRun(state);
+      assert.equal(afterDenied.unfinishedIntent, false);
+
+      const outside = join(repo.root, "outside-intent.json");
+      await writeFile(outside, "{}\n");
+      const alias = join(
+        state.stateRoot,
+        state.planId,
+        state.runId,
+        "intent-stage-alias.json",
+      );
+      await symlink(outside, alias);
+      await assert.rejects(
+        () => stateApi.resolveSafeRunFile(state, "intent-stage-alias.json"),
+        /escaped|symlink/,
+      );
+    });
+  });
+});
+
+test("blocks reconciliation when intent evidence is modified", async () => {
+  await withRepo(async (repo) => {
+    const signal = new AbortController().signal;
+    const state = await initializeFixtureRun(repo);
+    await writeFile(join(repo.root, "work.txt"), "work\n");
+    await withLock(repo, async (lock) => {
+      const inspection = await gitApi.inspectGit(
+        { cwd: repo.root, remote: "origin", remoteBranch: "main" },
+        signal,
+      );
+      const intentEvidence = await sealedIntent(state, "commit-tamper", "git_commit", {
+        inspection,
+        expectedHead: repo.baseSha,
+        files: ["work.txt"],
+      });
+      const logRef = join(
+        state.stateRoot,
+        state.planId,
+        state.runId,
+        "intent-commit-tamper.json",
+      );
+      await writeFile(logRef, `${JSON.stringify(intentEvidence, null, 2)}\n`);
+      await stateApi.saveIntent({
+        ...state,
+        intent: { actionId: "commit-tamper", kind: "git_commit", logRef },
+      });
+      intentEvidence.expectedHead = "0".repeat(40);
+      await writeFile(logRef, `${JSON.stringify(intentEvidence, null, 2)}\n`);
+      const reconciled = await writeApi.reconcilePendingGitWrite(
+        { cwd: repo.root, state },
+        signal,
+      );
+      assert.equal(reconciled.ok, false);
+      assert.equal(reconciled.reason, "evidence_tampered");
+      const loaded = await stateApi.loadRun(state);
+      assert.equal(loaded.unfinishedIntent, true);
+    });
+  });
+});
+
+test("keeps the lock while a parent exited and a descendant ignores SIGTERM", async () => {
+  await withRepo(async (repo) => {
+    const acquired = await lockApi.acquireWorkspaceLock({
+      cwd: repo.root,
+      planId: "plan-a",
+      runId: "run-parent",
+    });
+    assert.equal(acquired.ok, true);
+    const logDirectory = join(repo.root, ".workflow", "verify-parent-exit");
+    const running = verifyApi.runVerification(
+      {
+        cwd: repo.root,
+        logDirectory,
+        commands: [{ executable: process.execPath, args: [verifyParentExit] }],
+      },
+      new AbortController().signal,
+    );
+    let descendantPid = null;
+    const deadline = Date.now() + 2_000;
+    while (descendantPid === null && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const { readdir } = await import("node:fs/promises");
+      try {
+        const ids = await readdir(logDirectory);
+        if (ids[0] !== undefined) {
+          const text = await readFile(join(logDirectory, ids[0], "1.stdout.log"), "utf8");
+          const pid = Number(text.trim());
+          if (Number.isInteger(pid) && pid > 0) {
+            descendantPid = pid;
+          }
+        }
+      } catch {
+        // Wait until the parent writes the descendant PID.
+      }
+    }
+    assert.equal(descendantPid !== null, true);
+    const blocked = await acquired.release();
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.reason, "children_running");
+    const verified = await running;
+    assert.equal(verified.ok, false);
+    const stopDeadline = Date.now() + 4_000;
+    while (isAlive(descendantPid) && Date.now() < stopDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.equal(isAlive(descendantPid), false);
+    const released = await acquired.release();
+    assert.equal(released.ok, true);
+  });
+});
+
+test("releases a workspace lock concurrently without deleting a later run lock", async () => {
+  await withRepo(async (repo) => {
+    const acquired = await lockApi.acquireWorkspaceLock({
+      cwd: repo.root,
+      planId: "plan-a",
+      runId: "run-a",
+    });
+    assert.equal(acquired.ok, true);
+    const [first, second] = await Promise.all([
+      acquired.release(),
+      acquired.release(),
+      lockApi.releaseWorkspaceLock({
+        cwd: repo.root,
+        ownerToken: acquired.lock.ownerToken,
+      }),
+    ]);
+    assert.equal(first.ok, true);
+    assert.equal(second.ok, true);
+
+    const later = await lockApi.acquireWorkspaceLock({
+      cwd: repo.root,
+      planId: "plan-b",
+      runId: "run-b",
+    });
+    assert.equal(later.ok, true);
+    const stale = await Promise.all([
+      acquired.release(),
+      lockApi.releaseWorkspaceLock({
+        cwd: repo.root,
+        ownerToken: acquired.lock.ownerToken,
+      }),
+    ]);
+    assert.equal(stale[0].ok, true);
+    assert.equal(stale[1].reason, "not_owner");
+    const stillLater = await lockApi.readWorkspaceLock({ cwd: repo.root });
+    assert.equal(stillLater.ok, true);
+    assert.equal(stillLater.lock.ownerToken, later.lock.ownerToken);
+    await later.release();
+  });
+});
+
+test("blocks recovery when HEAD is unchanged but workspace content changed", async () => {
+  await withRepo(async (repo) => {
+    const signal = new AbortController().signal;
+    const state = await initializeFixtureRun(repo);
+    await writeFile(join(repo.root, "work.txt"), "work\n");
+    await withLock(repo, async (lock) => {
+      await gitApi.stageAuthorizedFiles(
+        writeRequest(repo, lock, { files: ["work.txt"] }),
+        signal,
+      );
+      const inspection = await gitApi.inspectGit(
+        { cwd: repo.root, remote: "origin", remoteBranch: "main" },
+        signal,
+      );
+      const intentEvidence = await sealedIntent(state, "commit-dirty", "git_commit", {
+        inspection,
+        expectedHead: repo.baseSha,
+        files: ["work.txt"],
+      });
+      const logRef = join(
+        state.stateRoot,
+        state.planId,
+        state.runId,
+        "intent-commit-dirty.json",
+      );
+      await writeFile(logRef, `${JSON.stringify(intentEvidence, null, 2)}\n`);
+      await stateApi.saveIntent({
+        ...state,
+        intent: { actionId: "commit-dirty", kind: "git_commit", logRef },
+      });
+      await writeFile(join(repo.root, "work.txt"), "changed-after-intent\n");
+      const reconciled = await writeApi.reconcilePendingGitWrite(
+        { cwd: repo.root, state },
+        signal,
+      );
+      assert.equal(reconciled.ok, false);
+      assert.equal(git(repo.root, ["rev-parse", "HEAD"]), repo.baseSha);
+      const loaded = await stateApi.loadRun(state);
+      assert.equal(loaded.unfinishedIntent, true);
+    });
+  });
+});
+
+test("recovers the candidate SHA after a recorded commit outcome", async () => {
+  await withRepo(async (repo) => {
+    const signal = new AbortController().signal;
+    const state = await initializeFixtureRun(repo);
+    await writeFile(join(repo.root, "work.txt"), "work\n");
+    await withLock(repo, async (lock) => {
+      const staged = await writeApi.runAuthorizedGitWrite(
+        writeRequest(repo, lock, {
+          kind: "git_stage",
+          actionId: "stage-recover",
+          files: ["work.txt"],
+          state,
+        }),
+        signal,
+      );
+      assert.equal(staged.ok, true);
+      const committed = await writeApi.runAuthorizedGitWrite(
+        writeRequest(repo, lock, {
+          kind: "git_commit",
+          actionId: "commit-recover",
+          message: "candidate",
+          evidence: await currentEvidence(repo, "verify-recover"),
+          state,
+        }),
+        signal,
+      );
+      assert.equal(committed.ok, true);
+      const loaded = await stateApi.loadRun(state);
+      assert.equal(loaded.state.candidateSha, committed.candidateSha);
+      const outcome = await gitApi.readGitEvidence(loaded.state.pendingAction.logRef);
+      assert.equal(outcome.ok, true);
+      assert.equal(outcome.evidence.kind, "git_commit_outcome");
+      assert.equal(outcome.evidence.candidateSha, committed.candidateSha);
+      assert.equal(outcome.evidence.parent, repo.baseSha);
+      assert.equal(typeof outcome.evidence.tree, "string");
+      assert.equal(typeof outcome.evidence.verificationEvidenceRef, "string");
     });
   });
 });

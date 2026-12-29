@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { open, readFile, unlink } from "node:fs/promises";
+import { open, readFile, rename, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { resolveWorkspaceIdentity } from "./git-workspace.mjs";
 import { throwIfAborted } from "./process.mjs";
@@ -8,20 +8,58 @@ const LOCK_NAME = "orcell-development.lock";
 const managedChildren = new Set();
 
 export function registerManagedChild(child) {
-  managedChildren.add(child);
+  const record = {
+    child,
+    pgid: typeof child?.pid === "number" ? child.pid : null,
+  };
+  managedChildren.add(record);
+  child.once?.("exit", () => {
+    void refreshManagedChild(record);
+  });
+  return record;
 }
 
 export function unregisterManagedChild(child) {
-  managedChildren.delete(child);
-}
-
-export function hasRunningManagedChildren() {
-  for (const child of managedChildren) {
-    if (child.exitCode === null && child.signalCode === null) {
-      return true;
+  for (const record of managedChildren) {
+    if (record.child === child) {
+      managedChildren.delete(record);
     }
   }
+}
+
+export async function hasRunningManagedChildren() {
+  for (const record of [...managedChildren]) {
+    const state = processGroupState(record);
+    if (state !== "stopped") {
+      return true;
+    }
+    managedChildren.delete(record);
+  }
   return false;
+}
+
+export function processGroupState(record) {
+  const child = record.child;
+  const parentRunning =
+    child.exitCode === null && child.signalCode === null;
+  if (process.platform === "win32" || record.pgid === null) {
+    if (parentRunning) {
+      return "running";
+    }
+    return "unknown";
+  }
+  try {
+    process.kill(-record.pgid, 0);
+    return "running";
+  } catch (error) {
+    if (error && typeof error === "object" && error.code === "ESRCH") {
+      return parentRunning ? "running" : "stopped";
+    }
+    if (error && typeof error === "object" && error.code === "EPERM") {
+      return "running";
+    }
+    return "unknown";
+  }
 }
 
 export async function acquireWorkspaceLock(request, signal) {
@@ -81,6 +119,7 @@ export async function acquireWorkspaceLock(request, signal) {
   }
 
   let released = false;
+  let releaseInFlight = null;
   return {
     ok: true,
     lock: record,
@@ -90,24 +129,36 @@ export async function acquireWorkspaceLock(request, signal) {
       if (released) {
         return { ok: true, alreadyReleased: true };
       }
-      if (hasRunningManagedChildren()) {
-        return { ok: false, reason: "children_running" };
+      if (releaseInFlight !== null) {
+        return releaseInFlight;
       }
-      const result = await releaseWorkspaceLock({
-        cwd: identity.canonicalRoot,
-        ownerToken,
-      });
-      if (result.ok || result.reason === "missing") {
-        released = true;
-        return { ok: true, alreadyReleased: result.reason === "missing" };
+      releaseInFlight = (async () => {
+        if (await hasRunningManagedChildren()) {
+          return { ok: false, reason: "children_running" };
+        }
+        const result = await releaseWorkspaceLock({
+          cwd: identity.canonicalRoot,
+          ownerToken,
+        });
+        if (result.ok || result.reason === "missing") {
+          released = true;
+          return { ok: true, alreadyReleased: result.reason === "missing" };
+        }
+        return result;
+      })();
+      try {
+        return await releaseInFlight;
+      } finally {
+        if (!released) {
+          releaseInFlight = null;
+        }
       }
-      return result;
     },
   };
 }
 
 export async function releaseWorkspaceLock(request) {
-  if (hasRunningManagedChildren()) {
+  if (await hasRunningManagedChildren()) {
     return { ok: false, reason: "children_running" };
   }
   const identity = await resolveWorkspaceIdentity(
@@ -122,7 +173,25 @@ export async function releaseWorkspaceLock(request) {
   if (existing.lock.ownerToken !== request.ownerToken) {
     return { ok: false, reason: "not_owner", lock: existing.lock };
   }
-  await unlink(lockPath);
+  const tombstone = `${lockPath}.${request.ownerToken}.${process.pid}.${randomBytes(8).toString("hex")}.release`;
+  try {
+    await rename(lockPath, tombstone);
+  } catch (error) {
+    if (error && typeof error === "object" && error.code === "ENOENT") {
+      return { ok: true, reason: "missing" };
+    }
+    throw error;
+  }
+  const moved = await readLockFile(tombstone);
+  if (!moved.ok || moved.lock.ownerToken !== request.ownerToken) {
+    try {
+      await rename(tombstone, lockPath);
+    } catch {
+      // Another holder may already have created a new lock.
+    }
+    return { ok: false, reason: "not_owner", lock: moved.lock };
+  }
+  await unlink(tombstone);
   return { ok: true };
 }
 
@@ -138,6 +207,12 @@ export async function readWorkspaceLock(request, signal) {
     lockPath,
     workspace: identity.canonicalRoot,
   };
+}
+
+async function refreshManagedChild(record) {
+  if (processGroupState(record) === "stopped") {
+    managedChildren.delete(record);
+  }
 }
 
 async function readLockFile(lockPath) {

@@ -6,6 +6,7 @@ import { fingerprintWorkspace, inspectGit } from "./git-workspace.mjs";
 import { OUTPUT_LIMIT_BYTES, STOP_GRACE_MS, throwIfAborted } from "./process.mjs";
 import {
   hasRunningManagedChildren,
+  processGroupState,
   registerManagedChild,
   unregisterManagedChild,
 } from "./workspace-lock.mjs";
@@ -27,7 +28,7 @@ export async function runVerification(request, signal) {
         ok: false,
         reason: "cancelled",
         results,
-        childStopped: !hasRunningManagedChildren(),
+        childStopped: !(await hasRunningManagedChildren()),
       };
     }
     throw error;
@@ -36,7 +37,7 @@ export async function runVerification(request, signal) {
 
 async function runVerificationInner(request, signal, results) {
   throwIfAborted(signal);
-  if (hasRunningManagedChildren()) {
+  if (await hasRunningManagedChildren()) {
     return {
       ok: false,
       reason: "children_running",
@@ -192,7 +193,7 @@ async function runLoggedCommand({ command, cwd, stdoutRef, stderrRef, signal }) 
     windowsHide: true,
     detached: process.platform !== "win32",
   });
-  registerManagedChild(child);
+  const managed = registerManagedChild(child);
 
   let truncated = false;
   let logIncomplete = false;
@@ -234,14 +235,14 @@ async function runLoggedCommand({ command, cwd, stdoutRef, stderrRef, signal }) 
 
   let stopping = false;
   const stopChild = () => {
-    if (stopping || child.exitCode !== null || child.signalCode !== null) {
+    if (stopping) {
       return;
     }
     stopping = true;
-    killTree(child, "SIGTERM");
+    killTree(child, managed, "SIGTERM");
     const killTimer = setTimeout(() => {
-      if (child.exitCode === null && child.signalCode === null) {
-        killTree(child, "SIGKILL");
+      if (processGroupState(managed) !== "stopped") {
+        killTree(child, managed, "SIGKILL");
       }
     }, STOP_GRACE_MS);
     killTimer.unref?.();
@@ -256,7 +257,13 @@ async function runLoggedCommand({ command, cwd, stdoutRef, stderrRef, signal }) 
   }
 
   try {
-    const outcome = await waitForChild(child, signal, STOP_GRACE_MS * 2);
+    const outcome = await waitForChild(child, managed, signal, STOP_GRACE_MS * 2);
+    if (outcome.spawnFailed) {
+      unregisterManagedChild(child);
+    } else if (processGroupState(managed) !== "stopped") {
+      stopChild();
+      await waitForProcessGroup(managed, STOP_GRACE_MS * 2);
+    }
     await Promise.allSettled([stdoutDone, stderrDone, stdoutQueue, stderrQueue]);
     try {
       await stdoutHandle.close();
@@ -265,7 +272,8 @@ async function runLoggedCommand({ command, cwd, stdoutRef, stderrRef, signal }) 
       logIncomplete = true;
     }
 
-    const childStopped = child.exitCode !== null || child.signalCode !== null;
+    const groupState = outcome.spawnFailed ? "stopped" : processGroupState(managed);
+    const childStopped = groupState === "stopped";
     if (!childStopped || outcome.timedOut) {
       return {
         exitCode: outcome.code,
@@ -279,6 +287,15 @@ async function runLoggedCommand({ command, cwd, stdoutRef, stderrRef, signal }) 
       return {
         exitCode: outcome.code,
         status: "cancelled",
+        truncated,
+        logIncomplete,
+        childStopped,
+      };
+    }
+    if (outcome.leftoverGroup) {
+      return {
+        exitCode: outcome.code,
+        status: "failed",
         truncated,
         logIncomplete,
         childStopped,
@@ -311,7 +328,7 @@ async function runLoggedCommand({ command, cwd, stdoutRef, stderrRef, signal }) 
     };
   } finally {
     signal.removeEventListener("abort", onAbort);
-    if (child.exitCode !== null || child.signalCode !== null) {
+    if (child.pid === undefined || processGroupState(managed) === "stopped") {
       unregisterManagedChild(child);
       child.stdout?.removeAllListeners();
       child.stderr?.removeAllListeners();
@@ -320,7 +337,7 @@ async function runLoggedCommand({ command, cwd, stdoutRef, stderrRef, signal }) 
   }
 }
 
-function waitForChild(child, signal, stopTimeoutMs) {
+function waitForChild(child, managed, signal, stopTimeoutMs) {
   return new Promise((resolve) => {
     let settled = false;
     let stopTimer = null;
@@ -335,14 +352,23 @@ function waitForChild(child, signal, stopTimeoutMs) {
       resolve(value);
     };
     child.once("error", () => {
-      finish({ code: null, signal: null, spawnFailed: true, timedOut: false });
+      finish({
+        code: null,
+        signal: null,
+        spawnFailed: true,
+        timedOut: false,
+        leftoverGroup: false,
+      });
     });
     child.once("close", (code, exitSignal) => {
-      finish({
-        code,
-        signal: exitSignal,
-        spawnFailed: false,
-        timedOut: false,
+      void waitForProcessGroup(managed, 250).then((stopped) => {
+        finish({
+          code,
+          signal: exitSignal,
+          spawnFailed: false,
+          timedOut: false,
+          leftoverGroup: !stopped,
+        });
       });
     });
     const armStopTimeout = () => {
@@ -350,12 +376,13 @@ function waitForChild(child, signal, stopTimeoutMs) {
         return;
       }
       stopTimer = setTimeout(() => {
-        if (child.exitCode === null && child.signalCode === null) {
+        if (processGroupState(managed) !== "stopped") {
           finish({
             code: child.exitCode,
             signal: child.signalCode,
             spawnFailed: false,
             timedOut: true,
+            leftoverGroup: true,
           });
         }
       }, stopTimeoutMs);
@@ -367,6 +394,17 @@ function waitForChild(child, signal, stopTimeoutMs) {
       signal.addEventListener("abort", armStopTimeout, { once: true });
     }
   });
+}
+
+async function waitForProcessGroup(managed, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (processGroupState(managed) === "stopped") {
+      return true;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  return processGroupState(managed) === "stopped";
 }
 
 function pump(stream, onChunk) {
@@ -385,10 +423,11 @@ function pump(stream, onChunk) {
   });
 }
 
-function killTree(child, signal) {
+function killTree(child, managed, signal) {
+  const pgid = managed?.pgid ?? child.pid;
   try {
-    if (process.platform !== "win32" && child.pid) {
-      process.kill(-child.pid, signal);
+    if (process.platform !== "win32" && pgid) {
+      process.kill(-pgid, signal);
       return;
     }
   } catch {
