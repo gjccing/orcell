@@ -405,6 +405,9 @@ export async function saveOutcome(request) {
     (outcome.kind !== undefined &&
       outcome.kind !== current.state.pendingAction.kind) ||
     !isNonblank(outcome.result) ||
+    (outcome.hash !== undefined &&
+      outcome.hash !== null &&
+      !PLAN_HASH_PATTERN.test(outcome.hash)) ||
     (outcome.candidateSha !== undefined &&
       outcome.candidateSha !== null &&
       !SHA_PATTERN.test(outcome.candidateSha))
@@ -416,6 +419,7 @@ export async function saveOutcome(request) {
   const recordedOutcome = {
     result: outcome.result,
     recordedAt: timestamp,
+    ...(typeof outcome.hash === "string" ? { hash: outcome.hash } : {}),
   };
   const pendingAction = {
     ...current.state.pendingAction,
@@ -790,7 +794,8 @@ function outcomesEqual(left, right) {
     left !== null &&
     right !== null &&
     left.result === right.result &&
-    left.recordedAt === right.recordedAt
+    left.recordedAt === right.recordedAt &&
+    left.hash === right.hash
   );
 }
 
@@ -1079,13 +1084,20 @@ function isOptionalAction(value) {
 }
 
 function isOutcomeMetadata(value) {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return false;
+  }
+  const keys = Object.keys(value);
+  const allowed =
+    hasExactKeys(value, ["result", "recordedAt"]) ||
+    hasExactKeys(value, ["result", "recordedAt", "hash"]);
   return (
-    value !== null &&
-    typeof value === "object" &&
-    !Array.isArray(value) &&
-    hasExactKeys(value, ["result", "recordedAt"]) &&
+    allowed &&
+    keys.length > 0 &&
     isNonblank(value.result) &&
-    isUtcInstant(value.recordedAt)
+    isUtcInstant(value.recordedAt) &&
+    (value.hash === undefined ||
+      (typeof value.hash === "string" && PLAN_HASH_PATTERN.test(value.hash)))
   );
 }
 

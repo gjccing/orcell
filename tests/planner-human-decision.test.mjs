@@ -760,6 +760,11 @@ test("rejects illegal or inconsistent invocation budgets", async () => {
         { limit: 2, remaining: 3, maxAttempts: 2 },
         { limit: 2, remaining: 2, maxAttempts: 1.5 },
         { limit: 2, remaining: 1, maxAttempts: 2 },
+        {
+          limit: Number.MAX_SAFE_INTEGER + 1,
+          remaining: Number.MAX_SAFE_INTEGER + 1,
+          maxAttempts: 2,
+        },
       ]) {
         const rejected = await runWorkflow(
           artifact.entryPath,
@@ -936,6 +941,89 @@ test("reuses ask-human validation and does not accept a mismatched answer record
       const blocked = await runWorkflow(artifact.entryPath, flowInput(repo));
       assert.equal(blocked.ok, false);
       assert.equal(blocked.reason, "identity_mismatch");
+      assert.equal(await launchCount(fixtureDirectory), 1);
+    });
+  });
+});
+
+test("binds audit path, hash and action id to the outcome checkpoint", async () => {
+  await withRepo(async (repo) => {
+    await withPlannerRuntime(async ({ artifact }) => {
+      const first = await runWorkflow(artifact.entryPath, flowInput(repo));
+      assert.equal(first.ok, true);
+      const loaded = await stateApi.loadRun({
+        stateRoot: repo.stateRoot,
+        planId: "fixture-plan",
+        runId: repo.runId,
+      });
+      const saved = JSON.parse(
+        await readFile(
+          join(repo.stateRoot, "fixture-plan", repo.runId, "planner-result.json"),
+          "utf8",
+        ),
+      );
+      assert.equal(loaded.state.pendingAction.actionId, saved.actionId);
+      assert.equal(loaded.state.pendingAction.logRef, saved.auditPath);
+      assert.equal(loaded.state.pendingAction.outcome.hash, saved.auditHash);
+    });
+  });
+});
+
+test("recovery verifies audit with the outcome checkpoint hash", async () => {
+  await withRepo(async (repo) => {
+    await withPlannerRuntime(async ({ artifact, fixtureDirectory }) => {
+      const first = await runWorkflow(artifact.entryPath, flowInput(repo));
+      assert.equal(first.ok, true);
+      const runDirectory = join(repo.stateRoot, "fixture-plan", repo.runId);
+      await unlink(join(runDirectory, "planner-result.json"));
+      const loaded = await stateApi.loadRun({
+        stateRoot: repo.stateRoot,
+        planId: "fixture-plan",
+        runId: repo.runId,
+      });
+      const auditPath = loaded.state.pendingAction.logRef;
+      const audit = JSON.parse(await readFile(auditPath, "utf8"));
+      audit.structuredOutput = {
+        ...audit.structuredOutput,
+        prompt: "Tampered recovered prompt.",
+      };
+      await writeFile(auditPath, `${JSON.stringify(audit, null, 2)}\n`);
+      const blocked = await runWorkflow(artifact.entryPath, flowInput(repo));
+      assert.equal(blocked.ok, false);
+      assert.equal(await launchCount(fixtureDirectory), 1);
+      await assert.rejects(
+        readFile(join(runDirectory, "planner-result.json")),
+        (error) => error && error.code === "ENOENT",
+      );
+    });
+  });
+});
+
+test("rejects a pending decision that does not match the planner result", async () => {
+  await withRepo(async (repo) => {
+    await withPlannerRuntime(async ({ artifact, fixtureDirectory }) => {
+      process.env.ORCELL_CODEX_FIXTURE_MODE = "planner-decision";
+      askHuman.setAskHumanIoForTest({
+        stdin: new PassThrough(),
+        stderr: new PassThrough(),
+        interactive: false,
+      });
+      const pending = await runWorkflow(artifact.entryPath, flowInput(repo));
+      assert.equal(pending.ok, false);
+      const resultPath = join(
+        repo.stateRoot,
+        "fixture-plan",
+        repo.runId,
+        "planner-result.json",
+      );
+      const saved = JSON.parse(await readFile(resultPath, "utf8"));
+      await writeFile(
+        resultPath,
+        `${JSON.stringify({ ...saved, decisionId: "decision-2" }, null, 2)}\n`,
+      );
+      const blocked = await runWorkflow(artifact.entryPath, flowInput(repo));
+      assert.equal(blocked.ok, false);
+      assert.equal(blocked.reason, "decision_mismatch");
       assert.equal(await launchCount(fixtureDirectory), 1);
     });
   });

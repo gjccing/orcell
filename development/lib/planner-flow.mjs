@@ -151,6 +151,7 @@ async function runHeldPlannerFlow(request, signal) {
   }
 
   const restored = await restorePlannerResult(request, loaded.state, phase);
+
   if (!restored.ok) {
     return restored;
   }
@@ -374,8 +375,11 @@ async function invokePlanner(request, phase, signal, answer, retry = false) {
     request,
     phase,
     interpreted.output,
-    actionId,
-    adapterResult.auditRef,
+    completed.state.pendingAction.actionId,
+    {
+      path: completed.state.pendingAction.logRef,
+      hash: completed.state.pendingAction.outcome.hash,
+    },
   );
   if (!persisted.ok) {
     return persisted;
@@ -504,6 +508,13 @@ async function restorePlannerResult(request, state, phase) {
     saved.result.planHash === request.plan.hash &&
     saved.result.phase === phase.phaseId
   ) {
+    if (
+      state.pendingDecision !== null &&
+      saved.result.status === "decision_request" &&
+      saved.result.decisionId !== state.pendingDecision.decisionId
+    ) {
+      return { ok: false, reason: "decision_mismatch", state };
+    }
     const bound = await bindSavedResult(request, saved.result, pending, phase);
     if (!bound.ok) {
       return bound;
@@ -518,13 +529,15 @@ async function restorePlannerResult(request, state, phase) {
 }
 
 async function recoverResultFromAudit(request, pending, phase) {
-  if (typeof pending.logRef !== "string") {
-    return { ok: false, reason: "blocked", detail: "audit_required" };
+  const checkpoint = outcomeCheckpoint(pending);
+  if (!checkpoint.ok) {
+    return checkpoint;
   }
   const auditDirectory = await runAuditDirectory(request.state);
   const verified = await verifyAuditReference({
-    path: pending.logRef,
-    invocationId: pending.actionId,
+    path: checkpoint.path,
+    hash: checkpoint.hash,
+    invocationId: checkpoint.actionId,
     directory: auditDirectory,
   });
   if (!verified.ok) {
@@ -548,8 +561,8 @@ async function recoverResultFromAudit(request, pending, phase) {
     request,
     phase,
     interpreted.output,
-    pending.actionId,
-    { path: verified.path, hash: verified.hash },
+    checkpoint.actionId,
+    { path: checkpoint.path, hash: checkpoint.hash },
   );
   if (!persisted.ok) {
     return persisted;
@@ -559,18 +572,23 @@ async function recoverResultFromAudit(request, pending, phase) {
 }
 
 async function bindSavedResult(request, result, pending, phase) {
+  const checkpoint = outcomeCheckpoint(pending);
+  if (!checkpoint.ok) {
+    return checkpoint;
+  }
   if (
     typeof result.auditPath !== "string" ||
     typeof result.auditHash !== "string" ||
-    result.actionId !== pending.actionId ||
-    result.auditPath !== pending.logRef
+    result.actionId !== checkpoint.actionId ||
+    result.auditPath !== checkpoint.path ||
+    result.auditHash !== checkpoint.hash
   ) {
     return { ok: false, reason: "blocked", detail: "result_unbound" };
   }
   const verified = await verifyAuditReference({
-    path: pending.logRef,
-    hash: result.auditHash,
-    invocationId: pending.actionId,
+    path: checkpoint.path,
+    hash: checkpoint.hash,
+    invocationId: checkpoint.actionId,
     directory: await runAuditDirectory(request.state),
   });
   if (!verified.ok) {
@@ -658,12 +676,14 @@ async function recoverFailedInvocation(request, state, signal, failure) {
 
 async function failureFromAudit(request, state) {
   const pending = state.pendingAction;
-  if (typeof pending?.logRef !== "string") {
+  const checkpoint = outcomeCheckpoint(pending);
+  if (!checkpoint.ok) {
     return { kind: "unknown_failure", retryAt: null };
   }
   const verified = await verifyAuditReference({
-    path: pending.logRef,
-    invocationId: pending.actionId,
+    path: checkpoint.path,
+    hash: checkpoint.hash,
+    invocationId: checkpoint.actionId,
     directory: await runAuditDirectory(request.state),
   });
   if (verified.ok && verified.record.failure !== null) {
@@ -980,26 +1000,20 @@ async function ensureAuthorizedBudget(stateRef, state, requested) {
 
 async function ensurePendingDecision(request, state, result, phase) {
   if (state.pendingDecision !== null) {
-    return { ok: true, state };
+    const matched = await matchPendingDecision(request, state, result, phase);
+    return matched.ok ? { ok: true, state } : matched;
   }
   if (result === null || result.status !== "decision_request") {
     return { ok: true, state };
   }
-  if (typeof result.decisionId !== "string" || !isSafeIdentifier(result.decisionId)) {
-    return { ok: false, reason: "invalid_planner_result", state };
-  }
-  const loadedRequest = await loadDecisionRequest(request.state, {
-    decisionId: result.decisionId,
-  });
-  if (!loadedRequest.ok) {
-    return loadedRequest;
-  }
-  if (
-    loadedRequest.record.planHash !== request.plan.hash ||
-    loadedRequest.record.phase !== phase.phaseId ||
-    loadedRequest.record.actionId !== result.actionId
-  ) {
-    return { ok: false, reason: "decision_mismatch", state };
+  const matched = await matchPendingDecision(
+    request,
+    { ...state, pendingDecision: { decisionId: result.decisionId } },
+    result,
+    phase,
+  );
+  if (!matched.ok) {
+    return matched;
   }
   const requestFile = await resolveSafeRunFile(
     request.state,
@@ -1017,6 +1031,50 @@ async function ensurePendingDecision(request, state, result, phase) {
     },
   });
   return updated.ok ? { ok: true, state: updated.state } : updated;
+}
+
+async function matchPendingDecision(request, state, result, phase) {
+  const pending = state.pendingDecision;
+  if (
+    result === null ||
+    result.status !== "decision_request" ||
+    result.decisionId !== pending.decisionId ||
+    result.phase !== phase.phaseId ||
+    result.planHash !== request.plan.hash ||
+    result.actionId !== state.pendingAction?.actionId
+  ) {
+    return { ok: false, reason: "decision_mismatch", state };
+  }
+  const loadedRequest = await loadDecisionRequest(request.state, pending);
+  if (!loadedRequest.ok) {
+    return loadedRequest;
+  }
+  if (
+    loadedRequest.record.planHash !== request.plan.hash ||
+    loadedRequest.record.phase !== phase.phaseId ||
+    loadedRequest.record.actionId !== result.actionId ||
+    loadedRequest.record.decisionId !== result.decisionId
+  ) {
+    return { ok: false, reason: "decision_mismatch", state };
+  }
+  return { ok: true };
+}
+
+function outcomeCheckpoint(pending) {
+  if (
+    pending === null ||
+    typeof pending.actionId !== "string" ||
+    typeof pending.logRef !== "string" ||
+    typeof pending.outcome?.hash !== "string"
+  ) {
+    return { ok: false, reason: "blocked", detail: "audit_required" };
+  }
+  return {
+    ok: true,
+    actionId: pending.actionId,
+    path: pending.logRef,
+    hash: pending.outcome.hash,
+  };
 }
 
 async function decisionIdForAction(state, actionId) {
@@ -1104,11 +1162,11 @@ function consistentBudget(budget) {
 }
 
 function isPositiveInteger(value) {
-  return Number.isInteger(value) && value >= 1;
+  return Number.isSafeInteger(value) && value >= 1;
 }
 
 function isNonNegativeInteger(value) {
-  return Number.isInteger(value) && value >= 0;
+  return Number.isSafeInteger(value) && value >= 0;
 }
 
 async function holdLock(request, planId, inspection, signal) {

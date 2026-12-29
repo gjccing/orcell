@@ -362,6 +362,7 @@ export async function completeInvocation(request, signal) {
       kind: pending.kind,
       result: request.result,
       logRef: request.auditRef?.path ?? pending.logRef,
+      hash: verified.hash,
       sessionId,
       agent: request.provider,
       budget: nextBudget,
