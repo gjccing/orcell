@@ -34,11 +34,10 @@ import {
   updateRun,
 } from "./run-state.mjs";
 import { acquireWorkspaceLock, readWorkspaceLock } from "./workspace-lock.mjs";
-import { currentClock, decideRecovery, waitForRecovery } from "./recovery.mjs";
+import { currentClock, waitForRecovery } from "./recovery.mjs";
 import { runVerification } from "./verify.mjs";
 
 const PROVIDERS = new Set(["cursor", "codex"]);
-const ROLES = new Set(["planner", "implementer", "reviewer"]);
 const GIT_KINDS = new Set(["git_stage", "git_commit", "git_push"]);
 const SUMMARY_LINE_LIMIT = 40;
 const SUMMARY_BYTE_LIMIT = 8_192;
@@ -302,10 +301,8 @@ async function admitOperation(request, state) {
 
 async function executeImplement(request, state, signal) {
   const reused = await restoreAgentOperation(request, state, signal, {
-    fileName: "implement-result.json",
     actionPrefix: "implement",
     kind: "implement",
-    role: "implementer",
     reuseOnChange: "block",
   });
   if (reused !== null) {
@@ -315,29 +312,21 @@ async function executeImplement(request, state, signal) {
     return { ok: false, reason: "invalid_prompt", state };
   }
   return invokeImplementer(request, state, signal, {
-    role: "implementer",
     stage: "implement",
     prompt: request.prompt,
-    resultFile: "implement-result.json",
     actionPrefix: "implement",
     kind: "implement",
   });
 }
 
 async function executeFix(request, state, signal) {
-  const reused = await restoreAgentOperation(request, state, signal, {
-    fileName: "fix-result.json",
-    actionPrefix: "fix",
-    kind: "fix",
-    role: "implementer",
-    reuseOnChange: "rerun",
-  });
-  if (reused !== null) {
-    return reused;
-  }
   const source = await resolveFixSource(request, state);
   if (!source.ok) {
     return source;
+  }
+  const reused = await restoreFixOperation(request, state, signal, source);
+  if (reused !== null) {
+    return reused;
   }
   const prompt = buildFixPrompt({
     phase: state.currentPhase,
@@ -350,10 +339,8 @@ async function executeFix(request, state, signal) {
     fixPrompt: source.fixPrompt,
   });
   return invokeImplementer(request, state, signal, {
-    role: "implementer",
     stage: "fix",
     prompt,
-    resultFile: "fix-result.json",
     actionPrefix: "fix",
     kind: "fix",
   });
@@ -420,7 +407,6 @@ async function executeVerify(request, state, signal) {
     throw error;
   }
 
-  const after = await inspectGit({ cwd: request.cwd }, signal);
   const summary = verified.ok
     ? null
     : await summarizeVerificationFailure(verified.results);
@@ -479,25 +465,6 @@ async function executeVerify(request, state, signal) {
       return marked;
     }
   }
-  const saved = await saveOperationResult(request.state, "verify-result.json", {
-    actionId,
-    phase: staged.state.currentPhase,
-    kind: "verify",
-    outcome: verified.ok ? "completed" : "failed",
-    evidenceHash: written.hash,
-    ok: verified.ok === true,
-    reason: verified.ok ? null : verified.reason,
-    summary,
-    evidence: verified.evidence ?? null,
-    commands: normalizeCommands(request.commands),
-    hash: written.hash,
-    path: written.path,
-    headSha: request.inspection.headSha,
-    fingerprint: after.contentFingerprint,
-  });
-  if (!saved.ok) {
-    return saved;
-  }
   const latest = await loadRun(request.state);
   if (!verified.ok) {
     return {
@@ -522,13 +489,13 @@ async function executeReview(request, state, signal) {
   if (!confirmed.ok) {
     return confirmed;
   }
-  const reused = await restoreReviewOperation(request, state, signal, confirmed);
-  if (reused !== null) {
-    return reused;
-  }
   const evidence = await requireSuccessfulVerification(request, state, confirmed, signal);
   if (!evidence.ok) {
     return evidence;
+  }
+  const reused = await restoreReviewOperation(request, state, signal, confirmed);
+  if (reused !== null) {
+    return reused;
   }
   const before = await assertReviewIdentity(request, confirmed, signal);
   if (!before.ok) {
@@ -599,48 +566,6 @@ async function executeReview(request, state, signal) {
   }
 
   const verdict = invoked.output.verdict;
-  const written = await persistNamedEvidence(request.state, `review-${invoked.actionId}.json`, {
-    kind: "review_outcome",
-    actionId: invoked.actionId,
-    phase: state.currentPhase,
-    operation: "review",
-    verdict,
-    findings: invoked.output.findings,
-    fixPrompt: invoked.output.fixPrompt,
-    reason: invoked.output.reason,
-    baseSha: confirmed.baseSha,
-    candidateSha: confirmed.candidateSha,
-    verificationHash: evidence.hash,
-    auditPath: invoked.auditRef.path,
-    auditHash: invoked.auditRef.hash,
-    headSha: after.headSha,
-    fingerprint: after.contentFingerprint,
-  });
-  if (!written.ok) {
-    return written;
-  }
-  const saved = await saveOperationResult(request.state, "review-result.json", {
-    actionId: invoked.actionId,
-    phase: state.currentPhase,
-    kind: "review",
-    outcome: "completed",
-    evidenceHash: written.hash,
-    ok: true,
-    verdict,
-    findings: invoked.output.findings,
-    fixPrompt: invoked.output.fixPrompt,
-    reason: invoked.output.reason,
-    baseSha: confirmed.baseSha,
-    candidateSha: confirmed.candidateSha,
-    auditPath: invoked.auditRef.path,
-    auditHash: invoked.auditRef.hash,
-    path: written.path,
-    headSha: after.headSha,
-    fingerprint: after.contentFingerprint,
-  });
-  if (!saved.ok) {
-    return saved;
-  }
   const updated = await updateRun({
     ...request.state,
     patch: {
@@ -700,11 +625,13 @@ async function reuseGitOperation(request, state, existing, signal) {
   if (existing.kind !== request.kind) {
     return { ok: false, reason: "action_mismatch", state };
   }
+  const historical = await historicalGitOutcome(existing);
   if (existing.outcome?.result !== "completed") {
     return {
       ok: false,
       reason: existing.outcome?.result ?? "failed",
       reused: true,
+      candidateSha: historical.candidateSha,
       state,
     };
   }
@@ -722,34 +649,23 @@ async function reuseGitOperation(request, state, existing, signal) {
   if (!authorized.ok) {
     return { ...authorized, state };
   }
-  const inspection = await inspectGit(
-    {
-      cwd: request.cwd,
-      remote: request.remote,
-      remoteBranch: request.remoteBranch,
-    },
-    signal,
-  );
-  if (
-    (request.kind === "git_commit" || request.kind === "git_push") &&
-    typeof state.candidateSha === "string" &&
-    inspection.headSha !== state.candidateSha
-  ) {
-    return { ok: false, reason: "candidate_mismatch", state };
-  }
-  if (
-    typeof request.candidateSha === "string" &&
-    typeof state.candidateSha === "string" &&
-    request.candidateSha !== state.candidateSha
-  ) {
-    return { ok: false, reason: "candidate_mismatch", state };
-  }
   return {
     ok: true,
     reused: true,
-    candidateSha: state.candidateSha,
+    candidateSha: historical.candidateSha,
     state,
   };
+}
+
+async function historicalGitOutcome(existing) {
+  if (typeof existing.logRef !== "string") {
+    return { candidateSha: null };
+  }
+  const sealed = await readGitEvidence(existing.logRef);
+  if (sealed.ok && typeof sealed.evidence.candidateSha === "string") {
+    return { candidateSha: sealed.evidence.candidateSha };
+  }
+  return { candidateSha: null };
 }
 
 async function invokeImplementer(request, state, signal, invocation) {
@@ -807,11 +723,6 @@ async function invokeImplementer(request, state, signal, invocation) {
       actionId: invoked.actionId,
       phase: state.currentPhase,
       operation: invocation.kind,
-      status: invoked.output.status,
-      summary: invoked.output.summary,
-      sessionId: invoked.sessionId,
-      provider: request.provider,
-      model: invoked.model ?? request.model ?? null,
       auditPath: invoked.auditRef.path,
       auditHash: invoked.auditRef.hash,
       headSha: after.headSha,
@@ -820,28 +731,6 @@ async function invokeImplementer(request, state, signal, invocation) {
   );
   if (!written.ok) {
     return written;
-  }
-  const saved = await saveOperationResult(request.state, invocation.resultFile, {
-    actionId: invoked.actionId,
-    phase: state.currentPhase,
-    kind: invocation.kind,
-    outcome: "completed",
-    evidenceHash: invoked.auditRef.hash,
-    ok: true,
-    status: invoked.output.status,
-    summary: invoked.output.summary,
-    sessionId: invoked.sessionId,
-    provider: request.provider,
-    model: invoked.model ?? request.model ?? null,
-    auditPath: invoked.auditRef.path,
-    auditHash: invoked.auditRef.hash,
-    path: written.path,
-    operationHash: written.hash,
-    headSha: after.headSha,
-    fingerprint: after.contentFingerprint,
-  });
-  if (!saved.ok) {
-    return saved;
   }
   const updated = await updateRun({
     ...request.state,
@@ -951,7 +840,7 @@ async function invokeRole(request, state, signal, invocation) {
         output: verified.record.structuredOutput ?? adapterResult.output,
         text: adapterResult.text,
         sessionId: verified.record.sessionId ?? adapterResult.sessionId,
-        failure: adapterResult.failure,
+        failure: verified.record.failure ?? adapterResult.failure,
       })
     : {
         ok: false,
@@ -967,15 +856,18 @@ async function invokeRole(request, state, signal, invocation) {
       actionId,
       kind: "agent_invocation",
       provider: request.provider,
-      sessionId: adapterResult.sessionId ?? bound.sessionId,
+      sessionId: verified.ok
+        ? verified.record.sessionId ?? adapterResult.sessionId ?? bound.sessionId
+        : adapterResult.sessionId ?? bound.sessionId,
       result: interpreted.ok ? "completed" : "failed",
       status: interpreted.ok ? "running" : "blocked",
       failureReason: interpreted.ok
         ? null
-        : interpreted.failure?.detail ??
+        : verified.record?.failure?.kind ??
+          interpreted.failure?.detail ??
           adapterResult.failure?.kind ??
           "invalid_structured_output",
-      resumeAt: null,
+      resumeAt: verified.ok ? verified.record.failure?.retryAt ?? null : null,
       auditRef: adapterResult.auditRef,
       auditDirectory,
       usage: verified.ok ? verified.record.usage : emptyUsage(),
@@ -986,29 +878,27 @@ async function invokeRole(request, state, signal, invocation) {
     return completed;
   }
 
-  if (!adapterResult.ok) {
-    const recovered = await recoverFailedInvocation(
-      request,
-      completed.state,
-      signal,
-      adapterResult.failure,
-    );
-    if (recovered.ok && recovered.retry === true) {
-      return invokeRole(request, recovered.state ?? completed.state, signal, invocation);
+  if (!adapterResult.ok || !interpreted.ok) {
+    const failure = await failureFromAudit(request, completed.state);
+    if (!adapterResult.ok) {
+      const recovered = await recoverFailedInvocation(
+        request,
+        completed.state,
+        signal,
+        failure,
+      );
+      if (recovered.ok && recovered.retry === true) {
+        return invokeRole(request, recovered.state ?? completed.state, signal, invocation);
+      }
+      return recovered.ok === false
+        ? recovered
+        : {
+            ok: false,
+            reason: failure.detail ?? failure.kind ?? "unknown_failure",
+            failure,
+            state: recovered.state ?? completed.state,
+          };
     }
-    return recovered.ok === false
-      ? recovered
-      : {
-          ok: false,
-          reason:
-            adapterResult.failure?.detail ??
-            adapterResult.failure?.kind ??
-            "unknown_failure",
-          failure: adapterResult.failure,
-          state: recovered.state ?? completed.state,
-        };
-  }
-  if (!interpreted.ok) {
     return {
       ok: false,
       reason: interpreted.failure?.detail ?? "invalid_structured_output",
@@ -1016,23 +906,10 @@ async function invokeRole(request, state, signal, invocation) {
     };
   }
 
-  const sessionId = verified.record.sessionId ?? adapterResult.sessionId ?? bound.sessionId ?? null;
-  const stored = await saveRoleSession(request.state, invocation.role, {
-    role: invocation.role,
-    provider: request.provider,
-    model: verified.record.model ?? model ?? null,
-    sessionId,
-    actionId,
-    auditHash: verified.hash,
-    outcome: "completed",
-  });
-  if (!stored.ok) {
-    return stored;
-  }
   return {
     ok: true,
     output: interpreted.output,
-    sessionId,
+    sessionId: verified.record.sessionId ?? null,
     model: verified.record.model ?? model ?? null,
     actionId,
     auditRef: adapterResult.auditRef,
@@ -1057,111 +934,77 @@ async function assertRecoveryPolicy(request, state, signal) {
   if (budget.maxAttempts !== null && state.attempts >= budget.maxAttempts) {
     return { ok: false, reason: "retry_limit", state };
   }
-  if (lastAgentInvocationFailed(state)) {
-    const failure = failureFromState(state);
-    if (request.retry !== true && request.recovery !== true) {
-      return {
-        ok: false,
-        reason: state.failureReason ?? failure.kind ?? "unknown_failure",
-        failure,
-        state,
-      };
-    }
-    const decision = decideRecovery({
-      failure,
-      attempt: Math.max(0, state.attempts - 1),
-      maxAttempts: budget.maxAttempts ?? 0,
-      safeToRetry: failure.kind !== "unknown_failure",
-      previousInvocationComplete: true,
-      budgetExhausted: budget.limit !== null && (budget.remaining ?? 0) <= 0,
-      unfinishedIntent: false,
-      now: clock.now(),
-    });
-    if (decision.action === "blocked" || decision.action === "pause") {
-      return {
-        ok: false,
-        reason: decision.reason ?? "blocked",
-        action: decision.action,
-        resumeAt: decision.resumeAt,
-        state,
-      };
-    }
-    const rechecked = await recheckRestart(
-      {
-        cwd: request.cwd,
-        remote: request.remote,
-        remoteBranch: request.remoteBranch,
-        lockOwnerToken: request.lockOwnerToken,
-        state: request.state,
-        clock,
-      },
-      signal,
-    );
-    if (!rechecked.ok) {
-      return {
-        ...rechecked,
-        reason:
-          rechecked.reason === "blocked"
-            ? rechecked.detail ?? "blocked"
-            : rechecked.reason,
-      };
-    }
+  if (!lastAgentInvocationFailed(state)) {
+    return { ok: true, state };
   }
-  return { ok: true, state };
+  const failure = await failureFromAudit(request, state);
+  if (
+    typeof failure.retryAt === "string" &&
+    Date.parse(failure.retryAt) > clock.now()
+  ) {
+    return {
+      ok: false,
+      reason: "resume_wait",
+      resumeAt: failure.retryAt,
+      state,
+    };
+  }
+  if (request.retry !== true && request.recovery !== true) {
+    return {
+      ok: false,
+      reason: failure.detail ?? failure.kind ?? "unknown_failure",
+      failure,
+      state,
+    };
+  }
+  const recovered = await recoverFailedInvocation(request, state, signal, failure);
+  if (recovered.ok && recovered.retry === true) {
+    return { ok: true, state: recovered.state ?? state };
+  }
+  return recovered.ok === false
+    ? recovered
+    : { ok: false, reason: failure.kind ?? "unknown_failure", failure, state };
 }
 
 async function bindRoleSession(request, state, role) {
-  const sessions = await loadRoleSessions(request.state);
-  if (!sessions.ok) {
-    return sessions;
+  const confirmed = await confirmedRoleSession(request, state, role);
+  if (!confirmed.ok) {
+    return confirmed;
   }
-  const recorded = sessions.roles[role] ?? null;
-  if (recorded !== null && !confirmedSessionRecord(recorded, role)) {
-    return { ok: false, reason: "session_unconfirmed", state };
-  }
-  for (const other of ROLES) {
-    if (other === role) {
-      continue;
-    }
-    const foreign = sessions.roles[other];
-    if (
-      foreign?.sessionId &&
-      ((request.sessionId !== undefined && request.sessionId === foreign.sessionId) ||
-        (recorded?.sessionId && recorded.sessionId === foreign.sessionId))
-    ) {
-      return { ok: false, reason: "session_mismatch", state };
-    }
-  }
-  if (recorded !== null) {
-    if (recorded.provider !== request.provider) {
+  if (confirmed.session !== null) {
+    if (confirmed.session.provider !== request.provider) {
       return { ok: false, reason: "provider_mismatch", state };
     }
     if (
-      recorded.model !== null &&
+      confirmed.session.model !== null &&
       request.model !== undefined &&
-      recorded.model !== request.model
+      confirmed.session.model !== request.model
     ) {
       return { ok: false, reason: "model_mismatch", state };
     }
     if (
       request.sessionId !== undefined &&
-      recorded.sessionId !== null &&
-      request.sessionId !== recorded.sessionId
+      confirmed.session.sessionId !== null &&
+      request.sessionId !== confirmed.session.sessionId
     ) {
       return { ok: false, reason: "session_mismatch", state };
     }
   } else if (request.sessionId !== undefined) {
+    const foreign = await foreignRoleSession(request, state, role, request.sessionId);
+    if (foreign) {
+      return { ok: false, reason: "session_mismatch", state };
+    }
     return { ok: false, reason: "session_unconfirmed", state };
   }
 
-  const sessionId = recorded?.sessionId ?? undefined;
-  const model = recorded?.model ?? request.model ?? null;
+  const sessionId = confirmed.session?.sessionId ?? undefined;
+  const model = confirmed.session?.model ?? request.model ?? null;
   if (sessionId !== undefined && sessionId !== null) {
     const resume = verifyResumeIdentity({
       provider: request.provider,
-      sessionProvider: recorded.provider,
+      sessionProvider: confirmed.session.provider,
       sessionId,
-      confirmedSessionId: recorded.sessionId,
+      confirmedSessionId: confirmed.session.sessionId,
       workspace: state.workspace,
       sessionWorkspace: state.workspace,
     });
@@ -1188,18 +1031,58 @@ async function bindRoleSession(request, state, role) {
   };
 }
 
-function confirmedSessionRecord(record, role) {
-  return (
-    record !== null &&
-    typeof record === "object" &&
-    record.role === role &&
-    PROVIDERS.has(record.provider) &&
-    (record.model === null || typeof record.model === "string") &&
-    (record.sessionId === null || typeof record.sessionId === "string") &&
-    typeof record.actionId === "string" &&
-    typeof record.auditHash === "string" &&
-    record.outcome === "completed"
-  );
+async function confirmedRoleSession(request, state, role) {
+  for (let index = state.history.length - 1; index >= 0; index -= 1) {
+    const event = state.history[index];
+    if (
+      event.event !== "outcome" ||
+      event.kind !== "agent_invocation" ||
+      event.outcome?.result !== "completed"
+    ) {
+      continue;
+    }
+    const audit = await verifyCompletedAudit(request, event);
+    if (!audit.ok) {
+      continue;
+    }
+    if (audit.record.structuredOutput?.role !== role) {
+      continue;
+    }
+    return {
+      ok: true,
+      session: {
+        role,
+        provider: audit.record.provider,
+        model: audit.record.model ?? null,
+        sessionId: audit.record.sessionId ?? null,
+        actionId: event.actionId,
+        auditHash: event.outcome.hash,
+        outcome: "completed",
+      },
+    };
+  }
+  return { ok: true, session: null };
+}
+
+async function foreignRoleSession(request, state, role, sessionId) {
+  for (const event of state.history) {
+    if (
+      event.event !== "outcome" ||
+      event.kind !== "agent_invocation" ||
+      event.outcome?.result !== "completed"
+    ) {
+      continue;
+    }
+    const audit = await verifyCompletedAudit(request, event);
+    if (
+      audit.ok &&
+      audit.record.sessionId === sessionId &&
+      audit.record.structuredOutput?.role !== role
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 async function restoreAgentOperation(request, state, signal, spec) {
@@ -1207,7 +1090,7 @@ async function restoreAgentOperation(request, state, signal, spec) {
   if (completed === null) {
     return null;
   }
-  const restored = await bindOrRecoverAgentResult(request, state, completed, spec);
+  const restored = await restoreAgentResult(request, state, completed, spec);
   if (!restored.ok) {
     return restored;
   }
@@ -1244,16 +1127,24 @@ async function restoreAgentOperation(request, state, signal, spec) {
   };
 }
 
+async function restoreFixOperation(request, state, signal, source) {
+  const completed = lastOutcomeForPrefix(state, "fix", "completed");
+  if (completed === null || completed.at < source.failedAt) {
+    return null;
+  }
+  return restoreAgentOperation(request, state, signal, {
+    actionPrefix: "fix",
+    kind: "fix",
+    reuseOnChange: "rerun",
+  });
+}
+
 async function restoreReviewOperation(request, state, signal, confirmed) {
   const completed = lastOutcomeForPrefix(state, "review", "completed");
   if (completed === null) {
     return null;
   }
-  const prior = await loadNamedEvidence(request.state, `review-${completed.actionId}.json`);
-  if (prior.ok && prior.record.candidateSha !== confirmed.candidateSha) {
-    return null;
-  }
-  const restored = await bindOrRecoverReviewResult(request, state, completed, confirmed);
+  const restored = await restoreReviewResult(request, state, completed, confirmed);
   if (!restored.ok) {
     return restored;
   }
@@ -1282,18 +1173,8 @@ async function restoreReviewOperation(request, state, signal, confirmed) {
       state,
     };
   }
-  if (
-    restored.result.headSha !== inspection.headSha ||
-    restored.result.fingerprint !== inspection.contentFingerprint
-  ) {
-    return {
-      ok: false,
-      reason:
-        restored.result.headSha !== inspection.headSha
-          ? "candidate_mismatch"
-          : "workspace_changed",
-      state,
-    };
+  if (inspection.clean !== true) {
+    return { ok: false, reason: "workspace_changed", state };
   }
   return {
     ok: restored.result.verdict === "PASS",
@@ -1311,11 +1192,11 @@ async function restoreVerifyOperation(request, state, signal) {
   if (latest === null) {
     return null;
   }
-  const restored = await bindOrRecoverVerifyResult(request, state, latest);
-  if (!restored.ok) {
-    return restored;
+  const evidence = await loadEvidenceByRef(latest.logRef, latest.outcome?.hash);
+  if (!evidence.ok) {
+    return { ok: false, reason: "blocked", detail: evidence.reason, state };
   }
-  if (!commandsEqual(restored.result.commands, request.commands)) {
+  if (!commandsEqual(evidence.record.commands, request.commands)) {
     return null;
   }
   const inspection = await inspectGit(
@@ -1327,19 +1208,19 @@ async function restoreVerifyOperation(request, state, signal) {
     signal,
   );
   if (
-    restored.result.headSha !== inspection.headSha ||
-    restored.result.fingerprint !== inspection.contentFingerprint
+    evidence.record.headSha !== inspection.headSha ||
+    evidence.record.fingerprint !== inspection.contentFingerprint
   ) {
     return null;
   }
-  if (latest.outcome?.result !== "completed" || restored.result.ok !== true) {
+  if (latest.outcome?.result !== "completed" || evidence.record.ok !== true) {
     if (request.retry === true) {
       return null;
     }
     return {
       ok: false,
-      reason: restored.result.reason ?? "check_failed",
-      summary: restored.result.summary ?? null,
+      reason: evidence.record.reason ?? "check_failed",
+      summary: evidence.record.summary ?? null,
       reused: true,
       state,
     };
@@ -1347,42 +1228,12 @@ async function restoreVerifyOperation(request, state, signal) {
   return {
     ok: true,
     reused: true,
-    evidence: restored.result.evidence ?? null,
+    evidence: evidence.record.evidence ?? null,
     state,
   };
 }
 
-async function bindOrRecoverAgentResult(request, state, completed, spec) {
-  const saved = await loadOperationResult(request.state, spec.fileName);
-  if (saved.ok && bindsHistory(saved.result, completed, spec.kind, state.currentPhase)) {
-    const audit = await verifyCompletedAudit(request, completed);
-    if (!audit.ok) {
-      return { ok: false, reason: "blocked", detail: audit.reason, state };
-    }
-    if (
-      saved.result.auditPath !== completed.logRef ||
-      saved.result.auditHash !== completed.outcome.hash
-    ) {
-      return recoverAgentResult(request, state, completed, spec);
-    }
-    return { ok: true, result: saved.result };
-  }
-  if (saved.ok || saved.reason !== "missing") {
-    const recovered = await recoverAgentResult(request, state, completed, spec);
-    if (recovered.ok) {
-      return recovered;
-    }
-    return {
-      ok: false,
-      reason: "blocked",
-      detail: saved.ok ? "result_unbound" : saved.reason,
-      state,
-    };
-  }
-  return recoverAgentResult(request, state, completed, spec);
-}
-
-async function recoverAgentResult(request, state, completed, spec) {
+async function restoreAgentResult(request, state, completed, spec) {
   const audit = await verifyCompletedAudit(request, completed);
   if (!audit.ok) {
     return { ok: false, reason: "blocked", detail: audit.reason ?? "audit_unverified", state };
@@ -1391,157 +1242,73 @@ async function recoverAgentResult(request, state, completed, spec) {
     request.state,
     `${spec.kind}-${completed.actionId}.json`,
   );
-  const inspection = evidence.ok
-    ? evidence.record
-    : {
-        summary: audit.record.structuredOutput?.summary ?? null,
-        sessionId: audit.record.sessionId ?? null,
-        headSha: null,
-        fingerprint: null,
-      };
   if (!evidence.ok) {
     return { ok: false, reason: "blocked", detail: "evidence_missing", state };
   }
-  const result = {
-    actionId: completed.actionId,
-    phase: completed.phase,
-    kind: spec.kind,
-    outcome: "completed",
-    evidenceHash: completed.outcome.hash,
+  if (
+    evidence.record.auditPath !== completed.logRef ||
+    evidence.record.auditHash !== completed.outcome.hash
+  ) {
+    return { ok: false, reason: "blocked", detail: "result_unbound", state };
+  }
+  const interpreted = interpretImplementerResult(
+    {
+      ok: true,
+      output: audit.record.structuredOutput,
+      sessionId: audit.record.sessionId,
+    },
+    { phase: state.currentPhase },
+  );
+  if (!interpreted.ok) {
+    return { ok: false, reason: "blocked", detail: "result_mismatch", state };
+  }
+  return {
     ok: true,
-    status: "completed",
-    summary: inspection.summary ?? audit.record.structuredOutput?.summary ?? null,
-    sessionId: inspection.sessionId ?? audit.record.sessionId ?? null,
-    provider: audit.record.provider,
-    model: audit.record.model ?? null,
-    auditPath: completed.logRef,
-    auditHash: completed.outcome.hash,
-    path: evidence.path,
-    headSha: inspection.headSha,
-    fingerprint: inspection.fingerprint,
+    result: {
+      summary: interpreted.output.summary ?? null,
+      sessionId: audit.record.sessionId ?? null,
+      headSha: evidence.record.headSha,
+      fingerprint: evidence.record.fingerprint,
+    },
   };
-  const saved = await saveOperationResult(request.state, spec.fileName, result);
-  if (!saved.ok) {
-    return saved;
-  }
-  return { ok: true, result };
 }
 
-async function bindOrRecoverReviewResult(request, state, completed, confirmed) {
-  const saved = await loadOperationResult(request.state, "review-result.json");
-  if (saved.ok && bindsHistory(saved.result, completed, "review", state.currentPhase)) {
-    const audit = await verifyCompletedAudit(request, completed);
-    if (!audit.ok) {
-      return recoverReviewResult(request, state, completed, confirmed);
-    }
-    if (
-      saved.result.auditPath === completed.logRef &&
-      saved.result.auditHash === completed.outcome.hash &&
-      saved.result.candidateSha === confirmed.candidateSha
-    ) {
-      return { ok: true, result: saved.result };
-    }
-  }
-  return recoverReviewResult(request, state, completed, confirmed);
-}
-
-async function recoverReviewResult(request, state, completed, confirmed) {
+async function restoreReviewResult(request, state, completed, confirmed) {
   const audit = await verifyCompletedAudit(request, completed);
   if (!audit.ok) {
     return { ok: false, reason: "blocked", detail: audit.reason ?? "audit_unverified", state };
   }
-  const evidence = await loadNamedEvidence(request.state, `review-${completed.actionId}.json`);
-  if (!evidence.ok) {
-    return { ok: false, reason: "blocked", detail: "evidence_missing", state };
-  }
-  if (evidence.record.candidateSha !== confirmed.candidateSha) {
-    return { ok: true, result: { candidateSha: evidence.record.candidateSha } };
-  }
-  if (evidence.record.auditHash !== completed.outcome.hash) {
-    return { ok: false, reason: "blocked", detail: "result_unbound", state };
-  }
-  const result = {
-    actionId: completed.actionId,
-    phase: completed.phase,
-    kind: "review",
-    outcome: "completed",
-    evidenceHash: evidence.hash,
-    ok: true,
-    verdict: evidence.record.verdict,
-    findings: evidence.record.findings,
-    fixPrompt: evidence.record.fixPrompt,
-    reason: evidence.record.reason,
-    baseSha: evidence.record.baseSha,
-    candidateSha: evidence.record.candidateSha,
-    auditPath: completed.logRef,
-    auditHash: completed.outcome.hash,
-    path: evidence.path,
-    headSha: evidence.record.headSha,
-    fingerprint: evidence.record.fingerprint,
-  };
-  const saved = await saveOperationResult(request.state, "review-result.json", result);
-  if (!saved.ok) {
-    return saved;
-  }
-  return { ok: true, result };
-}
-
-async function bindOrRecoverVerifyResult(request, state, latest) {
-  const saved = await loadOperationResult(request.state, "verify-result.json");
-  if (
-    saved.ok &&
-    bindsHistory(saved.result, latest, "verify", state.currentPhase) &&
-    saved.result.evidenceHash === latest.outcome?.hash
-  ) {
-    const evidence = await loadEvidenceByRef(latest.logRef, latest.outcome?.hash);
-    if (!evidence.ok) {
-      return { ok: false, reason: "blocked", detail: evidence.reason, state };
-    }
-    return { ok: true, result: saved.result };
-  }
-  return recoverVerifyResult(request, state, latest);
-}
-
-async function recoverVerifyResult(request, state, latest) {
-  const evidence = await loadEvidenceByRef(latest.logRef, latest.outcome?.hash);
-  if (!evidence.ok) {
-    return { ok: false, reason: "blocked", detail: evidence.reason ?? "evidence_missing", state };
-  }
-  const result = {
-    actionId: latest.actionId,
-    phase: latest.phase,
-    kind: "verify",
-    outcome: latest.outcome?.result ?? "failed",
-    evidenceHash: latest.outcome.hash,
-    ok: evidence.record.ok === true,
-    reason: evidence.record.reason ?? null,
-    summary: evidence.record.summary ?? null,
-    evidence: evidence.record.evidence ?? null,
-    commands: evidence.record.commands ?? [],
-    hash: latest.outcome.hash,
-    path: latest.logRef,
-    headSha: evidence.record.headSha,
-    fingerprint: evidence.record.fingerprint,
-  };
-  const saved = await saveOperationResult(request.state, "verify-result.json", result);
-  if (!saved.ok) {
-    return saved;
-  }
-  return { ok: true, result };
-}
-
-function bindsHistory(result, event, kind, phase) {
-  return (
-    result !== null &&
-    typeof result === "object" &&
-    result.actionId === event.actionId &&
-    result.phase === event.phase &&
-    result.phase === phase &&
-    result.kind === kind &&
-    typeof result.evidenceHash === "string" &&
-    (result.evidenceHash === event.outcome?.hash ||
-      result.auditHash === event.outcome?.hash)
+  const interpreted = interpretReviewerResult(
+    {
+      ok: true,
+      output: audit.record.structuredOutput,
+      sessionId: audit.record.sessionId,
+    },
+    {
+      phase: state.currentPhase,
+      baseSha: confirmed.baseSha,
+      candidateSha: confirmed.candidateSha,
+    },
   );
+  if (!interpreted.ok) {
+    if (audit.record.structuredOutput?.candidateSha !== confirmed.candidateSha) {
+      return {
+        ok: true,
+        result: { candidateSha: audit.record.structuredOutput?.candidateSha ?? null },
+      };
+    }
+    return { ok: false, reason: "blocked", detail: "result_mismatch", state };
+  }
+  return {
+    ok: true,
+    result: {
+      verdict: interpreted.output.verdict,
+      findings: interpreted.output.findings,
+      fixPrompt: interpreted.output.fixPrompt,
+      reason: interpreted.output.reason,
+      candidateSha: interpreted.output.candidateSha,
+    },
+  };
 }
 
 async function verifyCompletedAudit(request, completed) {
@@ -1556,6 +1323,31 @@ async function verifyCompletedAudit(request, completed) {
   });
 }
 
+async function failureFromAudit(request, state) {
+  const pending = state.pendingAction;
+  if (
+    pending === null ||
+    pending.kind !== "agent_invocation" ||
+    typeof pending.logRef !== "string" ||
+    typeof pending.outcome?.hash !== "string"
+  ) {
+    return { kind: "unknown_failure", retryAt: null };
+  }
+  const verified = await verifyAuditReference({
+    path: pending.logRef,
+    hash: pending.outcome.hash,
+    invocationId: pending.actionId,
+    directory: await runAuditDirectory(request.state),
+  });
+  if (verified.ok && verified.record.failure !== null) {
+    return verified.record.failure;
+  }
+  if (verified.ok && verified.record.structuredOutput === null) {
+    return { kind: "unknown_failure", retryAt: null };
+  }
+  return { kind: "unknown_failure", retryAt: null };
+}
+
 async function resolveFixSource(request, state) {
   const current = currentFixFailure(state);
   if (current === null) {
@@ -1565,7 +1357,7 @@ async function resolveFixSource(request, state) {
     return { ok: false, reason: "failure_mismatch", state };
   }
   if (current.source === "review") {
-    const restored = await bindOrRecoverReviewResult(request, state, current.event, {
+    const restored = await restoreReviewResult(request, state, current.event, {
       baseSha: state.baseSha,
       candidateSha: state.candidateSha,
     });
@@ -1575,34 +1367,28 @@ async function resolveFixSource(request, state) {
     if (restored.result.verdict !== "CHANGES_REQUESTED") {
       return { ok: false, reason: "review_not_failed", state };
     }
-    if (restored.result.actionId !== current.event.actionId) {
-      return { ok: false, reason: "blocked", detail: "result_unbound", state };
-    }
     return {
       ok: true,
       source: "review",
       actionId: current.event.actionId,
-      evidenceHash: restored.result.evidenceHash,
+      failedAt: current.event.at,
       findings: restored.result.findings ?? [],
       fixPrompt: restored.result.fixPrompt ?? null,
     };
   }
-  const restored = await bindOrRecoverVerifyResult(request, state, current.event);
-  if (!restored.ok) {
-    return restored;
+  const evidence = await loadEvidenceByRef(current.event.logRef, current.event.outcome?.hash);
+  if (!evidence.ok) {
+    return { ok: false, reason: "blocked", detail: evidence.reason, state };
   }
-  if (restored.result.ok === true) {
+  if (evidence.record.ok === true) {
     return { ok: false, reason: "verification_passed", state };
-  }
-  if (restored.result.actionId !== current.event.actionId) {
-    return { ok: false, reason: "blocked", detail: "result_unbound", state };
   }
   return {
     ok: true,
     source: "verification",
     actionId: current.event.actionId,
-    evidenceHash: restored.result.evidenceHash,
-    summary: restored.result.summary ?? {
+    failedAt: current.event.at,
+    summary: evidence.record.summary ?? {
       command: null,
       exitCode: null,
       status: "failed",
@@ -1806,7 +1592,12 @@ async function recoverBeforeContinue(request, state, signal) {
   if (state.attempts === 0) {
     return { ok: true, state };
   }
-  if (lastAgentInvocationFailed(state) && request.retry !== true && request.recovery !== true && request.restart !== true) {
+  if (
+    lastAgentInvocationFailed(state) &&
+    request.retry !== true &&
+    request.recovery !== true &&
+    request.restart !== true
+  ) {
     return { ok: true, state };
   }
   return recheckRestart(
@@ -1841,20 +1632,6 @@ function lastAgentInvocationFailed(state) {
     pending.status === "outcome" &&
     pending.outcome?.result !== "completed"
   );
-}
-
-function failureFromState(state) {
-  const reason = state.failureReason;
-  if (reason === "quota_exhausted" || reason === "rate_limited") {
-    return { kind: reason, retryAt: state.resumeAt };
-  }
-  if (reason === "network" || reason === "timeout" || reason === "cancelled") {
-    return { kind: reason, retryAt: null };
-  }
-  if (reason === "invalid_structured_output" || reason === "scope_mismatch") {
-    return { kind: "invalid_structured_output", retryAt: null };
-  }
-  return { kind: "unknown_failure", retryAt: null };
 }
 
 function gitWriteRequest(request, state) {
@@ -2109,63 +1886,6 @@ async function loadEvidenceByRef(path, expectedHash) {
   }
 }
 
-async function loadRoleSessions(state) {
-  const file = await resolveSafeRunFile(state, "role-sessions.json");
-  const loaded = await readJsonRecord(file.path);
-  if (!loaded.ok && loaded.reason === "missing") {
-    return { ok: true, roles: {} };
-  }
-  if (!loaded.ok) {
-    return loaded;
-  }
-  if (loaded.value === null || typeof loaded.value !== "object") {
-    return { ok: false, reason: "invalid_role_sessions" };
-  }
-  return { ok: true, roles: loaded.value.roles ?? {} };
-}
-
-async function saveRoleSession(state, role, record) {
-  const loaded = await loadRoleSessions(state);
-  if (!loaded.ok) {
-    return loaded;
-  }
-  const next = {
-    roles: {
-      ...loaded.roles,
-      [role]: record,
-    },
-  };
-  try {
-    const file = await resolveSafeRunFile(state, "role-sessions.json");
-    await writeAtomic(file.path, `${JSON.stringify(next, null, 2)}\n`);
-    return { ok: true };
-  } catch {
-    return { ok: false, reason: "persist_failed" };
-  }
-}
-
-async function loadOperationResult(state, fileName) {
-  const file = await resolveSafeRunFile(state, fileName);
-  const loaded = await readJsonRecord(file.path);
-  if (!loaded.ok) {
-    return loaded;
-  }
-  if (loaded.value === null || typeof loaded.value !== "object") {
-    return { ok: false, reason: "invalid_operation_result" };
-  }
-  return { ok: true, result: loaded.value };
-}
-
-async function saveOperationResult(state, fileName, result) {
-  try {
-    const file = await resolveSafeRunFile(state, fileName);
-    await writeAtomic(file.path, `${JSON.stringify(result, null, 2)}\n`);
-    return { ok: true };
-  } catch {
-    return { ok: false, reason: "persist_failed" };
-  }
-}
-
 async function pauseRun(state, reason, resumeAt) {
   await updateRun({
     ...state,
@@ -2239,22 +1959,6 @@ async function readLogExcerpt(path) {
     return lines.slice(-SUMMARY_LINE_LIMIT).join("\n").trim();
   } catch {
     return "";
-  }
-}
-
-async function readJsonRecord(path) {
-  try {
-    const text = await readFile(path, "utf8");
-    try {
-      return { ok: true, value: JSON.parse(text) };
-    } catch {
-      return { ok: false, reason: "invalid_record" };
-    }
-  } catch (error) {
-    if (error && typeof error === "object" && error.code === "ENOENT") {
-      return { ok: false, reason: "missing" };
-    }
-    return { ok: false, reason: "unreadable_record" };
   }
 }
 

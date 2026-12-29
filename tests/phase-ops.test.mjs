@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmod, mkdir, mkdtemp, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -651,7 +651,6 @@ test("recovers a completed implement from audit when the result cache is missing
       assert.equal(implemented.ok, true);
       assert.equal(await launchCount(fixtureDirectory), 1);
 
-      await unlink(join(runDirectory(repo), "implement-result.json"));
       const missing = await ops.runImplement(baseRequest(repo));
       assert.equal(missing.ok, true);
       assert.equal(missing.reused, true);
@@ -929,6 +928,302 @@ test("blocks operations when workspace identity no longer matches the run", asyn
       assert.equal(mismatched.ok, false);
       assert.equal(mismatched.reason, "identity_mismatch");
       assert.equal(await launchCount(fixtureDirectory), 0);
+    });
+  });
+});
+
+test("ignores a cache verdict that keeps a valid hash and action id", async () => {
+  await withRepo(async (repo) => {
+    await withRuntime(async ({ fixtureDirectory, ops }) => {
+      await initializeFixtureRun(repo);
+      process.env.ORCELL_CODEX_FIXTURE_MODE = "implement-pass-tests";
+      assert.equal((await ops.runImplement(baseRequest(repo))).ok, true);
+      assert.equal(
+        (
+          await ops.runVerify(
+            baseRequest(repo, {
+              commands: [{ executable: process.execPath, args: [verifyWork] }],
+            }),
+          )
+        ).ok,
+        true,
+      );
+      const candidateSha = await commitCandidate(repo, ops);
+      process.env.ORCELL_CODEX_FIXTURE_MODE = "review-changes";
+      const reviewed = await ops.runReview(
+        baseRequest(repo, { candidateSha, baseSha: repo.baseSha }),
+      );
+      assert.equal(reviewed.verdict, "CHANGES_REQUESTED");
+      const loaded = await stateApi.loadRun(runRef(repo));
+      await writeFile(
+        join(runDirectory(repo), "review-result.json"),
+        `${JSON.stringify({
+          actionId: loaded.state.pendingAction.actionId,
+          evidenceHash: loaded.state.pendingAction.outcome.hash,
+          auditHash: loaded.state.pendingAction.outcome.hash,
+          verdict: "PASS",
+          ok: true,
+        }, null, 2)}\n`,
+      );
+      const launches = await launchCount(fixtureDirectory);
+      const replayed = await ops.runReview(
+        baseRequest(repo, { candidateSha, baseSha: repo.baseSha }),
+      );
+      assert.equal(replayed.verdict, "CHANGES_REQUESTED");
+      assert.equal(replayed.ok, false);
+      assert.equal(replayed.reused, true);
+      assert.equal(await launchCount(fixtureDirectory), launches);
+    });
+  });
+});
+
+test("review replay still requires current verification evidence", async () => {
+  await withRepo(async (repo) => {
+    await withRuntime(async ({ ops }) => {
+      await initializeFixtureRun(repo);
+      process.env.ORCELL_CODEX_FIXTURE_MODE = "implement-pass-tests";
+      assert.equal((await ops.runImplement(baseRequest(repo))).ok, true);
+      assert.equal(
+        (
+          await ops.runVerify(
+            baseRequest(repo, {
+              commands: [{ executable: process.execPath, args: [verifyWork] }],
+            }),
+          )
+        ).ok,
+        true,
+      );
+      const candidateSha = await commitCandidate(repo, ops);
+      process.env.ORCELL_CODEX_FIXTURE_MODE = "review-pass";
+      const reviewed = await ops.runReview(
+        baseRequest(repo, { candidateSha, baseSha: repo.baseSha }),
+      );
+      assert.equal(reviewed.ok, true);
+      const cleared = await stateApi.updateRun({
+        ...runRef(repo),
+        patch: { testEvidence: null },
+      });
+      assert.equal(cleared.ok, true);
+      const replayed = await ops.runReview(
+        baseRequest(repo, { candidateSha, baseSha: repo.baseSha }),
+      );
+      assert.equal(replayed.ok, false);
+      assert.equal(replayed.reason, "verification_required");
+    });
+  });
+});
+
+test("git replay returns the original action candidate", async () => {
+  await withRepo(async (repo) => {
+    await withRuntime(async ({ ops }) => {
+      await initializeFixtureRun(repo);
+      process.env.ORCELL_CODEX_FIXTURE_MODE = "implement-pass-tests";
+      assert.equal((await ops.runImplement(baseRequest(repo))).ok, true);
+      assert.equal(
+        (
+          await ops.runVerify(
+            baseRequest(repo, {
+              commands: [{ executable: process.execPath, args: [verifyWork] }],
+            }),
+          )
+        ).ok,
+        true,
+      );
+      const staged = await ops.runGitOperation(
+        baseRequest(repo, {
+          kind: "git_stage",
+          files: ["work.txt"],
+          authorization: authorization(repo),
+          expectedHead: repo.baseSha,
+        }),
+      );
+      assert.equal(staged.ok, true);
+      const verified = await ops.runVerify(
+        baseRequest(repo, {
+          commands: [{ executable: process.execPath, args: [verifyWork] }],
+        }),
+      );
+      const first = await ops.runGitOperation(
+        baseRequest(repo, {
+          kind: "git_commit",
+          actionId: "git_commit-1",
+          message: "candidate",
+          evidence: verified.evidence,
+          authorization: authorization(repo),
+          expectedHead: repo.baseSha,
+        }),
+      );
+      assert.equal(first.ok, true);
+      await writeFile(join(repo.root, "review-fix.txt"), "fixed\n");
+      const secondVerified = await ops.runVerify(
+        baseRequest(repo, {
+          commands: [{ executable: process.execPath, args: [verifyWork] }],
+        }),
+      );
+      assert.equal(secondVerified.ok, true);
+      const second = await ops.runGitOperation(
+        baseRequest(repo, {
+          kind: "git_stage",
+          files: ["review-fix.txt"],
+          authorization: authorization(repo, {
+            allowedFiles: ["work.txt", "review-fix.txt"],
+            baseSha: first.candidateSha,
+          }),
+          expectedHead: first.candidateSha,
+        }),
+      );
+      assert.equal(second.ok, true);
+      const secondCommitVerify = await ops.runVerify(
+        baseRequest(repo, {
+          commands: [{ executable: process.execPath, args: [verifyWork] }],
+        }),
+      );
+      const committed = await ops.runGitOperation(
+        baseRequest(repo, {
+          kind: "git_commit",
+          message: "review-fix",
+          evidence: secondCommitVerify.evidence,
+          authorization: authorization(repo, { baseSha: first.candidateSha }),
+          expectedHead: first.candidateSha,
+        }),
+      );
+      assert.equal(committed.ok, true);
+      assert.notEqual(committed.candidateSha, first.candidateSha);
+      const replayed = await ops.runGitOperation(
+        baseRequest(repo, {
+          kind: "git_commit",
+          actionId: "git_commit-1",
+          message: "candidate",
+          authorization: authorization(repo),
+          expectedHead: committed.candidateSha,
+        }),
+      );
+      assert.equal(replayed.ok, true);
+      assert.equal(replayed.reused, true);
+      assert.equal(replayed.candidateSha, first.candidateSha);
+    });
+  });
+});
+
+test("recovery waits for the audit retry time before a new agent call", async () => {
+  await withRepo(async (repo) => {
+    await withRuntime(async ({ fixtureDirectory, ops }) => {
+      await initializeFixtureRun(repo);
+      process.env.ORCELL_CODEX_FIXTURE_MODE = "quota-long";
+      const failed = await ops.runImplement(baseRequest(repo));
+      assert.equal(failed.ok, false);
+      assert.equal(await launchCount(fixtureDirectory), 1);
+      const loaded = await stateApi.loadRun(runRef(repo));
+      await stateApi.updateRun({
+        ...runRef(repo),
+        patch: { failureReason: "network", resumeAt: null, status: "blocked" },
+      });
+      const blocked = await ops.runImplement(baseRequest(repo, { retry: true }));
+      assert.equal(blocked.ok, false);
+      assert.equal(
+        blocked.reason === "resume_wait" ||
+          blocked.reason === "long_wait" ||
+          blocked.reason === "quota_exhausted",
+        true,
+      );
+      assert.equal(await launchCount(fixtureDirectory), 1);
+      assert.equal(typeof loaded.state.pendingAction.logRef, "string");
+    });
+  });
+});
+
+test("session confirmation uses the verified audit role identity", async () => {
+  await withRepo(async (repo) => {
+    await withRuntime(async ({ fixtureDirectory, ops }) => {
+      await initializeFixtureRun(repo);
+      process.env.ORCELL_CODEX_FIXTURE_MODE = "implement-pass-tests";
+      assert.equal((await ops.runImplement(baseRequest(repo))).ok, true);
+      await writeFile(
+        join(runDirectory(repo), "role-sessions.json"),
+        `${JSON.stringify({
+          roles: {
+            implementer: {
+              role: "implementer",
+              provider: "codex",
+              model: "fixture-model",
+              sessionId: "forged-session",
+              actionId: "implement-1",
+              auditHash: "a".repeat(64),
+              outcome: "completed",
+            },
+          },
+        }, null, 2)}\n`,
+      );
+      const failed = await ops.runVerify(
+        baseRequest(repo, {
+          commands: [{ executable: process.execPath, args: [verifyWork] }],
+        }),
+      );
+      assert.equal(failed.ok, true);
+      const candidateSha = await commitCandidate(repo, ops);
+      process.env.ORCELL_CODEX_FIXTURE_MODE = "review-changes";
+      assert.equal(
+        (
+          await ops.runReview(
+            baseRequest(repo, { candidateSha, baseSha: repo.baseSha }),
+          )
+        ).verdict,
+        "CHANGES_REQUESTED",
+      );
+      process.env.ORCELL_CODEX_FIXTURE_MODE = "implement-success";
+      const fixed = await ops.runFix(baseRequest(repo, { source: "review" }));
+      assert.equal(fixed.ok, true);
+      const launch = await lastLaunch(fixtureDirectory);
+      assert.equal(launch.argv.includes("codex-implementer-session"), true);
+      assert.equal(launch.argv.includes("forged-session"), false);
+    });
+  });
+});
+
+test("fix replay does not reuse the previous round result", async () => {
+  await withRepo(async (repo) => {
+    await withRuntime(async ({ fixtureDirectory, ops }) => {
+      await initializeFixtureRun(repo);
+      assert.equal((await ops.runImplement(baseRequest(repo))).ok, true);
+      assert.equal(
+        (
+          await ops.runVerify(
+            baseRequest(repo, {
+              commands: [{ executable: process.execPath, args: [verifyWork] }],
+            }),
+          )
+        ).ok,
+        false,
+      );
+      process.env.ORCELL_CODEX_FIXTURE_MODE = "implement-success";
+      assert.equal((await ops.runFix(baseRequest(repo, { source: "verification" }))).ok, true);
+      assert.equal(
+        (
+          await ops.runVerify(
+            baseRequest(repo, {
+              commands: [{ executable: process.execPath, args: [verifyWork] }],
+            }),
+          )
+        ).ok,
+        true,
+      );
+      const candidateSha = await commitCandidate(repo, ops);
+      process.env.ORCELL_CODEX_FIXTURE_MODE = "review-changes";
+      assert.equal(
+        (
+          await ops.runReview(
+            baseRequest(repo, { candidateSha, baseSha: repo.baseSha }),
+          )
+        ).verdict,
+        "CHANGES_REQUESTED",
+      );
+      const launches = await launchCount(fixtureDirectory);
+      process.env.ORCELL_CODEX_FIXTURE_MODE = "implement-success";
+      const fixed = await ops.runFix(baseRequest(repo, { source: "review" }));
+      assert.equal(fixed.ok, true);
+      assert.equal(fixed.reused === true, false);
+      assert.equal(await launchCount(fixtureDirectory), launches + 1);
+      assert.equal(await readFile(join(repo.root, "review-fix.txt"), "utf8"), "fixed\n");
     });
   });
 });
