@@ -1037,8 +1037,10 @@ function isOptionalEvidence(value) {
   return (
     typeof value === "object" &&
     !Array.isArray(value) &&
-    hasExactKeys(value, ["logRef", "passed", "failed"]) &&
+    hasExactKeys(value, ["logRef", "hash", "passed", "failed"]) &&
     isOptionalText(value.logRef) &&
+    (value.hash === null ||
+      (typeof value.hash === "string" && PLAN_HASH_PATTERN.test(value.hash))) &&
     isAttemptCount(value.passed) &&
     isAttemptCount(value.failed)
   );

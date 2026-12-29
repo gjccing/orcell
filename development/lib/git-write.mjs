@@ -28,6 +28,10 @@ export async function runAuthorizedGitWrite(request, signal) {
     return loaded;
   }
   if (loaded.unfinishedIntent) {
+    const lock = await requireRunLock(request, loaded.state, signal);
+    if (!lock.ok) {
+      return { ...lock, state: loaded.state };
+    }
     const reconciled = await reconcilePendingGitWrite(request, signal);
     return {
       ok: false,
@@ -143,6 +147,10 @@ export async function reconcilePendingGitWrite(request, signal) {
   if (!loaded.ok) {
     return loaded;
   }
+  const lock = await requireRunLock(request, loaded.state, signal);
+  if (!lock.ok) {
+    return { ...lock, state: loaded.state };
+  }
   const intentRead = await readGitEvidence(loaded.state.pendingAction?.logRef);
   const intentEvidence = intentRead.ok ? intentRead.evidence : null;
   const reconciled = await reconcileGitWrite(
@@ -158,6 +166,8 @@ export async function reconcilePendingGitWrite(request, signal) {
         request.remoteBranch,
       pendingAction: loaded.state.pendingAction,
       intentEvidence,
+      planId: loaded.state.planId,
+      runId: loaded.state.runId,
     },
     signal,
   );
@@ -178,7 +188,6 @@ export async function reconcilePendingGitWrite(request, signal) {
       ...request,
       actionId: loaded.state.pendingAction.actionId,
       kind: loaded.state.pendingAction.kind,
-      evidence: request.evidence,
     },
     state: request.state,
     intentState: loaded.state,
@@ -217,6 +226,9 @@ export async function persistCommitRecords(state, actionId, record) {
   }
   const evidence = sealGitEvidence({
     kind: "verification_evidence",
+    planId: state.planId,
+    runId: state.runId,
+    actionId,
     workspace: record.evidence.workspace,
     branch: record.evidence.branch,
     headSha: record.evidence.headSha,
@@ -236,6 +248,8 @@ export async function persistCommitRecords(state, actionId, record) {
   }
   const outcome = sealGitEvidence({
     kind: "git_commit_outcome",
+    planId: state.planId,
+    runId: state.runId,
     actionId,
     workspace: record.evidence.workspace,
     branch: record.evidence.branch,
@@ -276,15 +290,23 @@ async function prepareAuthorizedWrite(request, state, signal) {
   if (operation === null) {
     return { ok: false, reason: "unknown_pending_action" };
   }
-  const auth = await authorizeGitWrite(request, operation, signal);
+  const auth = await authorizeGitWrite(
+    {
+      ...request,
+      planId: state.planId,
+      runId: state.runId,
+    },
+    operation,
+    signal,
+  );
   if (!auth.ok) {
     return auth;
   }
 
   let candidateSha = request.candidateSha ?? null;
-  let commitOutcomeRef = request.commitOutcomeRef ?? null;
-  let verificationEvidenceRef =
-    request.verificationEvidenceRef ?? request.evidenceRef ?? null;
+  let commitOutcomeRef = null;
+  let verificationEvidenceRef = null;
+  let verificationEvidenceHash = null;
 
   if (request.kind === "git_commit") {
     const evidenceCheck = verifyCommitEvidence(request.evidence, auth.inspection);
@@ -300,16 +322,22 @@ async function prepareAuthorizedWrite(request, state, signal) {
       return persisted;
     }
     verificationEvidenceRef = persisted.path;
+    verificationEvidenceHash = persisted.hash;
+    const bound = await bindCheckpointEvidence(request.state, persisted);
+    if (!bound.ok) {
+      return bound;
+    }
   }
 
   if (request.kind === "git_push") {
-    const located = await locatePersistedCandidate(request, state, signal);
+    const located = await locatePersistedCandidate(request, state);
     if (!located.ok) {
       return located;
     }
     candidateSha = located.candidateSha;
     commitOutcomeRef = located.commitOutcomeRef;
     verificationEvidenceRef = located.verificationEvidenceRef;
+    verificationEvidenceHash = located.verificationEvidenceHash;
   }
 
   const inspection = auth.inspection;
@@ -321,12 +349,16 @@ async function prepareAuthorizedWrite(request, state, signal) {
     candidateSha,
     commitOutcomeRef,
     verificationEvidenceRef,
+    verificationEvidenceHash,
   };
 }
 
 async function persistVerificationEvidence(state, actionId, evidence) {
   const sealed = sealGitEvidence({
     kind: "verification_evidence",
+    planId: state.planId,
+    runId: state.runId,
+    actionId,
     workspace: evidence.workspace,
     branch: evidence.branch,
     headSha: evidence.headSha,
@@ -336,20 +368,63 @@ async function persistVerificationEvidence(state, actionId, evidence) {
     failed: evidence.failed,
     logRefs: evidence.logRefs,
   });
-  return writeRunEvidence(state, `verify-${actionId}.json`, sealed);
+  const written = await writeRunEvidence(state, `verify-${actionId}.json`, sealed);
+  if (!written.ok) {
+    return written;
+  }
+  return { ...written, hash: sealed.hash };
 }
 
-async function locatePersistedCandidate(request, state, signal) {
-  let commitOutcomeRef = request.commitOutcomeRef ?? null;
-  if (commitOutcomeRef === null) {
+async function bindCheckpointEvidence(state, persisted) {
+  const loaded = await loadRun(state);
+  if (!loaded.ok) {
+    return loaded;
+  }
+  if (loaded.unfinishedIntent) {
+    return {
+      ok: false,
+      reason: "unfinished_intent",
+      state: loaded.state,
+      unfinishedIntent: true,
+    };
+  }
+  return updateRun({
+    ...state,
+    patch: {
+      testEvidence: {
+        logRef: persisted.path,
+        hash: persisted.hash,
+        passed: 1,
+        failed: 0,
+      },
+    },
+  });
+}
+
+async function locatePersistedCandidate(request, state) {
+  if (
+    request.commitOutcomeRef !== undefined ||
+    request.verificationEvidenceRef !== undefined
+  ) {
     const lastCommit = [...state.history]
       .reverse()
       .find(
         (entry) =>
           entry.kind === "git_commit" && entry.actionStatus === "outcome",
       );
-    commitOutcomeRef = lastCommit?.logRef ?? null;
+    if (
+      request.commitOutcomeRef !== undefined &&
+      request.commitOutcomeRef !== lastCommit?.logRef
+    ) {
+      return { ok: false, reason: "unverified_candidate" };
+    }
   }
+  const lastCommit = [...state.history]
+    .reverse()
+    .find(
+      (entry) => entry.kind === "git_commit" && entry.actionStatus === "outcome",
+    );
+  const commitOutcomeRef = lastCommit?.logRef ?? null;
   if (typeof commitOutcomeRef !== "string") {
     return { ok: false, reason: "unverified_candidate" };
   }
@@ -363,23 +438,42 @@ async function locatePersistedCandidate(request, state, signal) {
           : outcomeRead.reason,
     };
   }
-  const inspection = await inspectGit(
-    {
-      cwd: request.cwd,
-      remote: request.authorization?.remote,
-      remoteBranch: request.authorization?.remoteBranch,
-    },
-    signal,
-  );
+  const checkpoint = state.testEvidence;
+  if (
+    checkpoint === null ||
+    checkpoint.logRef !== outcomeRead.evidence.verificationEvidenceRef ||
+    checkpoint.hash !== outcomeRead.evidence.verificationEvidenceHash
+  ) {
+    return { ok: false, reason: "unverified_candidate" };
+  }
   return {
     ok: true,
     candidateSha: outcomeRead.evidence.candidateSha,
     commitOutcomeRef,
-    verificationEvidenceRef:
-      request.verificationEvidenceRef ??
-      outcomeRead.evidence.verificationEvidenceRef,
-    inspection,
+    verificationEvidenceRef: checkpoint.logRef,
+    verificationEvidenceHash: checkpoint.hash,
   };
+}
+
+async function requireRunLock(request, state, signal) {
+  const { readWorkspaceLock } = await import("./workspace-lock.mjs");
+  const { resolveWorkspaceIdentity } = await import("./git-workspace.mjs");
+  const identity = await resolveWorkspaceIdentity(
+    request.cwd,
+    signal ?? new AbortController().signal,
+  );
+  const lock = await readWorkspaceLock({ cwd: request.cwd }, signal);
+  if (
+    typeof request.lockOwnerToken !== "string" ||
+    !lock.ok ||
+    lock.lock.ownerToken !== request.lockOwnerToken ||
+    lock.lock.workspace !== identity.canonicalRoot ||
+    lock.lock.planId !== state.planId ||
+    lock.lock.runId !== state.runId
+  ) {
+    return { ok: false, reason: "lock_required" };
+  }
+  return { ok: true };
 }
 
 async function persistSuccessfulOutcome({
@@ -400,7 +494,8 @@ async function persistSuccessfulOutcome({
     const tree = result.tree ?? inspection.indexTree;
     candidateSha = inspection.headSha;
     const evidence = await loadCommitVerificationEvidence(
-      request,
+      state,
+      intentState,
       prepared,
       parent,
       tree,
@@ -409,7 +504,7 @@ async function persistSuccessfulOutcome({
     if (!evidence.ok) {
       return {
         ok: false,
-        reason: "outcome_persist_failed",
+        reason: "blocked",
         inspection,
         candidateSha,
         state: intentState,
@@ -484,34 +579,51 @@ async function persistSuccessfulOutcome({
 }
 
 async function loadCommitVerificationEvidence(
-  request,
+  state,
+  intentState,
   prepared,
   parent,
   tree,
   inspection,
 ) {
-  if (request.evidence !== undefined && request.evidence !== null) {
-    return { ok: true, evidence: request.evidence };
+  const loadedState = await loadRun(state);
+  if (!loadedState.ok) {
+    return { ok: false, reason: "blocked" };
   }
-  if (typeof prepared.verificationEvidenceRef === "string") {
-    const loaded = await readGitEvidence(prepared.verificationEvidenceRef);
-    if (loaded.ok) {
-      return { ok: true, evidence: loaded.evidence };
-    }
+  const checkpoint = loadedState.state.testEvidence;
+  const evidenceRef =
+    prepared.verificationEvidenceRef ?? checkpoint?.logRef ?? null;
+  if (
+    checkpoint === null ||
+    typeof checkpoint.logRef !== "string" ||
+    typeof checkpoint.hash !== "string" ||
+    evidenceRef !== checkpoint.logRef
+  ) {
+    return { ok: false, reason: "blocked" };
   }
-  return {
-    ok: true,
-    evidence: {
-      workspace: inspection.canonicalRoot,
-      branch: inspection.branch,
-      headSha: parent,
-      contentFingerprint: inspection.contentFingerprint,
-      indexTree: tree,
-      passed: true,
-      failed: 0,
-      logRefs: [prepared.verificationEvidenceRef ?? "reconciled-commit"],
-    },
-  };
+  const loaded = await readGitEvidence(evidenceRef);
+  if (!loaded.ok) {
+    return { ok: false, reason: "blocked" };
+  }
+  const evidence = loaded.evidence;
+  if (
+    evidence.kind !== "verification_evidence" ||
+    evidence.planId !== loadedState.state.planId ||
+    evidence.runId !== loadedState.state.runId ||
+    evidence.actionId !== intentState.pendingAction.actionId ||
+    evidence.hash !== checkpoint.hash ||
+    evidence.passed !== true ||
+    evidence.failed !== 0 ||
+    evidence.workspace !== inspection.canonicalRoot ||
+    evidence.branch !== inspection.branch ||
+    evidence.headSha !== parent ||
+    evidence.indexTree !== tree ||
+    !Array.isArray(evidence.logRefs) ||
+    evidence.logRefs.length === 0
+  ) {
+    return { ok: false, reason: "blocked" };
+  }
+  return { ok: true, evidence };
 }
 
 async function writeRunEvidence(state, fileName, evidence) {

@@ -28,7 +28,7 @@ History events keep `actionId`, `kind`, `phase`, `stage`, intent or outcome stat
 
 A run can store schema version, plan ID, plan content hash, run ID, workspace, branch, current phase, current stage, status, base SHA, candidate SHA, agent, session ID, attempts, budget, pending decision reference, pending action, test evidence, review verdict, failure reason, resume time and history. Unknown values stay `null`. The helpers do not invent SHAs, session IDs or verdicts.
 
-State may store a log reference. It must not store an API key, a complete prompt or a raw agent response. Full agent audit logs belong to 10.5.9.3.
+State may store a log reference. Test evidence stores the verification log reference, content hash, passed count and failed count. It must not store an API key, a complete prompt or a raw agent response. Full agent audit logs belong to 10.5.9.3.
 
 ## Checkpoint rules
 

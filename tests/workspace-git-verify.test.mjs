@@ -110,8 +110,8 @@ async function withRepo(run) {
 async function withLock(repo, run) {
   const acquired = await lockApi.acquireWorkspaceLock({
     cwd: repo.root,
-    planId: "plan-a",
-    runId: "run-a",
+    planId: "fixture-plan",
+    runId: "run-git",
   });
   assert.equal(acquired.ok, true);
   try {
@@ -136,6 +136,19 @@ async function currentEvidence(repo, logRef = "fixture-log") {
     indexTree: inspection.indexTree,
     logRefs: [logRef],
   };
+}
+
+async function verifiedEvidence(repo) {
+  const verified = await verifyApi.runVerification(
+    {
+      cwd: repo.root,
+      logDirectory: join(repo.root, ".workflow", `verify-${Date.now()}`),
+      commands: [{ executable: process.execPath, args: [verifyOk] }],
+    },
+    new AbortController().signal,
+  );
+  assert.equal(verified.ok, true);
+  return verified.evidence;
 }
 
 async function persistCandidate(state, actionId, repo, committed, evidence) {
@@ -179,6 +192,8 @@ function writeRequest(repo, lock, extras) {
   return {
     cwd: repo.root,
     lockOwnerToken: lock.lock.ownerToken,
+    planId: rest.state?.planId ?? lock.lock.planId,
+    runId: rest.state?.runId ?? lock.lock.runId,
     expectedHead: expectedHead ?? repo.baseSha,
     ...rest,
     authorization: authorization(repo, extraAuth ?? {}),
@@ -759,7 +774,7 @@ test("commits, pushes and reconciles an interrupted write", async () => {
       );
       assert.equal(staged.ok, true);
 
-      const evidence = await currentEvidence(repo, "verify-1");
+      const evidence = await verifiedEvidence(repo);
       const committed = await writeApi.runAuthorizedGitWrite(
         writeRequest(repo, lock, {
           kind: "git_commit",
@@ -809,7 +824,7 @@ test("commits, pushes and reconciles an interrupted write", async () => {
           expectedHead: candidateSha,
           message: "candidate-2",
           authorization: { baseSha: candidateSha },
-          evidence: await currentEvidence(repo, "verify-2"),
+          evidence: await verifiedEvidence(repo),
           state,
         }),
         signal,
@@ -839,6 +854,7 @@ test("commits, pushes and reconciles an interrupted write", async () => {
       const interrupted = await writeApi.reconcilePendingGitWrite(
         {
           cwd: repo.root,
+          lockOwnerToken: lock.lock.ownerToken,
           authorization: authorization(repo, { baseSha: candidateSha }),
           state,
         },
@@ -883,7 +899,7 @@ test("does not treat an unrelated commit as the pending result", async () => {
       git(repo.root, ["add", "--", "other.txt", "work.txt"]);
       git(repo.root, ["commit", "-m", "unrelated"]);
       const reconciled = await writeApi.reconcilePendingGitWrite(
-        { cwd: repo.root, state },
+        { cwd: repo.root, lockOwnerToken: lock.lock.ownerToken, state },
         signal,
       );
       assert.equal(reconciled.ok, false);
@@ -913,7 +929,7 @@ test("keeps unfinished intent when outcome persistence fails", async () => {
       stateApi.setRunStatePersistForTest({
         writeFile: async (handle, contents) => {
           writes += 1;
-          if (writes >= 2) {
+          if (writes >= 3) {
             throw new Error("fixture outcome write failure");
           }
           return handle.writeFile(contents, "utf8");
@@ -926,7 +942,7 @@ test("keeps unfinished intent when outcome persistence fails", async () => {
             kind: "git_commit",
             actionId: "commit-1",
             message: "candidate",
-            evidence: await currentEvidence(repo, "verify-1"),
+            evidence: await verifiedEvidence(repo),
             state,
           }),
           signal,
@@ -942,7 +958,7 @@ test("keeps unfinished intent when outcome persistence fails", async () => {
       const loaded = await stateApi.loadRun(state);
       assert.equal(loaded.unfinishedIntent, true);
       const reconciled = await writeApi.reconcilePendingGitWrite(
-        { cwd: repo.root, state },
+        { cwd: repo.root, lockOwnerToken: lock.lock.ownerToken, state },
         signal,
       );
       assert.equal(reconciled.status, "completed_unrecorded");
@@ -955,29 +971,28 @@ test("refuses push when the remote branch changed first", async () => {
     const signal = new AbortController().signal;
     await writeFile(join(repo.root, "work.txt"), "work\n");
     await withLock(repo, async (lock) => {
-      const staged = await gitApi.stageAuthorizedFiles(
-        writeRequest(repo, lock, { files: ["work.txt"] }),
+      const state = await initializeFixtureRun(repo);
+      const stagedWrite = await writeApi.runAuthorizedGitWrite(
+        writeRequest(repo, lock, {
+          kind: "git_stage",
+          actionId: "stage-remote",
+          files: ["work.txt"],
+          state,
+        }),
         signal,
       );
-      assert.equal(staged.ok, true);
-      const evidence = await currentEvidence(repo);
-      const committed = await gitApi.commitAuthorized(
+      assert.equal(stagedWrite.ok, true);
+      const committed = await writeApi.runAuthorizedGitWrite(
         writeRequest(repo, lock, {
+          kind: "git_commit",
+          actionId: "commit-remote",
           message: "candidate",
-          evidence,
+          evidence: await verifiedEvidence(repo),
+          state,
         }),
         signal,
       );
       assert.equal(committed.ok, true);
-      const state = await initializeFixtureRun(repo);
-      const persisted = await persistCandidate(
-        state,
-        "commit-remote",
-        repo,
-        committed,
-        evidence,
-      );
-      assert.equal(persisted.ok, true);
 
       const other = await mkdtemp(join(tmpdir(), "orcell-git-other-"));
       try {
@@ -992,10 +1007,8 @@ test("refuses push when the remote branch changed first", async () => {
           writeRequest(repo, lock, {
             expectedHead: committed.candidateSha,
             candidateSha: committed.candidateSha,
-            verifiedCandidateSha: committed.candidateSha,
             expectedRemoteSha: repo.baseSha,
-            commitOutcomeRef: persisted.commitOutcomeRef,
-            verificationEvidenceRef: persisted.verificationEvidenceRef,
+            state,
           }),
           signal,
         );
@@ -1021,7 +1034,7 @@ test("refuses push when caller SHAs match without persisted candidate evidence",
       const committed = await gitApi.commitAuthorized(
         writeRequest(repo, lock, {
           message: "candidate",
-          evidence: await currentEvidence(repo),
+          evidence: await verifiedEvidence(repo),
         }),
         signal,
       );
@@ -1122,7 +1135,7 @@ test("blocks reconciliation when intent evidence is modified", async () => {
       intentEvidence.expectedHead = "0".repeat(40);
       await writeFile(logRef, `${JSON.stringify(intentEvidence, null, 2)}\n`);
       const reconciled = await writeApi.reconcilePendingGitWrite(
-        { cwd: repo.root, state },
+        { cwd: repo.root, lockOwnerToken: lock.lock.ownerToken, state },
         signal,
       );
       assert.equal(reconciled.ok, false);
@@ -1257,7 +1270,7 @@ test("blocks recovery when HEAD is unchanged but workspace content changed", asy
       });
       await writeFile(join(repo.root, "work.txt"), "changed-after-intent\n");
       const reconciled = await writeApi.reconcilePendingGitWrite(
-        { cwd: repo.root, state },
+        { cwd: repo.root, lockOwnerToken: lock.lock.ownerToken, state },
         signal,
       );
       assert.equal(reconciled.ok, false);
@@ -1289,7 +1302,7 @@ test("recovers the candidate SHA after a recorded commit outcome", async () => {
           kind: "git_commit",
           actionId: "commit-recover",
           message: "candidate",
-          evidence: await currentEvidence(repo, "verify-recover"),
+          evidence: await verifiedEvidence(repo),
           state,
         }),
         signal,
@@ -1304,6 +1317,232 @@ test("recovers the candidate SHA after a recorded commit outcome", async () => {
       assert.equal(outcome.evidence.parent, repo.baseSha);
       assert.equal(typeof outcome.evidence.tree, "string");
       assert.equal(typeof outcome.evidence.verificationEvidenceRef, "string");
+      assert.equal(loaded.state.testEvidence.hash, outcome.evidence.verificationEvidenceHash);
     });
+  });
+});
+
+test("does not recover a commit as success when verification evidence is missing", async () => {
+  await withRepo(async (repo) => {
+    const signal = new AbortController().signal;
+    const state = await initializeFixtureRun(repo);
+    await writeFile(join(repo.root, "work.txt"), "work\n");
+    await withLock(repo, async (lock) => {
+      const staged = await writeApi.runAuthorizedGitWrite(
+        writeRequest(repo, lock, {
+          kind: "git_stage",
+          actionId: "stage-missing",
+          files: ["work.txt"],
+          state,
+        }),
+        signal,
+      );
+      assert.equal(staged.ok, true);
+
+      let writes = 0;
+      stateApi.setRunStatePersistForTest({
+        writeFile: async (handle, contents) => {
+          writes += 1;
+          if (writes >= 3) {
+            throw new Error("fixture outcome write failure");
+          }
+          return handle.writeFile(contents, "utf8");
+        },
+        rename,
+      });
+      try {
+        const committed = await writeApi.runAuthorizedGitWrite(
+          writeRequest(repo, lock, {
+            kind: "git_commit",
+            actionId: "commit-missing",
+            message: "candidate",
+            evidence: await verifiedEvidence(repo),
+            state,
+          }),
+          signal,
+        );
+        assert.equal(committed.reason, "outcome_persist_failed");
+      } finally {
+        stateApi.setRunStatePersistForTest(null);
+      }
+
+      const loaded = await stateApi.loadRun(state);
+      await rm(loaded.state.testEvidence.logRef);
+      const reconciled = await writeApi.reconcilePendingGitWrite(
+        writeRequest(repo, lock, { state }),
+        signal,
+      );
+      assert.equal(reconciled.ok, false);
+      assert.equal(reconciled.reason, "blocked");
+      const after = await stateApi.loadRun(state);
+      assert.equal(after.unfinishedIntent, true);
+    });
+  });
+});
+
+test("rejects a commit outcome from another run", async () => {
+  await withRepo(async (repo) => {
+    const signal = new AbortController().signal;
+    const state = await initializeFixtureRun(repo);
+    await writeFile(join(repo.root, "work.txt"), "work\n");
+    await withLock(repo, async (lock) => {
+      await writeApi.runAuthorizedGitWrite(
+        writeRequest(repo, lock, {
+          kind: "git_stage",
+          actionId: "stage-run-a",
+          files: ["work.txt"],
+          state,
+        }),
+        signal,
+      );
+      const committed = await writeApi.runAuthorizedGitWrite(
+        writeRequest(repo, lock, {
+          kind: "git_commit",
+          actionId: "commit-run-a",
+          message: "candidate",
+          evidence: await verifiedEvidence(repo),
+          state,
+        }),
+        signal,
+      );
+      assert.equal(committed.ok, true);
+      const otherPlan = planApi.parsePlan(`# Other
+
+## Manifest
+
+\`\`\`json
+{
+  "planId": "other-plan",
+  "phases": [
+    {
+      "phaseId": "fixture.1",
+      "goal": "Commit a fixture.",
+      "scope": "Fixture repo only.",
+      "constraints": "No real repository mutation.",
+      "acceptance": ["The candidate is pushed."]
+    }
+  ]
+}
+\`\`\`
+`);
+      await stateApi.initializeRun({
+        stateRoot: state.stateRoot,
+        planId: otherPlan.plan.planId,
+        runId: "run-other",
+        plan: otherPlan.plan,
+        planHash: otherPlan.hash,
+        workspace: repo.canonicalRoot,
+        branch: "main",
+      });
+      const otherState = {
+        stateRoot: state.stateRoot,
+        planId: otherPlan.plan.planId,
+        runId: "run-other",
+        planHash: otherPlan.hash,
+      };
+      await lock.release();
+      const otherLock = await lockApi.acquireWorkspaceLock({
+        cwd: repo.root,
+        planId: otherPlan.plan.planId,
+        runId: "run-other",
+      });
+      assert.equal(otherLock.ok, true);
+      try {
+        const pushed = await gitApi.pushAuthorized(
+          writeRequest(repo, otherLock, {
+            expectedHead: committed.candidateSha,
+            candidateSha: committed.candidateSha,
+            expectedRemoteSha: repo.baseSha,
+            commitOutcomeRef: committed.commitOutcomeRef,
+            state: otherState,
+          }),
+          signal,
+        );
+        assert.equal(pushed.ok, false);
+        assert.equal(pushed.reason, "unverified_candidate");
+        assert.equal(git(repo.remote, ["rev-parse", "refs/heads/main"]), repo.baseSha);
+      } finally {
+        await otherLock.release();
+      }
+    });
+  });
+});
+
+test("rejects evidence that is not registered in the checkpoint", async () => {
+  await withRepo(async (repo) => {
+    const signal = new AbortController().signal;
+    const state = await initializeFixtureRun(repo);
+    await writeFile(join(repo.root, "work.txt"), "work\n");
+    await withLock(repo, async (lock) => {
+      const staged = await gitApi.stageAuthorizedFiles(
+        writeRequest(repo, lock, { files: ["work.txt"] }),
+        signal,
+      );
+      assert.equal(staged.ok, true);
+      const evidence = await verifiedEvidence(repo);
+      const committed = await gitApi.commitAuthorized(
+        writeRequest(repo, lock, {
+          message: "candidate",
+          evidence,
+        }),
+        signal,
+      );
+      assert.equal(committed.ok, true);
+      const persisted = await persistCandidate(
+        state,
+        "commit-unregistered",
+        repo,
+        committed,
+        evidence,
+      );
+      assert.equal(persisted.ok, true);
+      const pushed = await gitApi.pushAuthorized(
+        writeRequest(repo, lock, {
+          expectedHead: committed.candidateSha,
+          candidateSha: committed.candidateSha,
+          expectedRemoteSha: repo.baseSha,
+          commitOutcomeRef: persisted.commitOutcomeRef,
+          verificationEvidenceRef: persisted.verificationEvidenceRef,
+          state,
+        }),
+        signal,
+      );
+      assert.equal(pushed.ok, false);
+      assert.equal(pushed.reason, "unverified_candidate");
+    });
+  });
+});
+
+test("refuses git writes and checkpoint updates when the lock run does not match", async () => {
+  await withRepo(async (repo) => {
+    const signal = new AbortController().signal;
+    const state = await initializeFixtureRun(repo);
+    await writeFile(join(repo.root, "work.txt"), "work\n");
+    const acquired = await lockApi.acquireWorkspaceLock({
+      cwd: repo.root,
+      planId: "other-plan",
+      runId: "run-other",
+    });
+    assert.equal(acquired.ok, true);
+    try {
+      const staged = await writeApi.runAuthorizedGitWrite(
+        writeRequest(repo, acquired, {
+          kind: "git_stage",
+          actionId: "stage-mismatch",
+          files: ["work.txt"],
+          state,
+        }),
+        signal,
+      );
+      assert.equal(staged.ok, false);
+      assert.equal(staged.reason, "lock_required");
+      const inspection = await gitApi.inspectGit({ cwd: repo.root }, signal);
+      assert.equal(inspection.staged.length, 0);
+      const loaded = await stateApi.loadRun(state);
+      assert.equal(loaded.unfinishedIntent, false);
+      assert.equal(loaded.state.history.length, 1);
+    } finally {
+      await acquired.release();
+    }
   });
 });

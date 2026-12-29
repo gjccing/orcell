@@ -360,7 +360,9 @@ export async function reconcileGitWrite(request, signal) {
   }
   if (
     inspection.canonicalRoot !== intent.workspace ||
-    inspection.branch !== intent.branch
+    inspection.branch !== intent.branch ||
+    (request.planId !== undefined && intent.planId !== request.planId) ||
+    (request.runId !== undefined && intent.runId !== request.runId)
   ) {
     return blocked("identity_mismatch", inspection);
   }
@@ -532,6 +534,8 @@ export function verifyIntentEvidence(intent, pending) {
     typeof intent.actionId !== "string" ||
     intent.actionId !== pending.actionId ||
     intent.operation !== pending.kind ||
+    typeof intent.planId !== "string" ||
+    typeof intent.runId !== "string" ||
     typeof intent.workspace !== "string" ||
     typeof intent.branch !== "string" ||
     typeof intent.expectedHead !== "string" ||
@@ -554,7 +558,42 @@ export function verifyIntentEvidence(intent, pending) {
 }
 
 async function confirmPersistedCandidate(request, inspection, signal) {
-  const outcomeRead = await readGitEvidence(request.commitOutcomeRef);
+  const { loadRun } = await import("./run-state.mjs");
+  if (request.state === undefined || request.state === null) {
+    return blocked("unverified_candidate", inspection);
+  }
+  const loaded = await loadRun(request.state);
+  if (!loaded.ok) {
+    return blocked("unverified_candidate", inspection);
+  }
+  const lastCommit = [...loaded.state.history]
+    .reverse()
+    .find(
+      (entry) => entry.kind === "git_commit" && entry.actionStatus === "outcome",
+    );
+  if (
+    lastCommit === undefined ||
+    typeof lastCommit.logRef !== "string" ||
+    lastCommit.logRef.trim() === ""
+  ) {
+    return blocked("unverified_candidate", inspection);
+  }
+  if (
+    request.commitOutcomeRef !== undefined &&
+    request.commitOutcomeRef !== lastCommit.logRef
+  ) {
+    return blocked("unverified_candidate", inspection);
+  }
+  const checkpoint = loaded.state.testEvidence;
+  if (
+    checkpoint === null ||
+    typeof checkpoint.logRef !== "string" ||
+    typeof checkpoint.hash !== "string" ||
+    !HASH_PATTERN.test(checkpoint.hash)
+  ) {
+    return blocked("unverified_candidate", inspection);
+  }
+  const outcomeRead = await readGitEvidence(lastCommit.logRef);
   if (!outcomeRead.ok) {
     return blocked(
       outcomeRead.reason === "missing_intent_evidence"
@@ -566,6 +605,9 @@ async function confirmPersistedCandidate(request, inspection, signal) {
   const outcome = outcomeRead.evidence;
   if (
     outcome.kind !== "git_commit_outcome" ||
+    outcome.planId !== loaded.state.planId ||
+    outcome.runId !== loaded.state.runId ||
+    outcome.actionId !== lastCommit.actionId ||
     typeof outcome.candidateSha !== "string" ||
     !SHA_PATTERN.test(outcome.candidateSha) ||
     typeof outcome.parent !== "string" ||
@@ -580,13 +622,20 @@ async function confirmPersistedCandidate(request, inspection, signal) {
   }
   if (
     outcome.workspace !== inspection.canonicalRoot ||
-    outcome.branch !== inspection.branch
+    outcome.branch !== inspection.branch ||
+    loaded.state.candidateSha !== outcome.candidateSha ||
+    checkpoint.logRef !== outcome.verificationEvidenceRef ||
+    checkpoint.hash !== outcome.verificationEvidenceHash
   ) {
     return blocked("identity_mismatch", inspection);
   }
-  const evidenceRef =
-    request.verificationEvidenceRef ?? outcome.verificationEvidenceRef;
-  const evidenceRead = await readGitEvidence(evidenceRef);
+  if (
+    request.verificationEvidenceRef !== undefined &&
+    request.verificationEvidenceRef !== checkpoint.logRef
+  ) {
+    return blocked("unverified_candidate", inspection);
+  }
+  const evidenceRead = await readGitEvidence(checkpoint.logRef);
   if (!evidenceRead.ok) {
     return blocked(
       evidenceRead.reason === "missing_intent_evidence"
@@ -598,6 +647,10 @@ async function confirmPersistedCandidate(request, inspection, signal) {
   const evidence = evidenceRead.evidence;
   if (
     evidence.kind !== "verification_evidence" ||
+    evidence.planId !== loaded.state.planId ||
+    evidence.runId !== loaded.state.runId ||
+    evidence.actionId !== lastCommit.actionId ||
+    evidence.hash !== checkpoint.hash ||
     evidence.hash !== outcome.verificationEvidenceHash ||
     evidence.passed !== true ||
     evidence.failed !== 0 ||
@@ -698,14 +751,17 @@ async function authorizeWrite(request, operation, signal) {
   if (typeof request.lockOwnerToken !== "string" || request.lockOwnerToken.trim() === "") {
     return blocked("lock_required");
   }
+  if (typeof request.planId !== "string" || request.planId.trim() === "") {
+    return blocked("lock_required");
+  }
+  if (typeof request.runId !== "string" || request.runId.trim() === "") {
+    return blocked("lock_required");
+  }
   if (typeof request.expectedHead !== "string" || !SHA_PATTERN.test(request.expectedHead)) {
     return blocked("expected_head_required");
   }
   const { readWorkspaceLock } = await import("./workspace-lock.mjs");
   const lock = await readWorkspaceLock({ cwd: request.cwd }, signal);
-  if (!lock.ok || lock.lock.ownerToken !== request.lockOwnerToken) {
-    return blocked("lock_required");
-  }
   const inspection = await inspectGit(
     {
       cwd: request.cwd,
@@ -714,6 +770,15 @@ async function authorizeWrite(request, operation, signal) {
     },
     signal,
   );
+  if (
+    !lock.ok ||
+    lock.lock.ownerToken !== request.lockOwnerToken ||
+    lock.lock.workspace !== inspection.canonicalRoot ||
+    lock.lock.planId !== request.planId ||
+    lock.lock.runId !== request.runId
+  ) {
+    return blocked("lock_required", inspection);
+  }
   if (inspection.remoteQuery === "failed" && operation === "push") {
     return blocked("remote_unavailable", inspection);
   }

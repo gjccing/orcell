@@ -20,12 +20,24 @@ Read [AGENTS.md](../AGENTS.md), [progress.json](progress.json), the assigned rol
 
 The original Phase 1 drafts explain design intent. For shipped signatures consult exports, code and contract tests. Raise conflicts explicitly. Current CLI commands are validate, build, exec and status. Use `.workflow/` today. The proposed `.orcell/`, project config, XML step imports, local agents and macros are future work. No alias or run command is scheduled.
 
+## Current manual workflow
+
+This is the current Development Workflow coordination. It is not an Orcell Core limit.
+
+- Development is single-threaded. The owner coordinates the workflow by hand.
+- Work directly on the assigned branch. Do not create an extra branch or pull request.
+- Do not call Codex or another agent for review.
+- Cursor implements and tests.
+- After verification passes, commit and push directly.
+- Independent static review is done by an external reviewer.
+- Wait for the owner to send the next prompt.
+
 ## Loop
 
 1. [Architect](roles/architect.md) and owner settle scope. [Planner](roles/planner.md) produces a self-contained [implementation prompt](templates/implement.md).
 2. If blocked, use the [decision request](templates/decision.md). Capture the owner's answer in the active spec or a decision record. Resume from the same phase and baseline.
 3. [Implementer](roles/implementer.md) runs the checks and returns the base and candidate SHAs, or a local diff when push is unauthorized.
-4. [Reviewer](roles/reviewer.md) reads the complete changed diff and returns the [review verdict](templates/review.md). If blocked, issue the [fix prompt](templates/fix.md) for the same phase. Verify both the fix delta and cumulative phase diff.
+4. Independent static review is performed by an external reviewer, who reads the complete changed diff and returns the [review verdict](templates/review.md). If blocked, issue the [fix prompt](templates/fix.md) for the same phase. Verify both the fix delta and cumulative phase diff.
 5. After PASS record the reviewed SHA and evidence. The planner may prepare the next approved phase. Only an explicit owner mandate permits automatic progression. At the end notify the owner, list open risks and wait for acceptance.
 
 ## State and cost
