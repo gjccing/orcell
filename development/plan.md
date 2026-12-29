@@ -1,6 +1,6 @@
 # Development plan contract
 
-A development plan is one Markdown file. Shared workflow, adapters, roles, templates and recovery read that file. The plan describes work. It does not grant Git authority or enlarge an earlier owner authorization.
+A development plan is one Markdown file. It is a Development Workflow business contract, not an Orcell Core or general workflow specification. The caller supplies the plan path. Shared workflow, adapters, roles, templates and recovery read that file. The plan describes work. It does not grant Git authority or enlarge an earlier owner authorization.
 
 ## Manifest position
 

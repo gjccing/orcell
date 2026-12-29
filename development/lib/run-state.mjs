@@ -1,12 +1,13 @@
 import { randomBytes } from "node:crypto";
-import { mkdir, open, readFile, rename, unlink } from "node:fs/promises";
+import { lstat, mkdir, open, readFile, realpath, rename, unlink } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { isSafeIdentifier } from "./plan.mjs";
 
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 const UTC_INSTANT =
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
 const SHA_PATTERN = /^[0-9a-f]{40}$/;
+const PLAN_HASH_PATTERN = /^[0-9a-f]{64}$/;
 const STATUSES = new Set([
   "initialized",
   "running",
@@ -38,6 +39,7 @@ const STATE_KEYS = [
   "failureReason",
   "resumeAt",
   "updatedAt",
+  "history",
 ];
 const UPDATE_KEYS = [
   "workspace",
@@ -57,6 +59,24 @@ const UPDATE_KEYS = [
   "failureReason",
   "resumeAt",
 ];
+const INTENT_METADATA_KEYS = [
+  "status",
+  "pendingDecision",
+  "failureReason",
+  "resumeAt",
+];
+const HISTORY_KEYS = [
+  "at",
+  "event",
+  "actionId",
+  "kind",
+  "phase",
+  "stage",
+  "actionStatus",
+  "outcome",
+  "logRef",
+  "status",
+];
 const FORBIDDEN_KEYS = [
   "apiKey",
   "authorization",
@@ -73,34 +93,40 @@ export function setRunStatePersistForTest(hooks) {
   persistForTests = hooks;
 }
 
-export function runStateDirectory(workspaceRoot, planId, runId) {
-  const root = requireWorkspaceRoot(workspaceRoot);
+export function defaultDevelopmentStateRoot(workspaceRoot) {
+  return join(requireAbsolute(workspaceRoot, "workspaceRoot"), ".workflow", "development");
+}
+
+export function runStateDirectory(stateRoot, planId, runId) {
+  const root = requireAbsolute(stateRoot, "stateRoot");
   requireSafeId(planId, "planId");
   requireSafeId(runId, "runId");
-  const directory = resolve(root, ".workflow", "development", planId, runId);
-  const allowed = resolve(root, ".workflow", "development");
-  if (directory !== allowed && !directory.startsWith(`${allowed}${sep}`)) {
-    throw new Error("Run state path escaped the development state directory");
+  const directory = resolve(root, planId, runId);
+  if (directory !== root && !directory.startsWith(`${root}${sep}`)) {
+    throw new Error("Run state path escaped the state root");
   }
   return directory;
 }
 
 export async function loadRun(request) {
-  const location = locate(request);
-  const loaded = await readState(location.statePath);
+  const location = await locate(request);
+  const loaded = await readState(location);
   if (!loaded.ok) {
     return loaded;
   }
-  if (
-    request.planHash !== undefined &&
-    loaded.state.planHash !== request.planHash
-  ) {
-    return {
-      ok: false,
-      reason: "plan_changed",
-      state: loaded.state,
-      unfinishedIntent: hasUnfinishedIntent(loaded.state),
-    };
+  if (request.planHash !== undefined) {
+    const planHash = normalizePlanHash(request.planHash);
+    if (planHash === null) {
+      return fail("invalid_plan_hash");
+    }
+    if (loaded.state.planHash !== planHash) {
+      return {
+        ok: false,
+        reason: "plan_changed",
+        state: loaded.state,
+        unfinishedIntent: hasUnfinishedIntent(loaded.state),
+      };
+    }
   }
   return {
     ok: true,
@@ -110,9 +136,10 @@ export async function loadRun(request) {
 }
 
 export async function initializeRun(request) {
-  const location = locate(request);
-  if (typeof request.planHash !== "string" || request.planHash.trim() === "") {
-    return fail("invalid_request");
+  const location = await locate(request);
+  const planHash = normalizePlanHash(request.planHash);
+  if (planHash === null) {
+    return fail("invalid_plan_hash");
   }
   if (request.plan === null || typeof request.plan !== "object") {
     return fail("invalid_request");
@@ -124,7 +151,7 @@ export async function initializeRun(request) {
     return fail("invalid_request");
   }
 
-  const existing = await readState(location.statePath);
+  const existing = await readState(location);
   if (existing.ok) {
     if (existing.state.status === "completed") {
       return { ok: false, reason: "completed_run", state: existing.state };
@@ -139,7 +166,7 @@ export async function initializeRun(request) {
   const state = {
     schemaVersion: SCHEMA_VERSION,
     planId: location.planId,
-    planHash: request.planHash,
+    planHash,
     runId: location.runId,
     workspace: optionalText(request.workspace),
     branch: optionalText(request.branch),
@@ -159,35 +186,35 @@ export async function initializeRun(request) {
     failureReason: null,
     resumeAt: null,
     updatedAt: timestamp,
+    history: [
+      historyEvent({
+        at: timestamp,
+        event: "initialized",
+        phase: request.plan.phases[0].phaseId,
+        stage: null,
+        status: "initialized",
+      }),
+    ],
   };
 
+  const checked = validateState(state);
+  if (!checked.ok) {
+    return fail("invalid_state");
+  }
+
   try {
-    await writeState(location.statePath, state);
-    await appendHistory(location.historyPath, {
-      at: timestamp,
-      event: "initialized",
-      status: state.status,
-      logRef: null,
-    });
+    await writeCheckpoint(location.statePath, checked.state);
   } catch {
     return fail("persist_failed");
   }
 
-  return { ok: true, state, unfinishedIntent: false };
+  return { ok: true, state: checked.state, unfinishedIntent: false };
 }
 
 export async function updateRun(request) {
   const current = await loadMutable(request);
   if (!current.ok) {
     return current;
-  }
-  if (hasUnfinishedIntent(current.state) && request.allowUnfinishedIntent !== true) {
-    return {
-      ok: false,
-      reason: "unfinished_intent",
-      state: current.state,
-      unfinishedIntent: true,
-    };
   }
 
   const patch = request.patch;
@@ -197,11 +224,40 @@ export async function updateRun(request) {
   if (containsForbidden(patch) || !hasOnlyAllowedKeys(patch, UPDATE_KEYS)) {
     return fail("invalid_patch");
   }
+  if (hasUnfinishedIntent(current.state) && !isIntentMetadataPatch(patch)) {
+    return {
+      ok: false,
+      reason: "unfinished_intent",
+      state: current.state,
+      unfinishedIntent: true,
+    };
+  }
+  if (identityChanged(current.state.workspace, patch, "workspace")) {
+    return fail("identity_locked");
+  }
+  if (identityChanged(current.state.branch, patch, "branch")) {
+    return fail("identity_locked");
+  }
 
+  const timestamp = nowIso();
   const next = {
     ...current.state,
     ...normalizePatch(patch),
-    updatedAt: nowIso(),
+    updatedAt: timestamp,
+    history: [
+      ...current.state.history,
+      historyEvent({
+        at: timestamp,
+        event: hasUnfinishedIntent(current.state) ? "metadata" : "updated",
+        phase: patch.currentPhase ?? current.state.currentPhase,
+        stage:
+          patch.currentStage !== undefined
+            ? patch.currentStage
+            : current.state.currentStage,
+        status: patch.status ?? current.state.status,
+        logRef: logRefFrom({ ...current.state, ...normalizePatch(patch) }),
+      }),
+    ],
   };
   const checked = validateState(next);
   if (!checked.ok) {
@@ -209,13 +265,7 @@ export async function updateRun(request) {
   }
 
   try {
-    await writeState(current.location.statePath, checked.state);
-    await appendHistory(current.location.historyPath, {
-      at: checked.state.updatedAt,
-      event: "updated",
-      status: checked.state.status,
-      logRef: logRefFrom(checked.state),
-    });
+    await writeCheckpoint(current.location.statePath, checked.state);
   } catch {
     return fail("persist_failed");
   }
@@ -252,34 +302,55 @@ export async function saveIntent(request) {
   ) {
     return fail("invalid_intent");
   }
+  if (completedActionIds(current.state).has(intent.actionId)) {
+    return {
+      ok: false,
+      reason: "duplicate_action",
+      state: current.state,
+      unfinishedIntent: false,
+    };
+  }
 
   const timestamp = nowIso();
+  const pendingAction = {
+    actionId: intent.actionId,
+    kind: intent.kind,
+    status: "intent",
+    logRef: optionalText(intent.logRef),
+    recordedAt: timestamp,
+    outcome: null,
+  };
   const next = {
     ...current.state,
-    pendingAction: {
-      actionId: intent.actionId,
-      kind: intent.kind,
-      status: "intent",
-      logRef: optionalText(intent.logRef),
-      recordedAt: timestamp,
-      outcome: null,
-    },
+    pendingAction,
     updatedAt: timestamp,
+    history: [
+      ...current.state.history,
+      historyEvent({
+        at: timestamp,
+        event: "intent",
+        actionId: pendingAction.actionId,
+        kind: pendingAction.kind,
+        phase: current.state.currentPhase,
+        stage: current.state.currentStage,
+        actionStatus: "intent",
+        logRef: pendingAction.logRef,
+        status: current.state.status,
+      }),
+    ],
   };
+  const checked = validateState(next);
+  if (!checked.ok) {
+    return fail("invalid_intent");
+  }
 
   try {
-    await writeState(current.location.statePath, next);
-    await appendHistory(current.location.historyPath, {
-      at: timestamp,
-      event: "intent",
-      status: next.status,
-      logRef: next.pendingAction.logRef,
-    });
+    await writeCheckpoint(current.location.statePath, checked.state);
   } catch {
     return fail("persist_failed");
   }
 
-  return { ok: true, state: next, unfinishedIntent: true };
+  return { ok: true, state: checked.state, unfinishedIntent: true };
 }
 
 export async function saveOutcome(request) {
@@ -303,98 +374,151 @@ export async function saveOutcome(request) {
     Array.isArray(outcome) ||
     containsForbidden(outcome) ||
     outcome.actionId !== current.state.pendingAction.actionId ||
+    (outcome.kind !== undefined &&
+      outcome.kind !== current.state.pendingAction.kind) ||
     !isNonblank(outcome.result)
   ) {
     return fail("invalid_outcome");
   }
 
   const timestamp = nowIso();
+  const recordedOutcome = {
+    result: outcome.result,
+    recordedAt: timestamp,
+  };
+  const pendingAction = {
+    ...current.state.pendingAction,
+    status: "outcome",
+    logRef: optionalText(outcome.logRef) ?? current.state.pendingAction.logRef,
+    outcome: recordedOutcome,
+  };
   const next = {
     ...current.state,
-    pendingAction: {
-      ...current.state.pendingAction,
-      status: "outcome",
-      logRef: optionalText(outcome.logRef) ?? current.state.pendingAction.logRef,
-      outcome: {
-        result: outcome.result,
-        recordedAt: timestamp,
-      },
-    },
+    pendingAction,
     updatedAt: timestamp,
+    history: [
+      ...current.state.history,
+      historyEvent({
+        at: timestamp,
+        event: "outcome",
+        actionId: pendingAction.actionId,
+        kind: pendingAction.kind,
+        phase: current.state.currentPhase,
+        stage: current.state.currentStage,
+        actionStatus: "outcome",
+        outcome: recordedOutcome,
+        logRef: pendingAction.logRef,
+        status: current.state.status,
+      }),
+    ],
   };
+  const checked = validateState(next);
+  if (!checked.ok) {
+    return fail("invalid_outcome");
+  }
 
   try {
-    await writeState(current.location.statePath, next);
-    await appendHistory(current.location.historyPath, {
-      at: timestamp,
-      event: "outcome",
-      status: next.status,
-      logRef: next.pendingAction.logRef,
-    });
+    await writeCheckpoint(current.location.statePath, checked.state);
   } catch {
     return fail("persist_failed");
   }
 
-  return { ok: true, state: next, unfinishedIntent: false };
+  return { ok: true, state: checked.state, unfinishedIntent: false };
 }
 
 export async function loadHistory(request) {
-  const location = locate(request);
-  try {
-    const text = await readFile(location.historyPath, "utf8");
-    const entries = [];
-    for (const line of text.split(/\r?\n/)) {
-      if (line.trim() === "") {
-        continue;
-      }
-      try {
-        entries.push(JSON.parse(line));
-      } catch {
-        return fail("invalid_history");
-      }
-    }
-    return { ok: true, entries };
-  } catch (error) {
-    if (isEnoent(error)) {
+  const loaded = await loadRun(request);
+  if (!loaded.ok && loaded.reason !== "plan_changed") {
+    if (loaded.reason === "missing") {
       return { ok: true, entries: [] };
     }
-    return fail("persist_failed");
+    return loaded;
   }
+  return { ok: true, entries: loaded.state.history };
 }
 
 async function loadMutable(request) {
-  const loaded = await loadRun(request);
+  const planHash = normalizePlanHash(request.planHash);
+  if (planHash === null) {
+    return fail("invalid_plan_hash");
+  }
+  const loaded = await loadRun({ ...request, planHash });
   if (!loaded.ok) {
     return loaded;
   }
-  if (loaded.state.status === "completed" && request.allowCompleted !== true) {
+  if (loaded.state.status === "completed") {
     return { ok: false, reason: "completed_run", state: loaded.state };
   }
-  return { ...loaded, location: locate(request) };
+  return { ...loaded, location: await locate(request) };
 }
 
-function locate(request) {
+async function locate(request) {
   if (request === null || typeof request !== "object") {
     throw new Error("Run state request must be an object");
   }
-  const directory = runStateDirectory(
-    request.workspaceRoot,
+  const stateRoot = resolveStateRoot(request);
+  const directory = await resolveSafeRunDirectory(
+    stateRoot,
     request.planId,
     request.runId,
   );
   return {
     planId: request.planId,
     runId: request.runId,
+    stateRoot,
     directory,
     statePath: join(directory, "state.json"),
-    historyPath: join(directory, "history.jsonl"),
   };
 }
 
-async function readState(statePath) {
+function resolveStateRoot(request) {
+  if (request.stateRoot !== undefined) {
+    return requireAbsolute(request.stateRoot, "stateRoot");
+  }
+  if (request.workspaceRoot !== undefined) {
+    return defaultDevelopmentStateRoot(request.workspaceRoot);
+  }
+  throw new Error("Run state requires an absolute stateRoot");
+}
+
+async function resolveSafeRunDirectory(stateRoot, planId, runId) {
+  const allowedRoot = (await realpathIfExists(stateRoot)) ?? resolve(stateRoot);
+  const directory = runStateDirectory(allowedRoot, planId, runId);
+  await assertContained(allowedRoot, resolve(allowedRoot, planId));
+  await assertContained(allowedRoot, directory);
+  return directory;
+}
+
+async function assertContained(allowedRoot, target) {
+  const real = await realpathIfExists(target);
+  if (real === null) {
+    const resolved = resolve(target);
+    if (resolved !== allowedRoot && !resolved.startsWith(`${allowedRoot}${sep}`)) {
+      throw new Error("Run state path escaped the state root");
+    }
+    return;
+  }
+  if (real !== allowedRoot && !real.startsWith(`${allowedRoot}${sep}`)) {
+    throw new Error("Run state path escaped the state root");
+  }
+}
+
+async function realpathIfExists(target) {
+  try {
+    await lstat(target);
+    return await realpath(target);
+  } catch (error) {
+    if (isEnoent(error)) {
+      return null;
+    }
+    throw error;
+  }
+}
+
+async function readState(location) {
   let text;
   try {
-    text = await readFile(statePath, "utf8");
+    text = await readFile(location.statePath, "utf8");
   } catch (error) {
     if (isEnoent(error)) {
       return fail("missing");
@@ -413,6 +537,12 @@ async function readState(statePath) {
   if (!checked.ok) {
     return fail(checked.reason);
   }
+  if (
+    checked.state.planId !== location.planId ||
+    checked.state.runId !== location.runId
+  ) {
+    return fail("identity_mismatch");
+  }
   return { ok: true, state: checked.state };
 }
 
@@ -429,8 +559,7 @@ function validateState(value) {
   if (
     !isSafeIdentifier(value.planId) ||
     !isSafeIdentifier(value.runId) ||
-    typeof value.planHash !== "string" ||
-    value.planHash.trim() === "" ||
+    !isPlanHash(value.planHash) ||
     !isOptionalText(value.workspace) ||
     !isOptionalText(value.branch) ||
     !isSafeIdentifier(value.currentPhase) ||
@@ -448,11 +577,59 @@ function validateState(value) {
     !isOptionalVerdict(value.reviewVerdict) ||
     !isOptionalText(value.failureReason) ||
     !isOptionalInstant(value.resumeAt) ||
-    !isUtcInstant(value.updatedAt)
+    !isUtcInstant(value.updatedAt) ||
+    !isHistory(value.history)
   ) {
     return { ok: false, reason: "invalid_state" };
   }
   return { ok: true, state: value };
+}
+
+function isHistory(value) {
+  return Array.isArray(value) && value.every(isHistoryEvent);
+}
+
+function isHistoryEvent(value) {
+  if (
+    value === null ||
+    typeof value !== "object" ||
+    Array.isArray(value) ||
+    !hasExactKeys(value, HISTORY_KEYS) ||
+    !isUtcInstant(value.at) ||
+    !isNonblank(value.event) ||
+    !(value.actionId === null || isSafeIdentifier(value.actionId)) ||
+    !isOptionalText(value.kind) ||
+    !isSafeIdentifier(value.phase) ||
+    !isOptionalText(value.stage) ||
+    !(
+      value.actionStatus === null ||
+      value.actionStatus === "intent" ||
+      value.actionStatus === "outcome"
+    ) ||
+    !isOptionalText(value.logRef) ||
+    !STATUSES.has(value.status)
+  ) {
+    return false;
+  }
+  if (value.actionStatus === "outcome") {
+    return isOutcomeMetadata(value.outcome);
+  }
+  return value.outcome === null;
+}
+
+function historyEvent(fields) {
+  return {
+    at: fields.at,
+    event: fields.event,
+    actionId: fields.actionId ?? null,
+    kind: fields.kind ?? null,
+    phase: fields.phase,
+    stage: fields.stage ?? null,
+    actionStatus: fields.actionStatus ?? null,
+    outcome: fields.outcome ?? null,
+    logRef: fields.logRef ?? null,
+    status: fields.status,
+  };
 }
 
 function normalizePatch(patch) {
@@ -465,21 +642,40 @@ function normalizePatch(patch) {
   return next;
 }
 
-async function writeState(statePath, state) {
-  await atomicWrite(statePath, `${JSON.stringify(state, null, 2)}\n`);
+function isIntentMetadataPatch(patch) {
+  if (!hasOnlyAllowedKeys(patch, INTENT_METADATA_KEYS)) {
+    return false;
+  }
+  if (
+    patch.status !== undefined &&
+    patch.status !== "paused" &&
+    patch.status !== "blocked"
+  ) {
+    return false;
+  }
+  return true;
 }
 
-async function appendHistory(historyPath, entry) {
-  let previous = "";
-  try {
-    previous = await readFile(historyPath, "utf8");
-  } catch (error) {
-    if (!isEnoent(error)) {
-      throw error;
+function identityChanged(current, patch, field) {
+  return (
+    current !== null &&
+    Object.prototype.hasOwnProperty.call(patch, field) &&
+    patch[field] !== current
+  );
+}
+
+function completedActionIds(state) {
+  const ids = new Set();
+  for (const entry of state.history) {
+    if (entry.actionStatus === "outcome" && entry.actionId !== null) {
+      ids.add(entry.actionId);
     }
   }
-  const next = `${previous}${JSON.stringify(entry)}\n`;
-  await atomicWrite(historyPath, next);
+  return ids;
+}
+
+async function writeCheckpoint(statePath, state) {
+  await atomicWrite(statePath, `${JSON.stringify(state, null, 2)}\n`);
 }
 
 function currentPersist() {
@@ -538,11 +734,11 @@ function logRefFrom(state) {
   return null;
 }
 
-function requireWorkspaceRoot(workspaceRoot) {
-  if (typeof workspaceRoot !== "string" || !isAbsolute(workspaceRoot)) {
-    throw new Error("Run state workspaceRoot must be an absolute path");
+function requireAbsolute(value, field) {
+  if (typeof value !== "string" || !isAbsolute(value)) {
+    throw new Error(`Run state ${field} must be an absolute path`);
   }
-  return resolve(workspaceRoot);
+  return resolve(value);
 }
 
 function requireSafeId(value, field) {
@@ -559,6 +755,17 @@ function optionalText(value) {
     throw new Error("Run state optional text must be a string");
   }
   return value;
+}
+
+function normalizePlanHash(value) {
+  if (typeof value !== "string" || !PLAN_HASH_PATTERN.test(value)) {
+    return null;
+  }
+  return value;
+}
+
+function isPlanHash(value) {
+  return typeof value === "string" && PLAN_HASH_PATTERN.test(value);
 }
 
 function isOptionalText(value) {
@@ -634,13 +841,17 @@ function isOptionalAction(value) {
   if (value.status === "intent") {
     return value.outcome === null;
   }
+  return isOutcomeMetadata(value.outcome);
+}
+
+function isOutcomeMetadata(value) {
   return (
-    value.outcome !== null &&
-    typeof value.outcome === "object" &&
-    !Array.isArray(value.outcome) &&
-    hasExactKeys(value.outcome, ["result", "recordedAt"]) &&
-    isNonblank(value.outcome.result) &&
-    isUtcInstant(value.outcome.recordedAt)
+    value !== null &&
+    typeof value === "object" &&
+    !Array.isArray(value) &&
+    hasExactKeys(value, ["result", "recordedAt"]) &&
+    isNonblank(value.result) &&
+    isUtcInstant(value.recordedAt)
   );
 }
 

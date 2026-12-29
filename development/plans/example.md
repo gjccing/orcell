@@ -13,7 +13,7 @@
       "constraints": "Do not change Orcell core, XML syntax or package exports. Do not grant Git authority from this plan.",
       "acceptance": [
         "A valid plan loads with a stable content hash.",
-        "Run state initializes under .workflow/development/{planId}/{runId}/."
+        "Run state initializes under the caller-supplied state root."
       ]
     },
     {

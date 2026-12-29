@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -55,10 +55,12 @@ async function withTemp(run) {
   }
 }
 
-async function writePlan(directory, name, contents) {
-  const planPath = join(directory, name);
-  await writeFile(planPath, contents);
-  return planPath;
+function stateRootFor(workspaceRoot) {
+  return stateApi.defaultDevelopmentStateRoot(workspaceRoot);
+}
+
+function runDirectory(workspaceRoot, planId, runId) {
+  return stateApi.runStateDirectory(stateRootFor(workspaceRoot), planId, runId);
 }
 
 test("loads a valid plan and rejects illegal manifests", async () => {
@@ -232,6 +234,11 @@ test("isolates plan and run state and reloads checkpoints", async () => {
     });
     assert.equal(history.ok, true);
     assert.equal(history.entries.length >= 2, true);
+    assert.equal(history.entries[0].event, "initialized");
+    assert.equal(history.entries[0].phase, "fixture.1");
+    assert.equal(history.entries.at(-1).event, "updated");
+    assert.equal(history.entries.at(-1).phase, "fixture.1");
+    assert.equal(history.entries.at(-1).stage, "implement");
   });
 });
 
@@ -268,7 +275,7 @@ test("rejects a changed plan hash and preserves corrupt or completed state", asy
     assert.equal(blockedUpdate.reason, "plan_changed");
 
     const statePath = join(
-      stateApi.runStateDirectory(workspaceRoot, plan.plan.planId, "run-hash"),
+      runDirectory(workspaceRoot, plan.plan.planId, "run-hash"),
       "state.json",
     );
     const original = await readFile(statePath, "utf8");
@@ -322,6 +329,22 @@ test("rejects a changed plan hash and preserves corrupt or completed state", asy
     });
     assert.equal(reinitCompleted.ok, false);
     assert.equal(reinitCompleted.reason, "completed_run");
+    const mutateCompleted = await stateApi.updateRun({
+      workspaceRoot,
+      planId: plan.plan.planId,
+      runId: "run-hash",
+      planHash: plan.hash,
+      patch: { status: "running" },
+    });
+    assert.equal(mutateCompleted.reason, "completed_run");
+    const intentCompleted = await stateApi.saveIntent({
+      workspaceRoot,
+      planId: plan.plan.planId,
+      runId: "run-hash",
+      planHash: plan.hash,
+      intent: { actionId: "after-complete", kind: "agent_invoke" },
+    });
+    assert.equal(intentCompleted.reason, "completed_run");
     assert.equal(await readFile(statePath, "utf8"), completedBody);
   });
 });
@@ -370,6 +393,24 @@ test("keeps unfinished intent and original state after a failed write", async ()
       patch: { status: "running" },
     });
     assert.equal(blocked.reason, "unfinished_intent");
+    const skipPhase = await stateApi.updateRun({
+      workspaceRoot,
+      planId: plan.plan.planId,
+      runId: "run-intent",
+      planHash: plan.hash,
+      patch: { currentPhase: "fixture.2" },
+    });
+    assert.equal(skipPhase.reason, "unfinished_intent");
+    const paused = await stateApi.updateRun({
+      workspaceRoot,
+      planId: plan.plan.planId,
+      runId: "run-intent",
+      planHash: plan.hash,
+      patch: { status: "paused", failureReason: "waiting" },
+    });
+    assert.equal(paused.ok, true);
+    assert.equal(paused.unfinishedIntent, true);
+    assert.equal(paused.state.pendingAction.actionId, "invoke-1");
 
     const retry = await stateApi.saveIntent({
       workspaceRoot,
@@ -383,7 +424,7 @@ test("keeps unfinished intent and original state after a failed write", async ()
     });
     assert.equal(retry.reason, "unfinished_intent");
 
-    const stateDirectory = stateApi.runStateDirectory(
+    const stateDirectory = runDirectory(
       workspaceRoot,
       plan.plan.planId,
       "run-intent",
@@ -432,6 +473,17 @@ test("keeps unfinished intent and original state after a failed write", async ()
     assert.equal(outcome.ok, true);
     assert.equal(outcome.unfinishedIntent, false);
     assert.equal(outcome.state.pendingAction.status, "outcome");
+    const history = await stateApi.loadHistory({
+      workspaceRoot,
+      planId: plan.plan.planId,
+      runId: "run-intent",
+    });
+    const outcomeEvent = history.entries.find((entry) => entry.event === "outcome");
+    assert.equal(outcomeEvent.actionId, "invoke-1");
+    assert.equal(outcomeEvent.kind, "agent_invoke");
+    assert.equal(outcomeEvent.phase, "fixture.1");
+    assert.equal(outcomeEvent.actionStatus, "outcome");
+    assert.equal(outcomeEvent.outcome.result, "recorded");
   });
 });
 
@@ -441,12 +493,13 @@ test("rejects illegal identifiers before they can escape the state directory", a
     await mkdir(outside, { recursive: true });
     await writeFile(join(outside, "marker.txt"), "keep\n");
 
+    const stateRoot = stateRootFor(workspaceRoot);
     assert.throws(
-      () => stateApi.runStateDirectory(workspaceRoot, "../escape", "run-a"),
+      () => stateApi.runStateDirectory(stateRoot, "../escape", "run-a"),
       /safe identifier/,
     );
     assert.throws(
-      () => stateApi.runStateDirectory(workspaceRoot, "fixture-plan", "../../escape"),
+      () => stateApi.runStateDirectory(stateRoot, "fixture-plan", "../../escape"),
       /safe identifier/,
     );
     await assert.rejects(
@@ -500,5 +553,206 @@ test("rejects state that stores a prompt or raw agent response", async () => {
     });
     assert.equal(loaded.state.status, "initialized");
     assert.equal("prompt" in loaded.state, false);
+  });
+});
+
+test("keeps checkpoint state unchanged when the authoritative write fails", async () => {
+  await withTemp(async (workspaceRoot) => {
+    const plan = planApi.parsePlan(validPlanMarkdown());
+    const initialized = await stateApi.initializeRun({
+      workspaceRoot,
+      planId: plan.plan.planId,
+      runId: "run-atomic",
+      plan: plan.plan,
+      planHash: plan.hash,
+    });
+    const stateDirectory = runDirectory(workspaceRoot, plan.plan.planId, "run-atomic");
+    const statePath = join(stateDirectory, "state.json");
+    const before = await readFile(statePath, "utf8");
+    stateApi.setRunStatePersistForTest({
+      writeFile: async () => {
+        throw new Error("fixture checkpoint write failure");
+      },
+      rename: async () => {
+        throw new Error("rename must not run after a write failure");
+      },
+    });
+    const failed = await stateApi.updateRun({
+      workspaceRoot,
+      planId: plan.plan.planId,
+      runId: "run-atomic",
+      planHash: plan.hash,
+      patch: { status: "running", currentStage: "implement" },
+    });
+    assert.equal(failed.reason, "persist_failed");
+    assert.equal(await readFile(statePath, "utf8"), before);
+    const reloaded = JSON.parse(before);
+    assert.equal(reloaded.status, "initialized");
+    assert.equal(reloaded.history.length, initialized.state.history.length);
+    assert.equal(
+      (await readdir(stateDirectory)).some((name) => name.endsWith(".tmp")),
+      false,
+    );
+  });
+});
+
+test("rejects missing plan hashes, identity mismatches, and locked workspace identity", async () => {
+  await withTemp(async (workspaceRoot) => {
+    const plan = planApi.parsePlan(validPlanMarkdown());
+    const missingHash = await stateApi.initializeRun({
+      workspaceRoot,
+      planId: plan.plan.planId,
+      runId: "run-id",
+      plan: plan.plan,
+    });
+    assert.equal(missingHash.reason, "invalid_plan_hash");
+
+    await stateApi.initializeRun({
+      workspaceRoot,
+      planId: plan.plan.planId,
+      runId: "run-id",
+      plan: plan.plan,
+      planHash: plan.hash,
+      workspace: workspaceRoot,
+      branch: "rewrite/clean-restart",
+    });
+
+    const missingUpdateHash = await stateApi.updateRun({
+      workspaceRoot,
+      planId: plan.plan.planId,
+      runId: "run-id",
+      patch: { status: "running" },
+    });
+    assert.equal(missingUpdateHash.reason, "invalid_plan_hash");
+
+    const statePath = join(runDirectory(workspaceRoot, plan.plan.planId, "run-id"), "state.json");
+    const original = JSON.parse(await readFile(statePath, "utf8"));
+    original.planId = "other-plan";
+    await writeFile(statePath, `${JSON.stringify(original, null, 2)}\n`);
+    const mismatched = await stateApi.loadRun({
+      workspaceRoot,
+      planId: plan.plan.planId,
+      runId: "run-id",
+      planHash: plan.hash,
+    });
+    assert.equal(mismatched.reason, "identity_mismatch");
+    const overwrite = await stateApi.initializeRun({
+      workspaceRoot,
+      planId: plan.plan.planId,
+      runId: "run-id",
+      plan: plan.plan,
+      planHash: plan.hash,
+    });
+    assert.equal(overwrite.reason, "identity_mismatch");
+    assert.equal(JSON.parse(await readFile(statePath, "utf8")).planId, "other-plan");
+
+    original.planId = plan.plan.planId;
+    await writeFile(statePath, `${JSON.stringify(original, null, 2)}\n`);
+    const locked = await stateApi.updateRun({
+      workspaceRoot,
+      planId: plan.plan.planId,
+      runId: "run-id",
+      planHash: plan.hash,
+      patch: { branch: "other-branch" },
+    });
+    assert.equal(locked.reason, "identity_locked");
+    assert.equal(JSON.parse(await readFile(statePath, "utf8")).branch, "rewrite/clean-restart");
+  });
+});
+
+test("rejects a repeated actionId and accepts a retry with a new actionId", async () => {
+  await withTemp(async (workspaceRoot) => {
+    const plan = planApi.parsePlan(validPlanMarkdown());
+    await stateApi.initializeRun({
+      workspaceRoot,
+      planId: plan.plan.planId,
+      runId: "run-action",
+      plan: plan.plan,
+      planHash: plan.hash,
+    });
+    await stateApi.saveIntent({
+      workspaceRoot,
+      planId: plan.plan.planId,
+      runId: "run-action",
+      planHash: plan.hash,
+      intent: { actionId: "invoke-1", kind: "agent_invoke" },
+    });
+    const wrongOutcome = await stateApi.saveOutcome({
+      workspaceRoot,
+      planId: plan.plan.planId,
+      runId: "run-action",
+      planHash: plan.hash,
+      outcome: { actionId: "invoke-other", result: "recorded" },
+    });
+    assert.equal(wrongOutcome.reason, "invalid_outcome");
+    await stateApi.saveOutcome({
+      workspaceRoot,
+      planId: plan.plan.planId,
+      runId: "run-action",
+      planHash: plan.hash,
+      outcome: { actionId: "invoke-1", result: "recorded" },
+    });
+    const duplicate = await stateApi.saveIntent({
+      workspaceRoot,
+      planId: plan.plan.planId,
+      runId: "run-action",
+      planHash: plan.hash,
+      intent: { actionId: "invoke-1", kind: "agent_invoke" },
+    });
+    assert.equal(duplicate.reason, "duplicate_action");
+    const retry = await stateApi.saveIntent({
+      workspaceRoot,
+      planId: plan.plan.planId,
+      runId: "run-action",
+      planHash: plan.hash,
+      intent: { actionId: "invoke-2", kind: "agent_invoke" },
+    });
+    assert.equal(retry.ok, true);
+    assert.equal(retry.state.pendingAction.actionId, "invoke-2");
+  });
+});
+
+test("stores run state under a caller-specified state root", async () => {
+  await withTemp(async (workspaceRoot) => {
+    const plan = planApi.parsePlan(validPlanMarkdown());
+    const customRoot = join(workspaceRoot, "custom-state");
+    await mkdir(customRoot, { recursive: true });
+    const initialized = await stateApi.initializeRun({
+      stateRoot: customRoot,
+      planId: plan.plan.planId,
+      runId: "run-custom",
+      plan: plan.plan,
+      planHash: plan.hash,
+    });
+    assert.equal(initialized.ok, true);
+    const customPath = join(
+      stateApi.runStateDirectory(customRoot, plan.plan.planId, "run-custom"),
+      "state.json",
+    );
+    assert.equal(JSON.parse(await readFile(customPath, "utf8")).runId, "run-custom");
+    await assert.rejects(() =>
+      readFile(
+        join(runDirectory(workspaceRoot, plan.plan.planId, "run-custom"), "state.json"),
+        "utf8",
+      ),
+    );
+
+    const outside = join(workspaceRoot, "outside");
+    await mkdir(outside, { recursive: true });
+    await writeFile(join(outside, "marker.txt"), "keep\n");
+    await mkdir(join(customRoot, plan.plan.planId), { recursive: true });
+    await symlink(outside, join(customRoot, plan.plan.planId, "run-link"));
+    await assert.rejects(
+      () =>
+        stateApi.initializeRun({
+          stateRoot: customRoot,
+          planId: plan.plan.planId,
+          runId: "run-link",
+          plan: plan.plan,
+          planHash: plan.hash,
+        }),
+      /escaped the state root/,
+    );
+    assert.equal(await readFile(join(outside, "marker.txt"), "utf8"), "keep\n");
   });
 });
