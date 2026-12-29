@@ -1,7 +1,14 @@
 import { spawn } from "node:child_process";
-import { mkdir, writeFile } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
+import { mkdir, open } from "node:fs/promises";
 import { join } from "node:path";
-import { STOP_GRACE_MS, throwIfAborted } from "./process.mjs";
+import { fingerprintWorkspace, inspectGit } from "./git-workspace.mjs";
+import { OUTPUT_LIMIT_BYTES, STOP_GRACE_MS, throwIfAborted } from "./process.mjs";
+import {
+  hasRunningManagedChildren,
+  registerManagedChild,
+  unregisterManagedChild,
+} from "./workspace-lock.mjs";
 
 export const ORCELL_DEVELOPMENT_CHECKS = [
   { executable: "pnpm", args: ["install", "--frozen-lockfile"] },
@@ -11,18 +18,53 @@ export const ORCELL_DEVELOPMENT_CHECKS = [
 ];
 
 export async function runVerification(request, signal) {
+  const results = [];
+  try {
+    return await runVerificationInner(request, signal, results);
+  } catch (error) {
+    if (signal.aborted) {
+      return {
+        ok: false,
+        reason: "cancelled",
+        results,
+        childStopped: !hasRunningManagedChildren(),
+      };
+    }
+    throw error;
+  }
+}
+
+async function runVerificationInner(request, signal, results) {
   throwIfAborted(signal);
+  if (hasRunningManagedChildren()) {
+    return {
+      ok: false,
+      reason: "children_running",
+      results: [],
+      childStopped: false,
+    };
+  }
   if (!Array.isArray(request.commands) || request.commands.length === 0) {
     return { ok: false, reason: "invalid_commands", results: [] };
   }
-  await mkdir(request.logDirectory, { recursive: true });
 
-  const results = [];
+  const bindGit = request.bindGit !== false;
+  const before = bindGit
+    ? await fingerprintWorkspace(request.cwd, signal)
+    : null;
+  const inspection = bindGit
+    ? await inspectGit({ cwd: request.cwd }, signal)
+    : null;
+  const logId = `${Date.now()}-${randomBytes(8).toString("hex")}`;
+  const logDirectory = join(request.logDirectory, logId);
+  await mkdir(request.logDirectory, { recursive: true });
+  await mkdir(logDirectory, { recursive: false });
+
   for (const [index, command] of request.commands.entries()) {
     throwIfAborted(signal);
     const started = Date.now();
-    const stdoutRef = join(request.logDirectory, `${index + 1}.stdout.log`);
-    const stderrRef = join(request.logDirectory, `${index + 1}.stderr.log`);
+    const stdoutRef = join(logDirectory, `${index + 1}.stdout.log`);
+    const stderrRef = join(logDirectory, `${index + 1}.stderr.log`);
     const ran = await runLoggedCommand({
       command,
       cwd: request.cwd,
@@ -38,18 +80,72 @@ export async function runVerification(request, signal) {
       stdoutRef,
       stderrRef,
       truncated: ran.truncated,
+      logIncomplete: ran.logIncomplete,
+      childStopped: ran.childStopped,
     };
     results.push(result);
     if (ran.status !== "passed") {
       return {
         ok: false,
-        reason: ran.status === "cancelled" ? "cancelled" : "check_failed",
+        reason:
+          ran.status === "cancelled"
+            ? "cancelled"
+            : ran.logIncomplete
+              ? "log_failed"
+              : "check_failed",
         results,
+        logId,
+        childStopped: ran.childStopped,
+      };
+    }
+    if (ran.truncated) {
+      return {
+        ok: false,
+        reason: "truncated",
+        results,
+        logId,
+        childStopped: ran.childStopped,
       };
     }
   }
 
-  return { ok: true, results };
+  const after = bindGit
+    ? await fingerprintWorkspace(request.cwd, signal)
+    : null;
+  if (before !== null && after.fingerprint !== before.fingerprint) {
+    return {
+      ok: false,
+      reason: "content_changed",
+      results,
+      logId,
+    };
+  }
+
+  return {
+    ok: true,
+    results,
+    logId,
+    evidence:
+      after === null || inspection === null
+        ? null
+        : {
+            workspace: inspection.canonicalRoot,
+            branch: inspection.branch,
+            headSha: inspection.headSha,
+            contentFingerprint: after.fingerprint,
+            indexTree: after.indexTree,
+            passed: true,
+            failed: 0,
+            logRefs: results.flatMap((result) => [
+              result.stdoutRef,
+              result.stderrRef,
+            ]),
+          },
+  };
+}
+
+export async function captureVerificationEvidence(request, signal) {
+  return runVerification(request, signal);
 }
 
 function formatCommand(command) {
@@ -64,9 +160,28 @@ async function runLoggedCommand({ command, cwd, stdoutRef, stderrRef, signal }) 
     command.executable.trim() === "" ||
     (command.args !== undefined && !Array.isArray(command.args))
   ) {
-    await writeFile(stdoutRef, "");
-    await writeFile(stderrRef, "invalid command\n");
-    return { exitCode: null, status: "failed", truncated: false };
+    return {
+      exitCode: null,
+      status: "failed",
+      truncated: false,
+      logIncomplete: true,
+      childStopped: true,
+    };
+  }
+
+  let stdoutHandle;
+  let stderrHandle;
+  try {
+    stdoutHandle = await open(stdoutRef, "wx", 0o600);
+    stderrHandle = await open(stderrRef, "wx", 0o600);
+  } catch {
+    return {
+      exitCode: null,
+      status: "failed",
+      truncated: false,
+      logIncomplete: true,
+      childStopped: true,
+    };
   }
 
   const child = spawn(command.executable, command.args ?? [], {
@@ -75,15 +190,46 @@ async function runLoggedCommand({ command, cwd, stdoutRef, stderrRef, signal }) 
     shell: false,
     stdio: ["ignore", "pipe", "pipe"],
     windowsHide: true,
+    detached: process.platform !== "win32",
   });
+  registerManagedChild(child);
 
-  const stdoutChunks = [];
-  const stderrChunks = [];
-  child.stdout.on("data", (chunk) => {
-    stdoutChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  let truncated = false;
+  let logIncomplete = false;
+  let stdoutBytes = 0;
+  let stderrBytes = 0;
+  let stdoutQueue = Promise.resolve();
+  let stderrQueue = Promise.resolve();
+
+  const writeChunk = async (handle, chunk, current) => {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    if (current >= OUTPUT_LIMIT_BYTES) {
+      truncated = true;
+      return current;
+    }
+    const take = Math.min(buffer.length, OUTPUT_LIMIT_BYTES - current);
+    if (take < buffer.length) {
+      truncated = true;
+    }
+    try {
+      await handle.write(buffer.subarray(0, take));
+    } catch {
+      logIncomplete = true;
+    }
+    return current + take;
+  };
+
+  const stdoutDone = pump(child.stdout, (chunk) => {
+    stdoutQueue = stdoutQueue.then(async () => {
+      stdoutBytes = await writeChunk(stdoutHandle, chunk, stdoutBytes);
+    });
+    return stdoutQueue;
   });
-  child.stderr.on("data", (chunk) => {
-    stderrChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  const stderrDone = pump(child.stderr, (chunk) => {
+    stderrQueue = stderrQueue.then(async () => {
+      stderrBytes = await writeChunk(stderrHandle, chunk, stderrBytes);
+    });
+    return stderrQueue;
   });
 
   let stopping = false;
@@ -92,18 +238,10 @@ async function runLoggedCommand({ command, cwd, stdoutRef, stderrRef, signal }) 
       return;
     }
     stopping = true;
-    try {
-      child.kill("SIGTERM");
-    } catch {
-      // The process may already have exited.
-    }
+    killTree(child, "SIGTERM");
     const killTimer = setTimeout(() => {
       if (child.exitCode === null && child.signalCode === null) {
-        try {
-          child.kill("SIGKILL");
-        } catch {
-          // The process may already have exited.
-        }
+        killTree(child, "SIGKILL");
       }
     }, STOP_GRACE_MS);
     killTimer.unref?.();
@@ -113,40 +251,152 @@ async function runLoggedCommand({ command, cwd, stdoutRef, stderrRef, signal }) 
     stopChild();
   };
   signal.addEventListener("abort", onAbort, { once: true });
+  if (signal.aborted) {
+    stopChild();
+  }
 
   try {
-    const outcome = await new Promise((resolve) => {
-      child.once("error", () => {
-        resolve({ code: null, signal: null, spawnFailed: true });
-      });
-      child.once("close", (code, exitSignal) => {
-        resolve({ code, signal: exitSignal, spawnFailed: false });
-      });
-    });
-
-    let truncated = false;
+    const outcome = await waitForChild(child, signal, STOP_GRACE_MS * 2);
+    await Promise.allSettled([stdoutDone, stderrDone, stdoutQueue, stderrQueue]);
     try {
-      await writeFile(stdoutRef, Buffer.concat(stdoutChunks));
-      await writeFile(stderrRef, Buffer.concat(stderrChunks));
+      await stdoutHandle.close();
+      await stderrHandle.close();
     } catch {
-      truncated = true;
+      logIncomplete = true;
     }
 
+    const childStopped = child.exitCode !== null || child.signalCode !== null;
+    if (!childStopped || outcome.timedOut) {
+      return {
+        exitCode: outcome.code,
+        status: "failed",
+        truncated,
+        logIncomplete: true,
+        childStopped: false,
+      };
+    }
     if (signal.aborted) {
-      return { exitCode: outcome.code, status: "cancelled", truncated };
+      return {
+        exitCode: outcome.code,
+        status: "cancelled",
+        truncated,
+        logIncomplete,
+        childStopped,
+      };
+    }
+    if (logIncomplete) {
+      return {
+        exitCode: outcome.code,
+        status: "failed",
+        truncated,
+        logIncomplete,
+        childStopped,
+      };
     }
     if (outcome.spawnFailed || outcome.signal) {
-      return { exitCode: outcome.code, status: "failed", truncated };
+      return {
+        exitCode: outcome.code,
+        status: "failed",
+        truncated,
+        logIncomplete,
+        childStopped,
+      };
     }
     return {
       exitCode: outcome.code,
       status: outcome.code === 0 ? "passed" : "failed",
       truncated,
+      logIncomplete,
+      childStopped,
     };
   } finally {
     signal.removeEventListener("abort", onAbort);
-    child.stdout?.removeAllListeners();
-    child.stderr?.removeAllListeners();
-    child.removeAllListeners();
+    if (child.exitCode !== null || child.signalCode !== null) {
+      unregisterManagedChild(child);
+      child.stdout?.removeAllListeners();
+      child.stderr?.removeAllListeners();
+      child.removeAllListeners();
+    }
+  }
+}
+
+function waitForChild(child, signal, stopTimeoutMs) {
+  return new Promise((resolve) => {
+    let settled = false;
+    let stopTimer = null;
+    const finish = (value) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      if (stopTimer !== null) {
+        clearTimeout(stopTimer);
+      }
+      resolve(value);
+    };
+    child.once("error", () => {
+      finish({ code: null, signal: null, spawnFailed: true, timedOut: false });
+    });
+    child.once("close", (code, exitSignal) => {
+      finish({
+        code,
+        signal: exitSignal,
+        spawnFailed: false,
+        timedOut: false,
+      });
+    });
+    const armStopTimeout = () => {
+      if (stopTimer !== null) {
+        return;
+      }
+      stopTimer = setTimeout(() => {
+        if (child.exitCode === null && child.signalCode === null) {
+          finish({
+            code: child.exitCode,
+            signal: child.signalCode,
+            spawnFailed: false,
+            timedOut: true,
+          });
+        }
+      }, stopTimeoutMs);
+      stopTimer.unref?.();
+    };
+    if (signal.aborted) {
+      armStopTimeout();
+    } else {
+      signal.addEventListener("abort", armStopTimeout, { once: true });
+    }
+  });
+}
+
+function pump(stream, onChunk) {
+  return new Promise((resolve, reject) => {
+    if (stream === null) {
+      resolve();
+      return;
+    }
+    stream.on("data", (chunk) => {
+      Promise.resolve(onChunk(chunk)).catch(reject);
+    });
+    stream.once("end", resolve);
+    stream.once("error", () => {
+      resolve();
+    });
+  });
+}
+
+function killTree(child, signal) {
+  try {
+    if (process.platform !== "win32" && child.pid) {
+      process.kill(-child.pid, signal);
+      return;
+    }
+  } catch {
+    // Fall through to killing the direct child.
+  }
+  try {
+    child.kill(signal);
+  } catch {
+    // The process may already have exited.
   }
 }

@@ -5,13 +5,29 @@ import { resolveWorkspaceIdentity } from "./git-workspace.mjs";
 import { throwIfAborted } from "./process.mjs";
 
 const LOCK_NAME = "orcell-development.lock";
+const managedChildren = new Set();
+
+export function registerManagedChild(child) {
+  managedChildren.add(child);
+}
+
+export function unregisterManagedChild(child) {
+  managedChildren.delete(child);
+}
+
+export function hasRunningManagedChildren() {
+  for (const child of managedChildren) {
+    if (child.exitCode === null && child.signalCode === null) {
+      return true;
+    }
+  }
+  return false;
+}
 
 export async function acquireWorkspaceLock(request, signal) {
-  throwIfAborted(signal ?? new AbortController().signal);
-  const identity = await resolveWorkspaceIdentity(
-    request.cwd,
-    signal ?? new AbortController().signal,
-  );
+  const abortSignal = signal ?? new AbortController().signal;
+  throwIfAborted(abortSignal);
+  const identity = await resolveWorkspaceIdentity(request.cwd, abortSignal);
   const lockPath = join(identity.gitDir, LOCK_NAME);
   const ownerToken = request.ownerToken ?? randomBytes(16).toString("hex");
   const record = {
@@ -24,9 +40,15 @@ export async function acquireWorkspaceLock(request, signal) {
   };
 
   let handle = null;
+  let created = false;
+  const onAbort = () => {};
+  abortSignal.addEventListener("abort", onAbort, { once: true });
   try {
     handle = await open(lockPath, "wx", 0o600);
+    created = true;
+    throwIfAborted(abortSignal);
     await handle.writeFile(`${JSON.stringify(record, null, 2)}\n`, "utf8");
+    throwIfAborted(abortSignal);
     await handle.close();
     handle = null;
   } catch (error) {
@@ -35,6 +57,13 @@ export async function acquireWorkspaceLock(request, signal) {
         await handle.close();
       } catch {
         // The handle may already be closed.
+      }
+    }
+    if (created) {
+      try {
+        await unlink(lockPath);
+      } catch {
+        // The lock file may already have been removed.
       }
     }
     if (error && typeof error === "object" && error.code === "EEXIST") {
@@ -47,37 +76,40 @@ export async function acquireWorkspaceLock(request, signal) {
       };
     }
     throw error;
+  } finally {
+    abortSignal.removeEventListener("abort", onAbort);
   }
 
-  const abortSignal = signal ?? null;
-  const release = async () => {
-    await releaseWorkspaceLock({
-      cwd: identity.canonicalRoot,
-      ownerToken,
-    });
-  };
-  const onAbort = () => {
-    release().catch(() => {});
-  };
-  if (abortSignal !== null) {
-    abortSignal.addEventListener("abort", onAbort, { once: true });
-  }
-
+  let released = false;
   return {
     ok: true,
     lock: record,
     lockPath,
     workspace: identity.canonicalRoot,
     async release() {
-      if (abortSignal !== null) {
-        abortSignal.removeEventListener("abort", onAbort);
+      if (released) {
+        return { ok: true, alreadyReleased: true };
       }
-      await release();
+      if (hasRunningManagedChildren()) {
+        return { ok: false, reason: "children_running" };
+      }
+      const result = await releaseWorkspaceLock({
+        cwd: identity.canonicalRoot,
+        ownerToken,
+      });
+      if (result.ok || result.reason === "missing") {
+        released = true;
+        return { ok: true, alreadyReleased: result.reason === "missing" };
+      }
+      return result;
     },
   };
 }
 
 export async function releaseWorkspaceLock(request) {
+  if (hasRunningManagedChildren()) {
+    return { ok: false, reason: "children_running" };
+  }
   const identity = await resolveWorkspaceIdentity(
     request.cwd,
     new AbortController().signal,
@@ -85,7 +117,7 @@ export async function releaseWorkspaceLock(request) {
   const lockPath = join(identity.gitDir, LOCK_NAME);
   const existing = await readLockFile(lockPath);
   if (!existing.ok) {
-    return { ok: false, reason: existing.reason };
+    return { ok: existing.reason === "missing", reason: existing.reason };
   }
   if (existing.lock.ownerToken !== request.ownerToken) {
     return { ok: false, reason: "not_owner", lock: existing.lock };
