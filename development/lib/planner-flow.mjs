@@ -73,10 +73,6 @@ export async function runPlannerFlow(request, signal = getSignal()) {
     };
     let loaded = await loadRun(stateRef);
     if (!loaded.ok && loaded.reason === "missing") {
-      const budget = authorizedBudget(checked.budget);
-      if (budget === null) {
-        return { ok: false, reason: "budget_required" };
-      }
       const initialized = await initializeRun({
         ...stateRef,
         plan: plan.plan,
@@ -86,49 +82,22 @@ export async function runPlannerFlow(request, signal = getSignal()) {
       if (!initialized.ok) {
         return initialized;
       }
-      const funded = await updateRun({
-        ...stateRef,
-        patch: { budget },
-      });
-      if (!funded.ok) {
-        return funded;
-      }
-      loaded = funded;
+      loaded = initialized;
     } else if (!loaded.ok) {
       return loaded;
     }
     if (loaded.state.planHash !== plan.hash) {
       return { ok: false, reason: "plan_changed", state: loaded.state };
     }
-    if (!hasFiniteBudget(loaded.state.budget)) {
-      if (
-        loaded.state.attempts === 0 &&
-        loaded.state.status === "initialized"
-      ) {
-        const budget = authorizedBudget(checked.budget);
-        if (budget === null) {
-          return {
-            ok: false,
-            reason: "budget_required",
-            state: loaded.state,
-          };
-        }
-        const funded = await updateRun({
-          ...stateRef,
-          patch: { budget },
-        });
-        if (!funded.ok) {
-          return funded;
-        }
-        loaded = funded;
-      } else {
-        return {
-          ok: false,
-          reason: "budget_required",
-          state: loaded.state,
-        };
-      }
+    const funded = await ensureAuthorizedBudget(
+      stateRef,
+      loaded.state,
+      checked.budget,
+    );
+    if (!funded.ok) {
+      return funded;
     }
+    loaded = funded;
 
     return await runHeldPlannerFlow(
       {
@@ -220,33 +189,22 @@ async function runHeldPlannerFlow(request, signal) {
     }
   }
 
-  if (loaded.state.pendingDecision !== null) {
-    const resumed = await resumePendingDecision(request, loaded.state, phase, signal);
+  const pending = await ensurePendingDecision(
+    request,
+    loaded.state,
+    restored.result,
+    phase,
+  );
+  if (!pending.ok) {
+    return pending;
+  }
+  loaded = pending.state;
+  if (loaded.pendingDecision !== null) {
+    const resumed = await resumePendingDecision(request, loaded, phase, signal);
     if (!resumed.ok || resumed.status !== "answered") {
       return resumed;
     }
     return invokePlanner(request, phase, signal, resumed.answer);
-  }
-
-  const history = await loadDecisionHistory(request.state);
-  if (!history.ok) {
-    return history;
-  }
-  const answered = latestAnsweredDecision(history, phase.phaseId);
-  if (
-    answered !== null &&
-    restored.result !== null &&
-    restored.result.status === "decision_request"
-  ) {
-    return invokePlanner(request, phase, signal, answered.answer);
-  }
-
-  const answeredRecord = await answeredDecisionRecord(request, phase);
-  if (!answeredRecord.ok) {
-    return answeredRecord;
-  }
-  if (answeredRecord.record !== null) {
-    return invokePlanner(request, phase, signal, answeredRecord.record.answer);
   }
 
   return invokePlanner(request, phase, signal, null);
@@ -258,8 +216,8 @@ async function invokePlanner(request, phase, signal, answer, retry = false) {
   if (!loaded.ok) {
     return loaded;
   }
-  if (!hasFiniteBudget(loaded.state.budget)) {
-    return { ok: false, reason: "budget_required", state: loaded.state };
+  if (!consistentBudget(loaded.state.budget)) {
+    return { ok: false, reason: "invalid_budget", state: loaded.state };
   }
   if (loaded.state.agent !== null && loaded.state.agent !== request.provider) {
     return {
@@ -472,17 +430,16 @@ async function persistInterpretedResult(
     return updated.ok ? { ok: true, state: updated.state } : updated;
   }
 
-  const history = await loadDecisionHistory(request.state);
-  if (!history.ok) {
-    return history;
+  const decisionId = await decisionIdForAction(request.state, actionId);
+  if (!decisionId.ok) {
+    return decisionId;
   }
-  const decisionId = `decision-${history.entries.length + 1}`;
   const requestFile = await resolveSafeRunFile(
     request.state,
-    `${decisionId}-request.json`,
+    `${decisionId.decisionId}-request.json`,
   );
   const record = {
-    decisionId,
+    decisionId: decisionId.decisionId,
     phase: phase.phaseId,
     planHash: request.plan.hash,
     question: output.decision.question,
@@ -505,7 +462,7 @@ async function persistInterpretedResult(
     phase: phase.phaseId,
     status: "decision_request",
     prompt: null,
-    decisionId,
+    decisionId: decisionId.decisionId,
     actionId,
     auditPath: auditRef.path,
     auditHash: auditRef.hash,
@@ -519,7 +476,7 @@ async function persistInterpretedResult(
       currentStage: "decision",
       status: "paused",
       pendingDecision: {
-        decisionId,
+        decisionId: decisionId.decisionId,
         logRef: requestFile.path,
       },
     },
@@ -547,7 +504,7 @@ async function restorePlannerResult(request, state, phase) {
     saved.result.planHash === request.plan.hash &&
     saved.result.phase === phase.phaseId
   ) {
-    const bound = await bindSavedResult(request, saved.result, pending);
+    const bound = await bindSavedResult(request, saved.result, pending, phase);
     if (!bound.ok) {
       return bound;
     }
@@ -601,22 +558,52 @@ async function recoverResultFromAudit(request, pending, phase) {
   return saved.ok ? { ok: true, result: saved.result } : saved;
 }
 
-async function bindSavedResult(request, result, pending) {
+async function bindSavedResult(request, result, pending, phase) {
   if (
     typeof result.auditPath !== "string" ||
     typeof result.auditHash !== "string" ||
-    result.actionId !== pending.actionId
+    result.actionId !== pending.actionId ||
+    result.auditPath !== pending.logRef
   ) {
     return { ok: false, reason: "blocked", detail: "result_unbound" };
   }
   const verified = await verifyAuditReference({
-    path: result.auditPath,
+    path: pending.logRef,
     hash: result.auditHash,
-    invocationId: result.actionId,
+    invocationId: pending.actionId,
     directory: await runAuditDirectory(request.state),
   });
   if (!verified.ok) {
     return { ok: false, reason: "blocked", detail: verified.reason };
+  }
+  const interpreted = interpretPlannerResult(
+    {
+      ok: true,
+      output: verified.record.structuredOutput,
+      sessionId: verified.record.sessionId,
+    },
+    { phase: phase.phaseId },
+  );
+  if (!interpreted.ok || interpreted.output.status !== result.status) {
+    return { ok: false, reason: "blocked", detail: "result_mismatch" };
+  }
+  if (result.status === "ready") {
+    if (result.prompt !== interpreted.output.prompt) {
+      return { ok: false, reason: "blocked", detail: "result_mismatch" };
+    }
+    return { ok: true };
+  }
+  if (typeof result.decisionId !== "string") {
+    return { ok: false, reason: "blocked", detail: "result_mismatch" };
+  }
+  const loadedRequest = await loadDecisionRequest(request.state, {
+    decisionId: result.decisionId,
+  });
+  if (!loadedRequest.ok) {
+    return loadedRequest;
+  }
+  if (!sameDecisionContent(loadedRequest.record, interpreted.output.decision)) {
+    return { ok: false, reason: "blocked", detail: "result_mismatch" };
   }
   return { ok: true };
 }
@@ -691,19 +678,7 @@ async function openDecision(request, phase, decision, actionId, signal) {
     return loaded;
   }
   if (loaded.state.pendingDecision === null) {
-    const persisted = await persistInterpretedResult(
-      request,
-      phase,
-      { status: "decision_request", decision, prompt: null },
-      actionId,
-      {
-        path: loaded.state.pendingAction?.logRef,
-        hash: null,
-      },
-    );
-    if (!persisted.ok) {
-      return persisted;
-    }
+    return { ok: false, reason: "missing_decision", state: loaded.state };
   }
   const current = await loadRun(request.state);
   if (!current.ok) {
@@ -742,20 +717,6 @@ async function resumePendingDecision(request, state, phase, signal) {
   const answerPath = (
     await resolveSafeRunFile(request.state, `${pending.decisionId}.json`)
   ).path;
-  const existingAnswer = await readOptionalRecord(answerPath);
-  if (!existingAnswer.ok && existingAnswer.reason !== "missing") {
-    return existingAnswer;
-  }
-  if (existingAnswer.ok && existingAnswer.record?.status === "answered") {
-    return persistAnsweredDecision(
-      request,
-      phase,
-      pending,
-      loadedRequest.record,
-      existingAnswer.record,
-    );
-  }
-
   let human;
   try {
     human = await askHuman({
@@ -822,10 +783,6 @@ async function persistAnsweredDecision(
       answeredAt: human.answeredAt,
     });
     const historyFile = await resolveSafeRunFile(request.state, "decisions.json");
-    const existingHistory = await loadDecisionHistory(request.state);
-    if (!existingHistory.ok) {
-      return existingHistory;
-    }
     try {
       await writeAtomic(historyFile.path, `${JSON.stringify({ entries: history.entries }, null, 2)}\n`);
     } catch {
@@ -1001,36 +958,157 @@ function currentPhase(plan, phaseId) {
   return plan.phases.find((phase) => phase.phaseId === phaseId) ?? null;
 }
 
+async function ensureAuthorizedBudget(stateRef, state, requested) {
+  if (state.budget === null) {
+    if (state.attempts !== 0 || state.status !== "initialized") {
+      return { ok: false, reason: "budget_required", state };
+    }
+    const budget = authorizedBudget(requested);
+    if (budget === null) {
+      return { ok: false, reason: "budget_required", state };
+    }
+    return updateRun({
+      ...stateRef,
+      patch: { budget },
+    });
+  }
+  if (!consistentBudget(state.budget)) {
+    return { ok: false, reason: "invalid_budget", state };
+  }
+  return { ok: true, state };
+}
+
+async function ensurePendingDecision(request, state, result, phase) {
+  if (state.pendingDecision !== null) {
+    return { ok: true, state };
+  }
+  if (result === null || result.status !== "decision_request") {
+    return { ok: true, state };
+  }
+  if (typeof result.decisionId !== "string" || !isSafeIdentifier(result.decisionId)) {
+    return { ok: false, reason: "invalid_planner_result", state };
+  }
+  const loadedRequest = await loadDecisionRequest(request.state, {
+    decisionId: result.decisionId,
+  });
+  if (!loadedRequest.ok) {
+    return loadedRequest;
+  }
+  if (
+    loadedRequest.record.planHash !== request.plan.hash ||
+    loadedRequest.record.phase !== phase.phaseId ||
+    loadedRequest.record.actionId !== result.actionId
+  ) {
+    return { ok: false, reason: "decision_mismatch", state };
+  }
+  const requestFile = await resolveSafeRunFile(
+    request.state,
+    `${result.decisionId}-request.json`,
+  );
+  const updated = await updateRun({
+    ...request.state,
+    patch: {
+      currentStage: "decision",
+      status: "paused",
+      pendingDecision: {
+        decisionId: result.decisionId,
+        logRef: requestFile.path,
+      },
+    },
+  });
+  return updated.ok ? { ok: true, state: updated.state } : updated;
+}
+
+async function decisionIdForAction(state, actionId) {
+  const history = await loadDecisionHistory(state);
+  if (!history.ok) {
+    return history;
+  }
+  const limit = history.entries.length + 2;
+  for (let index = 1; index <= limit; index += 1) {
+    const decisionId = `decision-${index}`;
+    const file = await resolveSafeRunFile(state, `${decisionId}-request.json`);
+    const loaded = await readJsonRecord(file.path);
+    if (loaded.ok && loaded.value?.actionId === actionId) {
+      return { ok: true, decisionId };
+    }
+    if (!loaded.ok && loaded.reason !== "missing") {
+      return loaded;
+    }
+  }
+  return { ok: true, decisionId: `decision-${history.entries.length + 1}` };
+}
+
+function sameDecisionContent(record, decision) {
+  return (
+    decision !== null &&
+    typeof decision === "object" &&
+    record.question === decision.question &&
+    sameStringList(record.options, decision.options) &&
+    record.recommendation === decision.recommendation &&
+    record.evidence === decision.evidence &&
+    record.independentWork === decision.independentWork
+  );
+}
+
+function sameStringList(left, right) {
+  return (
+    Array.isArray(left) &&
+    Array.isArray(right) &&
+    left.length === right.length &&
+    left.every((value, index) => value === right[index])
+  );
+}
+
 function authorizedBudget(value) {
   if (value === null || typeof value !== "object" || Array.isArray(value)) {
     return null;
   }
-  if (!Number.isFinite(value.limit) || value.limit < 1) {
+  if (!isPositiveInteger(value.limit)) {
     return null;
   }
   const remaining =
     value.remaining === undefined ? value.limit : value.remaining;
-  if (!Number.isFinite(remaining) || remaining < 0) {
+  const maxAttempts =
+    value.maxAttempts === undefined ? value.limit : value.maxAttempts;
+  if (
+    !isNonNegativeInteger(remaining) ||
+    remaining !== value.limit ||
+    !isPositiveInteger(maxAttempts)
+  ) {
     return null;
   }
   return {
     remaining,
     limit: value.limit,
-    maxAttempts:
-      value.maxAttempts === undefined ? value.limit : value.maxAttempts,
+    maxAttempts,
     usedInvocations: 0,
     reserved: 0,
     usage: emptyUsage(),
   };
 }
 
-function hasFiniteBudget(budget) {
+function consistentBudget(budget) {
+  if (budget === null || typeof budget !== "object" || Array.isArray(budget)) {
+    return false;
+  }
   return (
-    budget !== null &&
-    typeof budget === "object" &&
-    Number.isFinite(budget.limit) &&
-    budget.limit >= 1
+    isPositiveInteger(budget.limit) &&
+    isNonNegativeInteger(budget.remaining) &&
+    budget.remaining <= budget.limit &&
+    isPositiveInteger(budget.maxAttempts) &&
+    isNonNegativeInteger(budget.usedInvocations) &&
+    isNonNegativeInteger(budget.reserved) &&
+    budget.remaining + budget.usedInvocations + budget.reserved === budget.limit
   );
+}
+
+function isPositiveInteger(value) {
+  return Number.isInteger(value) && value >= 1;
+}
+
+function isNonNegativeInteger(value) {
+  return Number.isInteger(value) && value >= 0;
 }
 
 async function holdLock(request, planId, inspection, signal) {
@@ -1091,11 +1169,19 @@ async function loadPlannerResult(state) {
     typeof result.planHash !== "string" ||
     typeof result.phase !== "string" ||
     typeof result.actionId !== "string" ||
+    typeof result.auditPath !== "string" ||
+    typeof result.auditHash !== "string" ||
     (result.status !== "ready" && result.status !== "decision_request")
   ) {
     return { ok: false, reason: "invalid_planner_result" };
   }
   if (result.status === "ready" && typeof result.prompt !== "string") {
+    return { ok: false, reason: "invalid_planner_result" };
+  }
+  if (
+    result.status === "decision_request" &&
+    (typeof result.decisionId !== "string" || !isSafeIdentifier(result.decisionId))
+  ) {
     return { ok: false, reason: "invalid_planner_result" };
   }
   return { ok: true, result };
@@ -1128,49 +1214,6 @@ async function loadDecisionHistory(state) {
     return { ok: false, reason: "invalid_decision_history" };
   }
   return { ok: true, entries: loaded.value.entries };
-}
-
-function latestAnsweredDecision(history, phase) {
-  for (let index = history.entries.length - 1; index >= 0; index -= 1) {
-    const entry = history.entries[index];
-    if (entry.phase === phase && typeof entry.answer === "string") {
-      return entry;
-    }
-  }
-  return null;
-}
-
-async function answeredDecisionRecord(request, phase) {
-  const history = await loadDecisionHistory(request.state);
-  if (!history.ok) {
-    return history;
-  }
-  const latest = latestAnsweredDecision(history, phase.phaseId);
-  if (latest !== null) {
-    return { ok: true, record: latest };
-  }
-  try {
-    const file = await resolveSafeRunFile(request.state, "decision-1.json");
-    const loaded = await readJsonRecord(file.path);
-    if (!loaded.ok && loaded.reason === "missing") {
-      return { ok: true, record: null };
-    }
-    if (!loaded.ok) {
-      return loaded;
-    }
-    if (loaded.value?.status === "answered") {
-      return {
-        ok: true,
-        record: {
-          ...loaded.value,
-          phase: loaded.value.phase,
-        },
-      };
-    }
-    return { ok: true, record: null };
-  } catch {
-    return { ok: false, reason: "invalid_decision" };
-  }
 }
 
 async function loadDecisionRequest(state, pending) {
@@ -1283,10 +1326,6 @@ async function readJsonRecord(path) {
     }
     return { ok: false, reason: "unreadable_record" };
   }
-}
-
-async function readOptionalRecord(path) {
-  return readJsonRecord(path);
 }
 
 async function writeExclusiveOrMatch(path, contents) {

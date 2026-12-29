@@ -168,6 +168,39 @@ if (mode === "hang") {
   } else {
     writeJsonl(successPlanner(stdin));
   }
+} else if (mode === "planner-two-decisions") {
+  const launches = readLaunchCount(fixtureDirectory);
+  if (launches <= 1) {
+    writeJsonl({
+      role: "planner",
+      phase: readField(stdin, "Phase"),
+      status: "decision_request",
+      prompt: null,
+      decision: {
+        question: "Which sandbox should the adapter use?",
+        options: ["read-only", "workspace-write"],
+        recommendation: "read-only",
+        evidence: "Planner and reviewer must not edit the tree.",
+        independentWork: "CLI verification is complete.",
+      },
+    });
+  } else if (launches === 2) {
+    writeJsonl({
+      role: "planner",
+      phase: readField(stdin, "Phase"),
+      status: "decision_request",
+      prompt: null,
+      decision: {
+        question: "Should the retry stay on the same session?",
+        options: ["same-session", "fresh-session"],
+        recommendation: "same-session",
+        evidence: "The first decision is already recorded.",
+        independentWork: "No extra files were changed.",
+      },
+    });
+  } else {
+    writeJsonl(successPlanner(stdin));
+  }
 } else if (mode === "planner-decision-then-ready") {
   const launches = readLaunchCount(fixtureDirectory);
   if (launches <= 1) {
