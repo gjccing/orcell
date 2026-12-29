@@ -1,6 +1,6 @@
 # Development handoff
 
-Read [AGENTS.md](../AGENTS.md), [progress.json](progress.json), the assigned role and the active spec. Confirm the actual remote branch and commit before acting. No prior chat is required. For this handoff the next task is [10.5.8](phases/10.5.8.md), which is waiting for independent review.
+Read [AGENTS.md](../AGENTS.md), [progress.json](progress.json), the assigned role and the active spec. Confirm the actual remote branch and commit before acting. No prior chat is required. For this handoff the next task is [10.5.9.1](phases/10.5.9.1.md), which is waiting for independent review. Phase 10.5.8 passed independent static review.
 
 ## Current baseline
 
@@ -14,6 +14,7 @@ Read [AGENTS.md](../AGENTS.md), [progress.json](progress.json), the assigned rol
 | Terms and execution invariants | [Architecture](../docs/architecture.md), [principles](../docs/design-principles.md) |
 | Task ownership or shutdown | [Lifecycle](../src/runtime/container-lifecycle.ts), [scheduler](../src/runtime/sequential-scheduler.ts) |
 | Public contracts | [Host](../src/index.ts), [runtime](../src/runtime.ts), [events](../src/events.ts), [CLI](../src/cli.ts) |
+| Plan and run checkpoint | [Plan contract](plan.md), [run state](run-state.md), [example plan](plans/example.md) |
 | Next milestones | [Roadmap](roadmap.md), [phase index](phases/README.md) |
 
 The original Phase 1 drafts explain design intent. For shipped signatures consult exports, code and contract tests. Raise conflicts explicitly. Current CLI commands are validate, build, exec and status. Use `.workflow/` today. The proposed `.orcell/`, project config, XML step imports, local agents and macros are future work. No alias or run command is scheduled.
