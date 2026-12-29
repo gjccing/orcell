@@ -26,7 +26,12 @@ export { collectBounded };
 
 export default async function cursorAdapter(input) {
   const request = await readAgentRequest(input, "Cursor");
-  const signal = getSignal();
+  let signal;
+  try {
+    signal = getSignal();
+  } catch {
+    signal = new AbortController().signal;
+  }
   throwIfAborted(signal);
 
   const compiled = compileCallerSchema(request.schema);

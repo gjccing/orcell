@@ -138,6 +138,31 @@ export function prepareImplementer(input) {
   };
 }
 
+export function prepareCloudImplementer(input) {
+  const request = readRoleRequest(input, "implementer");
+  return {
+    ...request,
+    schema: implementerSchema,
+    prompt: [
+      "Role: implementer",
+      `Phase: ${request.phase}`,
+      "Return only JSON that matches the supplied output schema.",
+      "Implement only the confirmed planner prompt.",
+      "Work in the assigned cloud development environment.",
+      "Do not run the project test suite.",
+      "Do not review your own work.",
+      "Do not create a pull request.",
+      "Do not push the formal target branch.",
+      "Push only a candidate branch that is not the formal target branch.",
+      "Do not call a reviewer.",
+      "Do not switch provider or model.",
+      "----- BEGIN CALLER PROMPT -----",
+      request.prompt,
+      "----- END CALLER PROMPT -----",
+    ].join("\n"),
+  };
+}
+
 export async function prepareReviewer(input, signal) {
   const request = readRoleRequest(input, "reviewer");
   request.baseSha = normalizeSha(input.baseSha, "baseSha");

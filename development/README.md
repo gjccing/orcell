@@ -1,6 +1,6 @@
 # Development handoff
 
-Read [AGENTS.md](../AGENTS.md), [progress.json](progress.json), the assigned role and the active spec. Confirm the actual remote branch and commit before acting. No prior chat is required. For this handoff the next task is [10.5.9.2](phases/10.5.9.2.md), which is waiting for independent review. Phase 10.5.9.1 passed independent static review.
+Read [AGENTS.md](../AGENTS.md), [progress.json](progress.json), the assigned role and the active spec. Confirm the actual remote branch and commit before acting. No prior chat is required. For this handoff the next task is Phase 10.5.9.6 Development Workflow Integration. Run `orcell exec development/workflow.xml ./development/plans/next.md`. Confirmed cloud interfaces are in [cloud-agents.md](cloud-agents.md). This phase is not marked PASS.
 
 ## Current baseline
 

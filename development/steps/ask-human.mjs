@@ -25,7 +25,12 @@ export function isAskHumanBusyForTest() {
 
 export default async function askHuman(input) {
   const request = readRequest(input);
-  const signal = getSignal();
+  let signal;
+  try {
+    signal = getSignal();
+  } catch {
+    signal = new AbortController().signal;
+  }
   throwIfAborted(signal);
 
   if (questionInProgress) {

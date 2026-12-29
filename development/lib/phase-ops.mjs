@@ -4,6 +4,8 @@ import { dirname, isAbsolute, join } from "node:path";
 import { getSignal } from "orcell/runtime";
 import cursorAdapter from "../steps/cursor.mjs";
 import codexAdapter from "../steps/codex.mjs";
+import cursorCloudAdapter from "../steps/cursor-cloud.mjs";
+import codexCloudAdapter from "../steps/codex-cloud.mjs";
 import { verifyAuditReference } from "./audit.mjs";
 import { authorizeGitWrite, inspectGit, readGitEvidence } from "./git-workspace.mjs";
 import { readReviewDiff } from "./git-review.mjs";
@@ -22,6 +24,7 @@ import {
   implementerSchema,
   interpretImplementerResult,
   interpretReviewerResult,
+  prepareCloudImplementer,
   prepareImplementer,
   prepareReviewer,
   reviewerSchema,
@@ -304,6 +307,7 @@ async function executeImplement(request, state, signal) {
     actionPrefix: "implement",
     kind: "implement",
     reuseOnChange: "block",
+    phase: state.currentPhase,
   });
   if (reused !== null) {
     return reused;
@@ -686,7 +690,7 @@ async function invokeImplementer(request, state, signal, invocation) {
     },
     signal,
   );
-  const preparedRole = prepareImplementer({
+  const preparedRole = (request.cloud === true ? prepareCloudImplementer : prepareImplementer)({
     phase: state.currentPhase,
     prompt: invocation.prompt,
     cwd: request.cwd,
@@ -767,6 +771,7 @@ async function invokeImplementer(request, state, signal, invocation) {
     reused: false,
     summary: invoked.output.summary,
     sessionId: invoked.sessionId,
+    candidateBranch: invoked.candidateBranch ?? null,
     state: updated.state,
   };
 }
@@ -930,6 +935,7 @@ async function invokeRole(request, state, signal, invocation) {
     output: interpreted.output,
     sessionId: verified.record.sessionId ?? null,
     model: verified.record.model ?? model ?? null,
+    candidateBranch: adapterResult.candidateBranch ?? null,
     actionId,
     auditRef: adapterResult.auditRef,
     state: completed.state,
@@ -954,6 +960,9 @@ async function assertRecoveryPolicy(request, state, signal) {
     return { ok: false, reason: "retry_limit", state };
   }
   if (!lastAgentInvocationFailed(state)) {
+    return { ok: true, state };
+  }
+  if (state.agent !== null && state.agent !== request.provider) {
     return { ok: true, state };
   }
   const failure = await failureFromAudit(request, state);
@@ -1109,6 +1118,10 @@ async function restoreAgentOperation(request, state, signal, spec) {
   if (completed === null) {
     return null;
   }
+  const evidence = await loadCheckpointedEvidence(request, state, completed);
+  if (evidence.ok && spec.phase !== undefined && evidence.record.phase !== spec.phase) {
+    return null;
+  }
   const restored = await restoreAgentResult(request, state, completed, spec);
   if (!restored.ok) {
     return restored;
@@ -1142,6 +1155,7 @@ async function restoreAgentOperation(request, state, signal, spec) {
     reused: true,
     summary: restored.result.summary ?? null,
     sessionId: restored.result.sessionId ?? null,
+    candidateBranch: restored.result.candidateBranch ?? null,
     state,
   };
 }
@@ -1165,6 +1179,7 @@ async function restoreFixOperation(request, state, signal, source) {
     actionPrefix: "fix",
     kind: "fix",
     reuseOnChange: "rerun",
+    phase: state.currentPhase,
   });
 }
 
@@ -1238,6 +1253,9 @@ async function restoreVerifyOperation(request, state, signal) {
     return { ok: false, reason: "blocked", detail: evidence.reason, state };
   }
   if (!commandsEqual(evidence.record.commands, request.commands)) {
+    return null;
+  }
+  if (evidence.record.phase !== undefined && evidence.record.phase !== state.currentPhase) {
     return null;
   }
   const inspection = await inspectGit(
@@ -1717,6 +1735,21 @@ async function callAdapter(request, invocation) {
   }
   if (invocation.sessionId !== undefined) {
     input.sessionId = invocation.sessionId;
+  }
+  if (request.cloud === true) {
+    input.environmentName = request.environmentName;
+    input.environmentId = request.environmentId;
+    input.repositoryUrl = request.repositoryUrl;
+    input.startingRef = request.startingRef;
+    input.baseUrl = request.baseUrl;
+    input.apiKey = request.apiKey;
+    input.pollMs = request.pollMs;
+    input.fixture = request.fixture === true;
+    input.executable = request.executable;
+    if (request.provider === "cursor") {
+      return cursorCloudAdapter(input);
+    }
+    return codexCloudAdapter(input);
   }
   if (request.provider === "cursor") {
     return cursorAdapter(input);

@@ -3,7 +3,10 @@ import { open, readFile, realpath } from "node:fs/promises";
 import { verifyAuditReference } from "./audit.mjs";
 import { fingerprintRecoveryWorkspace, inspectGit } from "./git-workspace.mjs";
 import { isSafeIdentifier } from "./plan.mjs";
-import { isCursorSessionId, isCodexSessionId } from "./request.mjs";
+import {
+  isCursorCompatibleSessionId,
+  isCodexSessionId,
+} from "./request.mjs";
 import {
   loadRun,
   resolveSafeRunFile,
@@ -104,7 +107,7 @@ export function verifyResumeIdentity(request) {
   ) {
     return { ok: false, reason: "workspace_mismatch" };
   }
-  if (request.provider === "cursor" && !isCursorSessionId(request.sessionId)) {
+  if (request.provider === "cursor" && !isCursorCompatibleSessionId(request.sessionId)) {
     return { ok: false, reason: "session_mismatch" };
   }
   if (request.provider === "codex" && !isCodexSessionId(request.sessionId)) {
@@ -279,7 +282,7 @@ export async function completeInvocation(request, signal) {
     }
   } else if (request.sessionId !== undefined && request.sessionId !== null) {
     if (
-      (request.provider === "cursor" && !isCursorSessionId(request.sessionId)) ||
+      (request.provider === "cursor" && !isCursorCompatibleSessionId(request.sessionId)) ||
       (request.provider === "codex" && !isCodexSessionId(request.sessionId))
     ) {
       return {
@@ -769,7 +772,7 @@ function sessionCompatible(provider, sessionId) {
     return true;
   }
   if (provider === "cursor") {
-    return isCursorSessionId(sessionId);
+    return isCursorCompatibleSessionId(sessionId);
   }
   if (provider === "codex") {
     return isCodexSessionId(sessionId);

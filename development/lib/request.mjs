@@ -88,6 +88,10 @@ export function isPlainObject(value) {
 
 const CURSOR_SESSION_ID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const CURSOR_CLOUD_AGENT_ID =
+  /^bc-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const CURSOR_CLOUD_RUN_ID =
+  /^run-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export function isCliFlagLike(value) {
   return typeof value === "string" && value.startsWith("-");
@@ -103,6 +107,18 @@ export function isCodexSessionId(value) {
 
 export function isCursorSessionId(value) {
   return typeof value === "string" && CURSOR_SESSION_ID.test(value);
+}
+
+export function isCursorCloudAgentId(value) {
+  return typeof value === "string" && CURSOR_CLOUD_AGENT_ID.test(value);
+}
+
+export function isCursorCloudRunId(value) {
+  return typeof value === "string" && CURSOR_CLOUD_RUN_ID.test(value);
+}
+
+export function isCursorCompatibleSessionId(value) {
+  return isCursorSessionId(value) || isCursorCloudAgentId(value);
 }
 
 export function sessionIdsMatch(actual, requested, { ignoreCase = false } = {}) {

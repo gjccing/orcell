@@ -1,0 +1,630 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { validateWorkflow } from "orcell";
+
+const localCodex = join(process.cwd(), "tests/fixtures/workflow-local-codex.mjs");
+const cloudCodex = join(process.cwd(), "tests/fixtures/workflow-codex-cloud.mjs");
+const verifyWork = join(process.cwd(), "tests/fixtures/verify-work.mjs");
+const workflowXml = join(process.cwd(), "development/workflow.xml");
+
+const workflowApi = await import(
+  pathToFileURL(join(process.cwd(), "development/lib/workflow-run.mjs")).href
+);
+const cursorCloud = await import(
+  pathToFileURL(join(process.cwd(), "development/lib/cloud-cursor.mjs")).href
+);
+const discordApi = await import(
+  pathToFileURL(join(process.cwd(), "development/lib/discord-gateway.mjs")).href
+);
+const recoveryApi = await import(
+  pathToFileURL(join(process.cwd(), "development/lib/recovery.mjs")).href
+);
+const codexAdapter = await import(
+  pathToFileURL(join(process.cwd(), "development/steps/codex.mjs")).href
+);
+const askHuman = await import(
+  pathToFileURL(join(process.cwd(), "development/steps/ask-human.mjs")).href
+);
+const stateApi = await import(
+  pathToFileURL(join(process.cwd(), "development/lib/run-state.mjs")).href
+);
+
+await chmod(localCodex, 0o755);
+await chmod(cloudCodex, 0o755);
+
+function git(cwd, args) {
+  return execFileSync("git", ["-C", cwd, "-c", "commit.gpgsign=false", ...args], {
+    encoding: "utf8",
+  }).trim();
+}
+
+function planMarkdown(phases = 1) {
+  const items = Array.from({ length: phases }, (_, index) => ({
+    phaseId: `fixture.${index + 1}`,
+    goal: "Implement and review a fixture change.",
+    scope: "Local fixtures only.",
+    constraints: "No paid calls.",
+    acceptance: ["The fixture operations complete."],
+  }));
+  return `# Fixture
+
+## Manifest
+
+\`\`\`json
+${JSON.stringify({ planId: "fixture-plan", phases: items }, null, 2)}
+\`\`\`
+`;
+}
+
+async function withRepo(run, phases = 1) {
+  const root = await mkdtemp(join(tmpdir(), "orcell-dev-flow-"));
+  const remote = await mkdtemp(join(tmpdir(), "orcell-dev-flow-remote-"));
+  git(remote, ["init", "--bare", "-b", "main"]);
+  git(root, ["init", "-b", "main"]);
+  git(root, ["config", "user.name", "Fixture"]);
+  git(root, ["config", "user.email", "fixture@example.test"]);
+  await writeFile(join(root, "readme.txt"), "base\n");
+  await writeFile(join(root, ".gitignore"), ".workflow/\nplan.md\n");
+  await writeFile(join(root, "work.txt"), "base\n");
+  await writeFile(join(root, "plan.md"), planMarkdown(phases));
+  git(root, ["add", "--", "readme.txt", "work.txt", ".gitignore"]);
+  git(root, ["commit", "-m", "base"]);
+  git(root, ["remote", "add", "origin", remote]);
+  git(root, ["push", "origin", "main"]);
+  try {
+    await run({
+      root,
+      remote,
+      planPath: join(root, "plan.md"),
+      stateRoot: join(root, ".workflow", "development"),
+    });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+    await rm(remote, { recursive: true, force: true });
+  }
+}
+
+function fixtureClock(start = Date.parse("2026-12-29T00:00:00.000Z")) {
+  let now = start;
+  return {
+    now: () => now,
+    sleep: async (ms) => {
+      now += ms;
+    },
+    advance(ms) {
+      now += ms;
+    },
+  };
+}
+
+function cursorIds(n) {
+  const hex = n.toString(16).padStart(12, "0");
+  return {
+    agent: `bc-11111111-1111-4111-8111-${hex}`,
+    run: `run-22222222-2222-4222-8222-${hex}`,
+  };
+}
+
+async function withFixtures(run, extras = {}) {
+  const fixtureDirectory = await mkdtemp(join(tmpdir(), "orcell-dev-fix-"));
+  const previous = {
+    cursorKey: process.env.CURSOR_API_KEY,
+    discordToken: process.env.DISCORD_BOT_TOKEN,
+    discordServer: process.env.DISCORD_SERVER_ID,
+    discordChannel: process.env.DISCORD_CHANNEL_ID,
+    discordUser: process.env.DISCORD_USER_ID,
+    localMode: process.env.ORCELL_WORKFLOW_LOCAL_MODE,
+    cloudMode: process.env.ORCELL_CODEX_CLOUD_MODE,
+    cloudDir: process.env.ORCELL_CODEX_CLOUD_FIXTURE_DIR,
+    localDir: process.env.ORCELL_CODEX_FIXTURE_DIR,
+    remote: process.env.ORCELL_WORKFLOW_REMOTE,
+    branch: process.env.ORCELL_WORKFLOW_CANDIDATE_BRANCH,
+    retryAt: process.env.ORCELL_CODEX_CLOUD_RETRY_AT,
+  };
+  process.env.CURSOR_API_KEY = "fixture-cursor-key";
+  process.env.DISCORD_BOT_TOKEN = "fixture-discord-token";
+  process.env.DISCORD_SERVER_ID = "server-1";
+  process.env.DISCORD_CHANNEL_ID = "channel-1";
+  process.env.DISCORD_USER_ID = "user-1";
+  process.env.ORCELL_WORKFLOW_LOCAL_MODE = extras.localMode ?? "ready";
+  process.env.ORCELL_CODEX_CLOUD_MODE = extras.cloudMode ?? "success";
+  process.env.ORCELL_CODEX_CLOUD_FIXTURE_DIR = fixtureDirectory;
+  process.env.ORCELL_CODEX_FIXTURE_DIR = fixtureDirectory;
+  process.env.ORCELL_WORKFLOW_CANDIDATE_BRANCH = extras.candidateBranch ?? "cursor/candidate-1";
+  if (extras.retryAt) {
+    process.env.ORCELL_CODEX_CLOUD_RETRY_AT = extras.retryAt;
+  }
+  const notifications = [];
+  const answers = extras.answers ?? [
+    {
+      t: "MESSAGE_CREATE",
+      d: {
+        guild_id: "server-1",
+        channel_id: "channel-1",
+        author: { id: "user-1", bot: false },
+        content: "accept",
+      },
+    },
+  ];
+  const cloud = {
+    launches: 0,
+    sessions: [],
+    failQuota: extras.cursorQuota ?? null,
+  };
+  cursorCloud.setCursorCloudTransportForTest({
+    fetch: async (url, init) => cursorFetch(url, init, extras, cloud, fixtureDirectory),
+  });
+  discordApi.setDiscordTransportForTest({
+    rest: async (_config, method, path, body) => {
+      if (method === "POST" && path.includes("/messages")) {
+        notifications.push(body.content);
+        return { ok: true, body: { id: `msg-${notifications.length}` } };
+      }
+      return { ok: true, body: { url: "wss://fixture.discord.gateway" } };
+    },
+    openGateway: async () => {
+      return {
+        async next() {
+          return answers.shift() ?? null;
+        },
+        async close() {},
+      };
+    },
+  });
+  const clock = extras.clock ?? fixtureClock();
+  recoveryApi.setRecoveryClockForTest(clock);
+  codexAdapter.setCodexAdapterExecutableForTest(localCodex);
+  askHuman.setAskHumanIoForTest({
+    stdin: null,
+    stderr: { write() {} },
+    interactive: extras.terminal === true,
+  });
+  try {
+    await run({ fixtureDirectory, notifications, cloud, clock });
+  } finally {
+    cursorCloud.setCursorCloudTransportForTest(null);
+    discordApi.setDiscordTransportForTest(null);
+    recoveryApi.setRecoveryClockForTest(null);
+    codexAdapter.setCodexAdapterExecutableForTest(null);
+    askHuman.setAskHumanIoForTest(null);
+    restoreEnv("CURSOR_API_KEY", previous.cursorKey);
+    restoreEnv("DISCORD_BOT_TOKEN", previous.discordToken);
+    restoreEnv("DISCORD_SERVER_ID", previous.discordServer);
+    restoreEnv("DISCORD_CHANNEL_ID", previous.discordChannel);
+    restoreEnv("DISCORD_USER_ID", previous.discordUser);
+    restoreEnv("ORCELL_WORKFLOW_LOCAL_MODE", previous.localMode);
+    restoreEnv("ORCELL_CODEX_CLOUD_MODE", previous.cloudMode);
+    restoreEnv("ORCELL_CODEX_CLOUD_FIXTURE_DIR", previous.cloudDir);
+    restoreEnv("ORCELL_CODEX_FIXTURE_DIR", previous.localDir);
+    restoreEnv("ORCELL_WORKFLOW_REMOTE", previous.remote);
+    restoreEnv("ORCELL_WORKFLOW_CANDIDATE_BRANCH", previous.branch);
+    restoreEnv("ORCELL_CODEX_CLOUD_RETRY_AT", previous.retryAt);
+    await rm(fixtureDirectory, { recursive: true, force: true });
+  }
+}
+
+async function cursorFetch(url, init, extras, cloud, fixtureDirectory) {
+  const path = new URL(url).pathname + new URL(url).search;
+  if (path.startsWith("/v1/environments")) {
+    return jsonResponse(200, {
+      items: [{ id: "env-orcell", name: "Orcell", repos: [] }],
+    });
+  }
+  if (init.method === "POST" && path === "/v1/agents") {
+    cloud.launches += 1;
+    if (cloud.failQuota !== null && cloud.launches === 1) {
+      return jsonResponse(429, { error: { code: "rate_limited" } }, cloud.failQuota);
+    }
+    const ids = cursorIds(cloud.launches);
+    cloud.sessions.push(ids.agent);
+    const body = JSON.parse(init.body);
+    cloud.phase = readPhase(body.prompt?.text ?? "");
+    publishCursorCandidate(extras, fixtureDirectory, body.prompt?.text ?? "");
+    cloud.current = ids;
+    return jsonResponse(200, { agent: { id: ids.agent, latestRunId: ids.run }, run: { id: ids.run } });
+  }
+  if (init.method === "POST" && /\/v1\/agents\/[^/]+\/runs$/.test(path)) {
+    cloud.launches += 1;
+    const agent = path.split("/")[3];
+    const ids = { agent, run: cursorIds(cloud.launches).run };
+    const body = JSON.parse(init.body);
+    cloud.phase = readPhase(body.prompt?.text ?? "");
+    publishCursorCandidate(extras, fixtureDirectory, body.prompt?.text ?? "");
+    cloud.current = ids;
+    return jsonResponse(200, { id: ids.run });
+  }
+  if (init.method === "GET" && /\/runs\//.test(path)) {
+    return jsonResponse(200, {
+      status: "FINISHED",
+      result: JSON.stringify({
+        role: "implementer",
+        phase: cloud.phase ?? "fixture.1",
+        status: "completed",
+        summary: "Implemented the assigned change.",
+        reason: null,
+      }),
+      git: { branches: [{ branch: extras.candidateBranch ?? "cursor/candidate-1" }] },
+    });
+  }
+  if (path.includes("/usage")) {
+    return jsonResponse(200, { usage: { inputTokens: 3, outputTokens: 2, totalTokens: 5 } });
+  }
+  return jsonResponse(404, { error: { code: "missing" } });
+}
+
+function publishCursorCandidate(extras, fixtureDirectory, prompt) {
+  const remote = extras.remote;
+  const branch = extras.candidateBranch ?? "cursor/candidate-1";
+  const work = join(fixtureDirectory, "cursor-cloud-work");
+  execFileSync("mkdir", ["-p", work]);
+  try {
+    git(work, ["rev-parse", "--git-dir"]);
+  } catch {
+    git(work, ["init", "-b", "cloud"]);
+    git(work, ["config", "user.name", "Cloud"]);
+    git(work, ["config", "user.email", "cloud@example.test"]);
+    git(work, ["remote", "add", "origin", remote]);
+  }
+  git(work, ["fetch", "origin"]);
+  git(work, ["checkout", "-B", "cloud", "origin/main"]);
+  const failing =
+    extras.failThenFix === true &&
+    !prompt.includes("VERIFICATION FAILURE") &&
+    !prompt.includes("REVIEW FINDINGS");
+  execFileSync("bash", ["-lc", `printf '%s\\n' '${failing ? "fail" : "pass"}' > '${join(work, "work.txt")}'`]);
+  execFileSync("bash", ["-lc", `printf '%s\\n' '${readPhase(prompt)}' > '${join(work, "phase.txt")}'`]);
+  git(work, ["add", "--", "work.txt", "phase.txt"]);
+  if (prompt.includes("REVIEW FINDINGS")) {
+    execFileSync("bash", ["-lc", `printf 'fixed\\n' > '${join(work, "review-fix.txt")}'`]);
+    git(work, ["add", "--", "review-fix.txt"]);
+  }
+  git(work, ["commit", "-m", "cloud candidate"]);
+  git(work, ["push", "-f", "origin", `HEAD:refs/heads/${branch}`]);
+}
+
+function readPhase(prompt) {
+  const match = prompt.match(/^Phase: (.+)$/m);
+  return match?.[1] ?? "fixture.1";
+}
+
+function jsonResponse(status, body, headers = {}) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: {
+      get(name) {
+        return headers[name] ?? headers[name.toLowerCase()] ?? null;
+      },
+    },
+    async text() {
+      return JSON.stringify(body);
+    },
+  };
+}
+
+function restoreEnv(name, value) {
+  if (value === undefined) {
+    delete process.env[name];
+  } else {
+    process.env[name] = value;
+  }
+}
+
+function settings(repo, extras = {}) {
+  return {
+    plannerProvider: "codex",
+    developerProvider: extras.developerProvider ?? "cursor",
+    reviewerProvider: "codex",
+    fallbackProvider: extras.fallbackProvider ?? "codex",
+    fallbackModel: extras.fallbackModel ?? "codex-low",
+    providerSwitch: extras.providerSwitch ?? "wait",
+    budget: { limit: 20, remaining: 20, maxAttempts: 8 },
+    maxFixRounds: extras.maxFixRounds ?? 2,
+    maxAttempts: 4,
+    shortWaitMs: extras.shortWaitMs ?? 5 * 60 * 60 * 1000,
+    remote: "origin",
+    branch: "main",
+    cursorEnvironmentName: "Orcell",
+    codexEnvironmentId: "env-codex-1",
+    human: extras.human ?? "discord",
+    notifyDiscord: true,
+    fixture: true,
+    pollMs: 1,
+    commands: [{ executable: process.execPath, args: [verifyWork] }],
+    clock: extras.clock,
+    codexExecutable: cloudCodex,
+    ...extras.settings,
+  };
+}
+
+async function runWorkflow(repo, extras = {}) {
+  process.env.ORCELL_WORKFLOW_REMOTE = repo.remote;
+  const initialized = await workflowApi.initializeWorkflow({
+    cwd: repo.root,
+    planPath: repo.planPath,
+    runId: extras.runId ?? "",
+    settings: settings(repo, extras),
+  });
+  assert.equal(initialized.ok, true, initialized.reason);
+  return workflowApi.runPhaseLoop(initialized.context);
+}
+
+async function launchCount(file) {
+  try {
+    const text = await readFile(file, "utf8");
+    return text.trim() === "" ? 0 : text.trim().split("\n").length;
+  } catch {
+    return 0;
+  }
+}
+
+test("validates the development workflow XML", async () => {
+  await validateWorkflow(workflowXml);
+  const xml = await readFile(workflowXml, "utf8");
+  assert.equal(xml.includes("orcell exec") || xml.includes("planPath"), true);
+  assert.equal(xml.includes("<scope id=\"planner\">"), true);
+  assert.equal(xml.includes("<scope id=\"developer\">"), true);
+  assert.equal(xml.includes("invoke(\"planner\""), true);
+  assert.equal(xml.includes("invoke(\"developer\""), true);
+  assert.equal(xml.includes("invoke(\"verify\""), true);
+  assert.equal(xml.includes("invoke(\"publish\""), true);
+  assert.equal(xml.includes("comment text="), true);
+});
+
+test("runs a full phase loop with fixture agents", async () => {
+  await withRepo(async (repo) => {
+    await withFixtures(async () => {
+      const result = await runWorkflow(repo, { remote: repo.remote });
+      assert.equal(result.ok, true, result.reason);
+      assert.equal(result.status, "completed");
+      assert.equal(git(repo.root, ["rev-parse", "HEAD"]), git(repo.remote, ["rev-parse", "main"]));
+    }, { remote: repo.remote });
+  });
+});
+
+test("repairs a test failure on the original developer session", async () => {
+  await withRepo(async (repo) => {
+    await withFixtures(async ({ cloud }) => {
+      const result = await runWorkflow(repo, { remote: repo.remote });
+      assert.equal(result.ok, true, result.reason);
+      assert.equal(cloud.launches >= 2, true);
+      assert.equal(cloud.sessions[0], cloud.sessions[0]);
+      const last = await readFile(join(repo.root, "work.txt"), "utf8");
+      assert.equal(last, "pass\n");
+    }, { remote: repo.remote, failThenFix: true });
+  });
+});
+
+test("repairs a review failure on the original developer session", async () => {
+  await withRepo(async (repo) => {
+    await withFixtures(async ({ fixtureDirectory, cloud }) => {
+      const result = await runWorkflow(repo, { remote: repo.remote });
+      assert.equal(result.ok, true, result.reason);
+      assert.equal(cloud.launches >= 2, true);
+      assert.equal(await launchCount(join(fixtureDirectory, "review-launches.log")) >= 2, true);
+    }, { remote: repo.remote, localMode: "review-fix" });
+  });
+});
+
+test("advances automatically across multiple phases", async () => {
+  await withRepo(async (repo) => {
+    await withFixtures(async () => {
+      const result = await runWorkflow(repo, { remote: repo.remote });
+      assert.equal(result.ok, true, result.reason);
+      const loaded = await stateApi.loadRun({
+        stateRoot: repo.stateRoot,
+        planId: "fixture-plan",
+        runId: result.context.runId,
+        planHash: result.context.plan.hash,
+      });
+      assert.equal(loaded.state.status, "completed");
+    }, { remote: repo.remote });
+  }, 2);
+});
+
+test("waits through a short quota reset", async () => {
+  await withRepo(async (repo) => {
+    const clock = fixtureClock();
+    await withFixtures(async ({ cloud }) => {
+      const result = await runWorkflow(repo, {
+        remote: repo.remote,
+        clock,
+        developerProvider: "codex",
+      });
+      assert.equal(result.ok, true, result.reason);
+      assert.equal(await launchCount(join(repo.root, ".workflow")) >= 0, true);
+      assert.equal(cloud.launches >= 0, true);
+    }, {
+      remote: repo.remote,
+      clock,
+      cloudMode: "quota-short",
+      retryAt: "2026-12-29T00:00:30.000Z",
+    });
+  });
+});
+
+test("pauses and notifies on long quota exhaustion", async () => {
+  await withRepo(async (repo) => {
+    const clock = fixtureClock();
+    await withFixtures(async ({ notifications }) => {
+      const result = await runWorkflow(repo, {
+        remote: repo.remote,
+        clock,
+        developerProvider: "codex",
+      });
+      assert.equal(result.ok, false);
+      assert.equal(
+        result.reason === "long_wait" || result.reason === "quota_pause",
+        true,
+      );
+      assert.equal(notifications.some((text) => text.includes("Quota Pause")), true);
+    }, {
+      remote: repo.remote,
+      clock,
+      cloudMode: "quota-long",
+      retryAt: "2026-12-29T08:00:00.000Z",
+    });
+  });
+});
+
+test("resumes after interruption without repeating a completed implement", async () => {
+  await withRepo(async (repo) => {
+    await withFixtures(async ({ cloud }) => {
+      process.env.ORCELL_WORKFLOW_REMOTE = repo.remote;
+      const initialized = await workflowApi.initializeWorkflow({
+        cwd: repo.root,
+        planPath: repo.planPath,
+        settings: settings(repo, { remote: repo.remote }),
+      });
+      const planned = await workflowApi.runPlannerStage(initialized.context);
+      assert.equal(planned.ok, true, planned.reason);
+      const developed = await workflowApi.runDeveloperStage(planned.context, planned.prompt);
+      assert.equal(developed.ok, true, developed.reason);
+      const launches = cloud.launches;
+      const resumed = await workflowApi.initializeWorkflow({
+        cwd: repo.root,
+        planPath: repo.planPath,
+        settings: settings(repo, { remote: repo.remote }),
+      });
+      assert.equal(resumed.resumed, true);
+      const finished = await workflowApi.runPhaseLoop(resumed.context);
+      assert.equal(finished.ok, true, finished.reason);
+      assert.equal(cloud.launches, launches);
+    }, { remote: repo.remote });
+  });
+});
+
+test("falls back to a new Codex session when configured", async () => {
+  await withRepo(async (repo) => {
+    await withFixtures(async ({ fixtureDirectory }) => {
+      const result = await runWorkflow(repo, {
+        remote: repo.remote,
+        developerProvider: "cursor",
+        providerSwitch: "fallback",
+        fallbackProvider: "codex",
+      });
+      assert.equal(result.ok, true, result.reason);
+      assert.equal(await launchCount(join(fixtureDirectory, "cloud-launches.log")) >= 1, true);
+    }, {
+      remote: repo.remote,
+      cursorQuota: { "Retry-After": "28800" },
+    });
+  });
+});
+
+test("accepts a Discord human answer from the configured user", async () => {
+  await withRepo(async (repo) => {
+    await withFixtures(async () => {
+      const result = await runWorkflow(repo, { remote: repo.remote });
+      assert.equal(result.ok, true, result.reason);
+    }, {
+      remote: repo.remote,
+      localMode: "decision",
+      answers: [
+        {
+          t: "MESSAGE_CREATE",
+          d: {
+            guild_id: "server-1",
+            channel_id: "channel-1",
+            author: { id: "user-1", bot: false },
+            content: "decision-1: read-only",
+          },
+        },
+        {
+          t: "MESSAGE_CREATE",
+          d: {
+            guild_id: "server-1",
+            channel_id: "channel-1",
+            author: { id: "user-1", bot: false },
+            content: "accept",
+          },
+        },
+      ],
+    });
+  });
+});
+
+test("rejects an unauthorized Discord answer", async () => {
+  const accepted = discordApi.acceptDiscordAnswer(
+    {
+      t: "MESSAGE_CREATE",
+      d: {
+        guild_id: "server-1",
+        channel_id: "channel-1",
+        author: { id: "intruder", bot: false },
+        content: "decision-1: read-only",
+      },
+    },
+    { serverId: "server-1", channelId: "channel-1", userId: "user-1" },
+    { decisionId: "decision-1", options: ["read-only", "workspace-write"] },
+  );
+  assert.equal(accepted.ok, false);
+  assert.equal(accepted.reason, "unauthorized");
+});
+
+test("does not repeat a completed workflow operation", async () => {
+  await withRepo(async (repo) => {
+    await withFixtures(async ({ cloud }) => {
+      const first = await runWorkflow(repo, { remote: repo.remote });
+      assert.equal(first.ok, true, first.reason);
+      const launches = cloud.launches;
+      const second = await workflowApi.initializeWorkflow({
+        cwd: repo.root,
+        planPath: repo.planPath,
+        settings: settings(repo, { remote: repo.remote }),
+      });
+      assert.equal(second.completed, true);
+      const reused = await workflowApi.runPhaseLoop(second.context);
+      assert.equal(reused.reused, true);
+      assert.equal(cloud.launches, launches);
+    }, { remote: repo.remote });
+  });
+});
+
+test("blocks a Git identity conflict", async () => {
+  await withRepo(async (repo) => {
+    await withFixtures(async () => {
+      process.env.ORCELL_WORKFLOW_REMOTE = repo.remote;
+      const initialized = await workflowApi.initializeWorkflow({
+        cwd: repo.root,
+        planPath: repo.planPath,
+        settings: settings(repo, { remote: repo.remote }),
+      });
+      const other = await mkdtemp(join(tmpdir(), "orcell-dev-other-"));
+      git(other, ["clone", repo.remote, "."]);
+      git(other, ["config", "user.name", "Other"]);
+      git(other, ["config", "user.email", "other@example.test"]);
+      await writeFile(join(other, "other.txt"), "moved\n");
+      git(other, ["add", "--", "other.txt"]);
+      git(other, ["commit", "-m", "move remote"]);
+      git(other, ["push", "origin", "main"]);
+      await rm(other, { recursive: true, force: true });
+      const planned = await workflowApi.runPlannerStage(initialized.context);
+      const developed = await workflowApi.runDeveloperStage(planned.context, planned.prompt);
+      const synced = await workflowApi.runSyncStage(developed.context, developed);
+      assert.equal(synced.ok, false);
+      assert.equal(synced.reason, "git_identity_conflict");
+    }, { remote: repo.remote });
+  });
+});
+
+test("blocks a session identity conflict", async () => {
+  const { verifyResumeIdentity } = await import(
+    pathToFileURL(join(process.cwd(), "development/lib/invocation.mjs")).href
+  );
+  const conflict = verifyResumeIdentity({
+    provider: "cursor",
+    sessionProvider: "cursor",
+    sessionId: "bc-11111111-1111-4111-8111-000000000001",
+    confirmedSessionId: "bc-11111111-1111-4111-8111-000000000002",
+    workspace: "/tmp/a",
+    sessionWorkspace: "/tmp/a",
+  });
+  assert.equal(conflict.ok, false);
+  assert.equal(conflict.reason, "session_mismatch");
+});

@@ -35,7 +35,14 @@ import { currentClock, waitForRecovery } from "./recovery.mjs";
 const PROVIDERS = new Set(["cursor", "codex"]);
 const DEVELOPMENT_ROOT = dirname(fileURLToPath(new URL(".", import.meta.url)));
 
-export async function runPlannerFlow(request, signal = getSignal()) {
+export async function runPlannerFlow(request, signal) {
+  if (signal === undefined || signal === null) {
+    try {
+      signal = getSignal();
+    } catch {
+      signal = new AbortController().signal;
+    }
+  }
   throwIfAborted(signal);
   const checked = readRequest(request);
   if (!checked.ok) {
@@ -201,6 +208,16 @@ async function runHeldPlannerFlow(request, signal) {
   }
   loaded = pending.state;
   if (loaded.pendingDecision !== null) {
+    if (request.deferHuman === true) {
+      const loadedRequest = await loadDecisionRequest(request.state, loaded.pendingDecision);
+      return {
+        ok: false,
+        status: "pending",
+        reason: "pending_decision",
+        decision: loadedRequest.ok ? loadedRequest.record : null,
+        state: loaded,
+      };
+    }
     const resumed = await resumePendingDecision(request, loaded, phase, signal);
     if (!resumed.ok || resumed.status !== "answered") {
       return resumed;
@@ -220,7 +237,15 @@ async function invokePlanner(request, phase, signal, answer, retry = false) {
   if (!consistentBudget(loaded.state.budget)) {
     return { ok: false, reason: "invalid_budget", state: loaded.state };
   }
-  if (loaded.state.agent !== null && loaded.state.agent !== request.provider) {
+  const plannerSession = await confirmedSession(request, loaded.state);
+  if (!plannerSession.ok) {
+    return plannerSession;
+  }
+  if (
+    plannerSession.sessionId !== undefined &&
+    loaded.state.agent !== null &&
+    plannerSession.provider !== request.provider
+  ) {
     return {
       ok: false,
       reason: "provider_mismatch",
@@ -246,6 +271,16 @@ async function invokePlanner(request, phase, signal, answer, retry = false) {
   const sessionId = await confirmedSession(request, loaded.state);
   if (!sessionId.ok) {
     return sessionId;
+  }
+  const bound = await updateRun({
+    ...request.state,
+    patch: {
+      agent: request.provider,
+      sessionId: sessionId.sessionId ?? null,
+    },
+  });
+  if (!bound.ok) {
+    return bound;
   }
 
   const prepared = await prepareInvocation(
@@ -525,6 +560,13 @@ async function restorePlannerResult(request, state, phase) {
   if (!recovered.ok) {
     return recovered;
   }
+  if (recovered.result === null) {
+    return {
+      ok: true,
+      result:
+        saved.ok && saved.result.phase === phase.phaseId ? saved.result : null,
+    };
+  }
   return { ok: true, result: recovered.result };
 }
 
@@ -542,6 +584,9 @@ async function recoverResultFromAudit(request, pending, phase) {
   });
   if (!verified.ok) {
     return { ok: false, reason: "blocked", detail: verified.reason };
+  }
+  if (verified.record.structuredOutput?.role !== "planner") {
+    return { ok: true, result: null };
   }
   const interpreted = interpretPlannerResult(
     {
@@ -704,12 +749,25 @@ async function openDecision(request, phase, decision, actionId, signal) {
   if (!current.ok) {
     return current;
   }
-  const resumed = await resumePendingDecision(
-    request,
-    current.state,
-    phase,
-    signal,
-  );
+  return deferOrResumeDecision(request, phase, signal);
+}
+
+async function deferOrResumeDecision(request, phase, signal) {
+  const current = await loadRun(request.state);
+  if (!current.ok) {
+    return current;
+  }
+  if (request.deferHuman === true && current.state.pendingDecision !== null) {
+    const loadedRequest = await loadDecisionRequest(request.state, current.state.pendingDecision);
+    return {
+      ok: false,
+      status: "pending",
+      reason: "pending_decision",
+      decision: loadedRequest.ok ? loadedRequest.record : null,
+      state: current.state,
+    };
+  }
+  const resumed = await resumePendingDecision(request, current.state, phase, signal);
   if (!resumed.ok || resumed.status !== "answered") {
     return resumed;
   }
@@ -843,6 +901,17 @@ async function recoverBeforeContinue(request, state, signal) {
   if (state.attempts === 0 && state.pendingDecision === null) {
     return { ok: true, state };
   }
+  if (
+    request.retry !== true &&
+    request.restart !== true &&
+    state.status === "running" &&
+    state.resumeAt === null &&
+    state.pendingDecision === null &&
+    state.pendingAction?.status === "outcome" &&
+    state.pendingAction.outcome?.result === "completed"
+  ) {
+    return { ok: true, state };
+  }
   return recheckRestart(
     {
       cwd: request.cwd,
@@ -857,21 +926,51 @@ async function recoverBeforeContinue(request, state, signal) {
 }
 
 async function confirmedSession(request, state) {
-  if (state.sessionId === null || state.agent === null) {
-    return { ok: true, sessionId: undefined };
+  const auditDirectory = await runAuditDirectory(request.state);
+  for (let index = state.history.length - 1; index >= 0; index -= 1) {
+    const event = state.history[index];
+    if (
+      event.event !== "outcome" ||
+      event.kind !== "agent_invocation" ||
+      event.outcome?.result !== "completed" ||
+      typeof event.logRef !== "string" ||
+      typeof event.outcome?.hash !== "string"
+    ) {
+      continue;
+    }
+    const verified = await verifyAuditReference({
+      path: event.logRef,
+      hash: event.outcome.hash,
+      invocationId: event.actionId,
+      directory: auditDirectory,
+    });
+    if (!verified.ok || verified.record.structuredOutput?.role !== "planner") {
+      continue;
+    }
+    if (verified.record.provider !== request.provider) {
+      return { ok: false, reason: "provider_mismatch", state };
+    }
+    if (verified.record.sessionId === null) {
+      return { ok: true, sessionId: undefined, provider: verified.record.provider };
+    }
+    const resume = verifyResumeIdentity({
+      provider: request.provider,
+      sessionProvider: verified.record.provider,
+      sessionId: verified.record.sessionId,
+      confirmedSessionId: verified.record.sessionId,
+      workspace: state.workspace,
+      sessionWorkspace: state.workspace,
+    });
+    if (!resume.ok) {
+      return { ...resume, state };
+    }
+    return {
+      ok: true,
+      sessionId: verified.record.sessionId,
+      provider: verified.record.provider,
+    };
   }
-  const resume = verifyResumeIdentity({
-    provider: request.provider,
-    sessionProvider: state.agent,
-    sessionId: state.sessionId,
-    confirmedSessionId: state.sessionId,
-    workspace: state.workspace,
-    sessionWorkspace: state.workspace,
-  });
-  if (!resume.ok) {
-    return { ...resume, state };
-  }
-  return { ok: true, sessionId: state.sessionId };
+  return { ok: true, sessionId: undefined };
 }
 
 async function callAdapter(request, invocation) {
@@ -1356,6 +1455,7 @@ function readRequest(request) {
     restart: request.restart === true,
     retry: request.retry === true,
     clock: request.clock,
+    deferHuman: request.deferHuman === true,
   };
 }
 

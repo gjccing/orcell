@@ -43,7 +43,12 @@ export { collectBounded };
 
 export default async function codexAdapter(input) {
   const request = await readAgentRequest(input, "Codex");
-  const signal = getSignal();
+  let signal;
+  try {
+    signal = getSignal();
+  } catch {
+    signal = new AbortController().signal;
+  }
   throwIfAborted(signal);
 
   const compiled = compileCallerSchema(request.schema);
