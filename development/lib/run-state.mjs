@@ -108,6 +108,26 @@ export function runStateDirectory(stateRoot, planId, runId) {
   return directory;
 }
 
+export async function resolveSafeRunFile(request, fileName) {
+  if (
+    typeof fileName !== "string" ||
+    fileName.trim() === "" ||
+    fileName.includes("/") ||
+    fileName.includes("\\") ||
+    fileName.includes("..") ||
+    fileName.includes("\0")
+  ) {
+    throw new Error("Run state path escaped the state root");
+  }
+  const location = await locate(request);
+  const target = join(location.directory, fileName);
+  await assertCanonicalEntry(location.directory, target);
+  return {
+    ...location,
+    path: target,
+  };
+}
+
 export async function loadRun(request) {
   const location = await locate(request);
   const loaded = await readState(location);

@@ -3,6 +3,9 @@ import { lstat, readFile, realpath } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { runProcess, throwIfAborted } from "./process.mjs";
 
+const EVIDENCE_SCHEMA_VERSION = 1;
+const HASH_PATTERN = /^[0-9a-f]{64}$/;
+
 const SHA_PATTERN = /^[0-9a-f]{40}$/;
 const GIT_SAFE_PREFIX = [
   "--no-optional-locks",
@@ -294,10 +297,17 @@ export async function pushAuthorized(request, signal) {
   if (auth.inspection.remoteQuery === "failed") {
     return blocked("remote_unavailable", auth.inspection);
   }
-  if (auth.inspection.headSha !== request.candidateSha) {
+  const persisted = await confirmPersistedCandidate(request, auth.inspection, signal);
+  if (!persisted.ok) {
+    return persisted;
+  }
+  if (
+    request.candidateSha !== undefined &&
+    request.candidateSha !== persisted.candidateSha
+  ) {
     return blocked("candidate_mismatch", auth.inspection);
   }
-  if (request.verifiedCandidateSha !== request.candidateSha) {
+  if (auth.inspection.headSha !== persisted.candidateSha) {
     return blocked("candidate_mismatch", auth.inspection);
   }
   if (
@@ -310,7 +320,7 @@ export async function pushAuthorized(request, signal) {
   const remoteBranch = request.authorization.remoteBranch;
   await gitOk(
     auth.inspection.canonicalRoot,
-    ["push", remoteName, `${request.candidateSha}:refs/heads/${remoteBranch}`],
+    ["push", remoteName, `${persisted.candidateSha}:refs/heads/${remoteBranch}`],
     signal,
     false,
   );
@@ -323,7 +333,7 @@ export async function pushAuthorized(request, signal) {
   if (!pushed.ok) {
     return blocked("remote_unavailable", await inspectGit(request, signal));
   }
-  if (pushed.sha !== request.candidateSha) {
+  if (pushed.sha !== persisted.candidateSha) {
     return blocked("remote_mismatch", {
       ...(await inspectGit(request, signal)),
       remoteSha: pushed.sha,
@@ -333,6 +343,7 @@ export async function pushAuthorized(request, signal) {
     ok: true,
     inspection: await inspectGit(request, signal),
     remoteSha: pushed.sha,
+    candidateSha: persisted.candidateSha,
   };
 }
 
@@ -343,14 +354,21 @@ export async function reconcileGitWrite(request, signal) {
   if (pending === null || pending.status !== "intent") {
     return { ok: true, status: "no_pending_write", inspection };
   }
-  if (intent === null || typeof intent !== "object") {
-    return blocked("missing_intent_evidence", inspection);
+  const checkedIntent = verifyIntentEvidence(intent, pending);
+  if (!checkedIntent.ok) {
+    return blocked(checkedIntent.reason, inspection);
   }
   if (
     inspection.canonicalRoot !== intent.workspace ||
     inspection.branch !== intent.branch
   ) {
     return blocked("identity_mismatch", inspection);
+  }
+  if (inspection.remoteQuery === "failed") {
+    return blocked("remote_unavailable", inspection);
+  }
+  if (!sameRemoteIdentity(inspection, intent, request)) {
+    return blocked("remote_mismatch", inspection);
   }
 
   if (pending.kind === "git_stage") {
@@ -367,24 +385,18 @@ export async function reconcileGitWrite(request, signal) {
     ) {
       return { ok: true, status: "completed_unrecorded", inspection };
     }
-    const workingHashes = await hashWorkingFiles(
-      inspection.canonicalRoot,
-      files,
-      signal,
-    );
-    if (
-      inspection.headSha === intent.expectedHead &&
-      inspection.staged.length === 0 &&
-      sameHashes(workingHashes, intent.fileHashes)
-    ) {
+    if (matchesPreOperationEvidence(inspection, intent)) {
       return { ok: true, status: "not_started", inspection };
     }
     return blocked("ambiguous_stage", inspection);
   }
 
   if (pending.kind === "git_commit") {
-    if (inspection.headSha === intent.expectedHead) {
+    if (matchesPreOperationEvidence(inspection, intent)) {
       return { ok: true, status: "not_started", inspection };
+    }
+    if (inspection.headSha === intent.expectedHead) {
+      return blocked("ambiguous_commit", inspection);
     }
     const verified = await verifyCreatedCommit(
       inspection.canonicalRoot,
@@ -399,19 +411,30 @@ export async function reconcileGitWrite(request, signal) {
         status: "completed_unrecorded",
         inspection,
         candidateSha: inspection.headSha,
+        parent: intent.expectedHead,
+        tree: intent.expectedTree,
       };
     }
     return blocked("ambiguous_commit", inspection);
   }
 
   if (pending.kind === "git_push") {
-    if (inspection.remoteQuery === "failed") {
-      return blocked("remote_unavailable", inspection);
-    }
     if (inspection.remoteSha === intent.candidateSha) {
-      return { ok: true, status: "completed_unrecorded", inspection };
+      if (inspection.headSha !== intent.candidateSha) {
+        return blocked("ambiguous_push", inspection);
+      }
+      return {
+        ok: true,
+        status: "completed_unrecorded",
+        inspection,
+        candidateSha: intent.candidateSha,
+        remoteSha: inspection.remoteSha,
+      };
     }
-    if (inspection.remoteSha === intent.expectedRemoteSha) {
+    if (
+      inspection.remoteSha === intent.expectedRemoteSha &&
+      matchesPreOperationEvidence(inspection, intent)
+    ) {
       return { ok: true, status: "not_started", inspection };
     }
     return blocked("ambiguous_push", inspection);
@@ -439,6 +462,226 @@ export function verifyCommitEvidence(evidence, inspection) {
     return blocked("evidence_mismatch", inspection);
   }
   return { ok: true };
+}
+
+export async function authorizeGitWrite(request, operation, signal) {
+  return authorizeWrite(request, operation, signal);
+}
+
+export function sealGitEvidence(payload) {
+  if (payload === null || typeof payload !== "object" || Array.isArray(payload)) {
+    throw new Error("Git evidence payload must be an object");
+  }
+  const sealed = { ...payload, schemaVersion: EVIDENCE_SCHEMA_VERSION };
+  delete sealed.hash;
+  sealed.hash = hashEvidence(sealed);
+  return sealed;
+}
+
+export async function readGitEvidence(path) {
+  if (typeof path !== "string" || path.trim() === "" || !isAbsolute(path)) {
+    return { ok: false, reason: "missing_intent_evidence" };
+  }
+  try {
+    const stats = await lstat(path);
+    if (!stats.isFile() || stats.isSymbolicLink()) {
+      return { ok: false, reason: "unsafe_evidence_path" };
+    }
+    const real = await realpath(path);
+    if (real !== resolve(path)) {
+      return { ok: false, reason: "unsafe_evidence_path" };
+    }
+    const value = JSON.parse(await readFile(path, "utf8"));
+    const checked = verifySealedEvidence(value);
+    if (!checked.ok) {
+      return checked;
+    }
+    return { ok: true, evidence: checked.evidence, path: real };
+  } catch (error) {
+    if (error && typeof error === "object" && error.code === "ENOENT") {
+      return { ok: false, reason: "missing_intent_evidence" };
+    }
+    return { ok: false, reason: "invalid_evidence" };
+  }
+}
+
+export function verifySealedEvidence(value) {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return { ok: false, reason: "invalid_evidence" };
+  }
+  if (value.schemaVersion !== EVIDENCE_SCHEMA_VERSION) {
+    return { ok: false, reason: "invalid_evidence" };
+  }
+  if (typeof value.hash !== "string" || !HASH_PATTERN.test(value.hash)) {
+    return { ok: false, reason: "invalid_evidence" };
+  }
+  const expected = hashEvidence(value);
+  if (expected !== value.hash) {
+    return { ok: false, reason: "evidence_tampered" };
+  }
+  return { ok: true, evidence: value };
+}
+
+export function verifyIntentEvidence(intent, pending) {
+  const checked = verifySealedEvidence(intent);
+  if (!checked.ok) {
+    return checked;
+  }
+  if (
+    intent.kind !== "git_intent" ||
+    typeof intent.actionId !== "string" ||
+    intent.actionId !== pending.actionId ||
+    intent.operation !== pending.kind ||
+    typeof intent.workspace !== "string" ||
+    typeof intent.branch !== "string" ||
+    typeof intent.expectedHead !== "string" ||
+    !SHA_PATTERN.test(intent.expectedHead) ||
+    typeof intent.contentFingerprint !== "string" ||
+    !HASH_PATTERN.test(intent.contentFingerprint) ||
+    typeof intent.expectedTree !== "string" ||
+    !SHA_PATTERN.test(intent.expectedTree) ||
+    !Array.isArray(intent.files) ||
+    intent.fileHashes === null ||
+    typeof intent.fileHashes !== "object" ||
+    Array.isArray(intent.fileHashes) ||
+    !Array.isArray(intent.staged) ||
+    !Array.isArray(intent.unstaged) ||
+    !Array.isArray(intent.untracked)
+  ) {
+    return { ok: false, reason: "invalid_evidence" };
+  }
+  return { ok: true, evidence: intent };
+}
+
+async function confirmPersistedCandidate(request, inspection, signal) {
+  const outcomeRead = await readGitEvidence(request.commitOutcomeRef);
+  if (!outcomeRead.ok) {
+    return blocked(
+      outcomeRead.reason === "missing_intent_evidence"
+        ? "unverified_candidate"
+        : outcomeRead.reason,
+      inspection,
+    );
+  }
+  const outcome = outcomeRead.evidence;
+  if (
+    outcome.kind !== "git_commit_outcome" ||
+    typeof outcome.candidateSha !== "string" ||
+    !SHA_PATTERN.test(outcome.candidateSha) ||
+    typeof outcome.parent !== "string" ||
+    !SHA_PATTERN.test(outcome.parent) ||
+    typeof outcome.tree !== "string" ||
+    !SHA_PATTERN.test(outcome.tree) ||
+    typeof outcome.verificationEvidenceRef !== "string" ||
+    typeof outcome.verificationEvidenceHash !== "string" ||
+    !HASH_PATTERN.test(outcome.verificationEvidenceHash)
+  ) {
+    return blocked("unverified_candidate", inspection);
+  }
+  if (
+    outcome.workspace !== inspection.canonicalRoot ||
+    outcome.branch !== inspection.branch
+  ) {
+    return blocked("identity_mismatch", inspection);
+  }
+  const evidenceRef =
+    request.verificationEvidenceRef ?? outcome.verificationEvidenceRef;
+  const evidenceRead = await readGitEvidence(evidenceRef);
+  if (!evidenceRead.ok) {
+    return blocked(
+      evidenceRead.reason === "missing_intent_evidence"
+        ? "unverified_candidate"
+        : evidenceRead.reason,
+      inspection,
+    );
+  }
+  const evidence = evidenceRead.evidence;
+  if (
+    evidence.kind !== "verification_evidence" ||
+    evidence.hash !== outcome.verificationEvidenceHash ||
+    evidence.passed !== true ||
+    evidence.failed !== 0 ||
+    evidence.workspace !== inspection.canonicalRoot ||
+    evidence.branch !== inspection.branch ||
+    evidence.headSha !== outcome.parent ||
+    evidence.indexTree !== outcome.tree ||
+    !Array.isArray(evidence.logRefs) ||
+    evidence.logRefs.length === 0
+  ) {
+    return blocked("unverified_candidate", inspection);
+  }
+  const verified = await verifyCreatedCommit(
+    inspection.canonicalRoot,
+    outcome.candidateSha,
+    outcome.parent,
+    outcome.tree,
+    signal,
+  );
+  if (!verified.ok) {
+    return blocked("unverified_candidate", inspection);
+  }
+  return {
+    ok: true,
+    candidateSha: outcome.candidateSha,
+    parent: outcome.parent,
+    tree: outcome.tree,
+    outcome,
+    evidence,
+  };
+}
+
+function matchesPreOperationEvidence(inspection, intent) {
+  return (
+    inspection.canonicalRoot === intent.workspace &&
+    inspection.branch === intent.branch &&
+    inspection.headSha === intent.expectedHead &&
+    inspection.remoteSha === intent.expectedRemoteSha &&
+    inspection.contentFingerprint === intent.contentFingerprint &&
+    inspection.indexTree === intent.expectedTree &&
+    sameList(inspection.staged, intent.staged) &&
+    sameList(inspection.unstaged, intent.unstaged) &&
+    sameList(inspection.untracked, intent.untracked)
+  );
+}
+
+function sameRemoteIdentity(inspection, intent, request) {
+  const remote = request.remote ?? intent.remote ?? null;
+  const remoteBranch = request.remoteBranch ?? intent.remoteBranch ?? null;
+  if (intent.remote !== undefined && intent.remote !== null && remote !== intent.remote) {
+    return false;
+  }
+  if (
+    intent.remoteBranch !== undefined &&
+    intent.remoteBranch !== null &&
+    remoteBranch !== intent.remoteBranch
+  ) {
+    return false;
+  }
+  return inspection.remoteQuery === "ok";
+}
+
+function hashEvidence(value) {
+  const payload = { ...value };
+  delete payload.hash;
+  return createHash("sha256").update(canonicalJson(payload)).digest("hex");
+}
+
+function canonicalJson(value) {
+  return JSON.stringify(sortValue(value));
+}
+
+function sortValue(value) {
+  if (Array.isArray(value)) {
+    return value.map(sortValue);
+  }
+  if (value !== null && typeof value === "object") {
+    const sorted = {};
+    for (const key of Object.keys(value).sort()) {
+      sorted[key] = sortValue(value[key]);
+    }
+    return sorted;
+  }
+  return value;
 }
 
 async function authorizeWrite(request, operation, signal) {
@@ -520,8 +763,13 @@ async function requireAllowedFiles(root, files, allowedFiles) {
 }
 
 async function verifyCreatedCommit(cwd, sha, parent, tree, signal) {
-  const actualParent = await gitOutput(cwd, ["rev-parse", `${sha}^`], signal);
-  const actualTree = await gitOutput(cwd, ["rev-parse", `${sha}^{tree}`], signal);
+  const parentResult = await runGit(cwd, ["rev-parse", `${sha}^`], signal, true);
+  const treeResult = await runGit(cwd, ["rev-parse", `${sha}^{tree}`], signal, true);
+  if (!parentResult.ok || !treeResult.ok) {
+    return { ok: false, reason: "commit_unreadable" };
+  }
+  const actualParent = parentResult.stdout.replace(/\n$/, "");
+  const actualTree = treeResult.stdout.replace(/\n$/, "");
   if (actualParent !== parent) {
     return { ok: false, reason: "parent_mismatch" };
   }
