@@ -16,7 +16,7 @@ The language has five core execution elements and two metadata elements.
 | `input` | workflow, scope, step | name (required) | optional JavaScript expression |
 | `output` | workflow, scope | name (optional) | JavaScript expression |
 | `description` | logical child of workflow or scope | none | text, CDATA, XML comments |
-| `comment` | any element content except the document root | text (required), type (optional) | transparent wrapper around parent content |
+| `comment` | any element content except the document root | text (required), type (optional), disabled (optional) | transparent wrapper around parent content; `disabled="true"` omits inner content from execution |
 
 Nested workflows, child steps or scopes inside a step, and other core elements or attributes are not supported. An externally invoked workflow is a separate root execution, not an XML child workflow.
 
@@ -50,9 +50,11 @@ Physical ordering of input and output elements relative to executable children d
 </comment>
 ```
 
-`text` is required and must not be empty or whitespace-only. `type` is optional; when present it must be a non-empty, non-whitespace string and is not limited to an enumeration. No other attributes are accepted. Empty `comment` tags are legal. `comment` elements may nest. A `comment` may appear in any element content position. It cannot replace the `workflow` root. `comment-start` and `comment-end` are not supported.
+`text` is required and must not be empty or whitespace-only. `type` is optional; when present it must be a non-empty, non-whitespace string and is not limited to an enumeration. `disabled` is optional; when present it must be exactly `true` or `false`. The default is `false`, which keeps the existing wrapper behavior. No other attributes are accepted. Empty `comment` tags are legal. `comment` elements may nest. A `comment` may appear in any element content position, including inside any existing tag at any nesting depth. It cannot replace the `workflow` root. `comment-start` and `comment-end` are not supported.
 
 `comment` is a transparent metadata wrapper. After the opening and closing tags are removed, the inner content is treated as direct content of the original parent. Validation and transformation share that expansion.
+
+When `disabled="true"`, the comment ignores all inner content. That Disabled Content must still be XML well-formed. Inner structure and expressions are not validated. Disabled Content does not enter the Executable Model, generate code, register nodes, or execute. The original content and explanatory `text` stay in Metadata. After Disabled Content is removed, the remaining valid structure must still pass validation. An inner `comment` with `disabled="false"` cannot re-enable content inside an outer `disabled="true"` comment.
 
 ```xml
 <workflow>
@@ -81,7 +83,7 @@ A `comment` may wrap part of inline source or an input/output expression. After 
 
 The restored expression is `input.price * 0.9`. XML comments keep their existing ignore semantics. Tag-like text inside CDATA remains ordinary text.
 
-Existing structural rules still apply after expansion, including duplicate IDs and names, illegal parent/child relationships, nested workflows, step source conflicts, missing source, unknown elements or attributes, `DOCTYPE` and processing instructions. `comment` cannot be used to bypass those rules. Original source locations are preserved.
+Existing structural rules still apply after expansion, including duplicate IDs and names, illegal parent/child relationships, nested workflows, step source conflicts, missing source, unknown elements or attributes, `DOCTYPE` and processing instructions. `comment` cannot be used to bypass those rules, except that Disabled Content is omitted before those checks. Original source locations are preserved.
 
 ## Input and output expressions
 

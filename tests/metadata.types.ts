@@ -30,6 +30,14 @@ const emptyComment: CommentMetadata = {
   content: [],
 };
 
+const disabledComment: CommentMetadata = {
+  kind: "comment",
+  text: "parked",
+  disabled: true,
+  children: [],
+  content: [{ kind: "element", name: "step" }],
+};
+
 const workflowWithMetadata: WorkflowNode = {
   kind: "workflow",
   sourcePath: "meta.xml",
@@ -99,3 +107,4 @@ void workflowWithoutMetadata;
 void executableChildren;
 void commentWithoutText;
 void descriptionAsStep;
+void disabledComment;

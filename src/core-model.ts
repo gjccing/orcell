@@ -88,6 +88,7 @@ export type CommentMetadata = {
   kind: "comment";
   text: string;
   type?: string;
+  disabled?: boolean;
   children: MetadataNode[];
   content: MetadataContent[];
   location?: SourceLocation;

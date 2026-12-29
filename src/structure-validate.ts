@@ -1,6 +1,7 @@
 import {
   COMMENT_ELEMENT,
   DESCRIPTION_ELEMENT,
+  isDisabledComment,
   unwrapComments,
 } from "./metadata.js";
 import type {
@@ -29,6 +30,7 @@ export type StructureIssueCode =
   | "conflicting-step-source"
   | "empty-attribute-value"
   | "missing-comment-text"
+  | "invalid-comment-disabled"
   | "unsupported-doctype"
   | "unsupported-processing-instruction";
 
@@ -64,7 +66,7 @@ const ALLOWED_ATTRIBUTES: Record<string, ReadonlySet<string>> = {
   input: new Set(["name"]),
   output: new Set(["name"]),
   description: new Set(),
-  comment: new Set(["text", "type"]),
+  comment: new Set(["text", "type", "disabled"]),
 };
 
 export function validateWorkflowStructure(
@@ -569,6 +571,9 @@ function validateMetadataTree(
 ): void {
   if (element.name === COMMENT_ELEMENT) {
     validateComment(element, issues);
+    if (isDisabledComment(element)) {
+      return;
+    }
   }
 
   for (const child of element.children) {
@@ -594,6 +599,28 @@ function validateComment(element: XmlElement, issues: StructureIssue[]): void {
   }
 
   validateNonBlankAttribute(element, "type", issues);
+  validateCommentDisabled(element, issues);
+}
+
+function validateCommentDisabled(
+  element: XmlElement,
+  issues: StructureIssue[],
+): void {
+  const attribute = element.attributes.find((item) => item.name === "disabled");
+  if (attribute === undefined) {
+    return;
+  }
+
+  if (attribute.value === "true" || attribute.value === "false") {
+    return;
+  }
+
+  issues.push({
+    code: "invalid-comment-disabled",
+    message: 'comment attribute disabled must be "true" or "false"',
+    location: attribute.location ?? element.location,
+    element: "comment",
+  });
 }
 
 function validateDocumentMarkup(

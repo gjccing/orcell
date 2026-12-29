@@ -17,6 +17,10 @@ export function isCommentElement(child: XmlChild): child is XmlElement {
   return child.type === "element" && child.name === COMMENT_ELEMENT;
 }
 
+export function isDisabledComment(element: XmlElement): boolean {
+  return isCommentElement(element) && getAttribute(element, "disabled") === "true";
+}
+
 export function isDescriptionElement(child: XmlChild): child is XmlElement {
   return child.type === "element" && child.name === DESCRIPTION_ELEMENT;
 }
@@ -27,6 +31,9 @@ export function expandCommentChildren(
   const expanded: XmlChild[] = [];
   for (const child of children) {
     if (isCommentElement(child)) {
+      if (isDisabledComment(child)) {
+        continue;
+      }
       expanded.push(...expandCommentChildren(child.children));
       continue;
     }
@@ -98,6 +105,10 @@ function collectComment(element: XmlElement): CommentMetadata {
   const type = getAttribute(element, "type");
   if (type !== undefined) {
     comment.type = type;
+  }
+
+  if (isDisabledComment(element)) {
+    comment.disabled = true;
   }
 
   assignLocation(comment, element.location);
