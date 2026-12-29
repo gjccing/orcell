@@ -462,12 +462,14 @@ async function locate(request) {
     request.planId,
     request.runId,
   );
+  const statePath = join(directory, "state.json");
+  await assertCanonicalEntry(directory, statePath);
   return {
     planId: request.planId,
     runId: request.runId,
     stateRoot,
     directory,
-    statePath: join(directory, "state.json"),
+    statePath,
   };
 }
 
@@ -482,40 +484,91 @@ function resolveStateRoot(request) {
 }
 
 async function resolveSafeRunDirectory(stateRoot, planId, runId) {
-  const allowedRoot = (await realpathIfExists(stateRoot)) ?? resolve(stateRoot);
+  const allowedRoot = (await canonicalRoot(stateRoot)) ?? resolve(stateRoot);
+  const planDirectory = resolve(allowedRoot, planId);
   const directory = runStateDirectory(allowedRoot, planId, runId);
-  await assertContained(allowedRoot, resolve(allowedRoot, planId));
-  await assertContained(allowedRoot, directory);
+  await assertCanonicalEntry(allowedRoot, planDirectory);
+  await assertCanonicalEntry(planDirectory, directory);
   return directory;
 }
 
-async function assertContained(allowedRoot, target) {
-  const real = await realpathIfExists(target);
-  if (real === null) {
+async function canonicalRoot(stateRoot) {
+  const inspected = await inspectPath(stateRoot);
+  if (!inspected.exists) {
+    return null;
+  }
+  if (inspected.dangling) {
+    throw new Error("Run state path escaped the state root");
+  }
+  return inspected.real;
+}
+
+async function assertCanonicalEntry(allowedParent, target) {
+  const inspected = await inspectPath(target);
+  if (!inspected.exists) {
     const resolved = resolve(target);
-    if (resolved !== allowedRoot && !resolved.startsWith(`${allowedRoot}${sep}`)) {
+    if (
+      resolved !== allowedParent &&
+      !resolved.startsWith(`${allowedParent}${sep}`)
+    ) {
       throw new Error("Run state path escaped the state root");
     }
     return;
   }
-  if (real !== allowedRoot && !real.startsWith(`${allowedRoot}${sep}`)) {
+  if (inspected.dangling) {
+    throw new Error("Run state path is a dangling symlink");
+  }
+  const expected = resolve(target);
+  if (inspected.real !== expected) {
+    throw new Error("Run state path escaped the state root");
+  }
+  if (
+    inspected.real !== allowedParent &&
+    !inspected.real.startsWith(`${allowedParent}${sep}`)
+  ) {
     throw new Error("Run state path escaped the state root");
   }
 }
 
-async function realpathIfExists(target) {
+async function inspectPath(target) {
   try {
-    await lstat(target);
-    return await realpath(target);
+    const stats = await lstat(target);
+    if (stats.isSymbolicLink()) {
+      try {
+        return {
+          exists: true,
+          dangling: false,
+          real: await realpath(target),
+        };
+      } catch (error) {
+        if (isEnoent(error)) {
+          return { exists: true, dangling: true, real: null };
+        }
+        throw error;
+      }
+    }
+    return {
+      exists: true,
+      dangling: false,
+      real: await realpath(target),
+    };
   } catch (error) {
     if (isEnoent(error)) {
-      return null;
+      return { exists: false, dangling: false, real: null };
     }
     throw error;
   }
 }
 
 async function readState(location) {
+  const inspected = await inspectPath(location.statePath);
+  if (!inspected.exists) {
+    return fail("missing");
+  }
+  if (inspected.dangling || inspected.real !== resolve(location.statePath)) {
+    throw new Error("Run state path escaped the state root");
+  }
+
   let text;
   try {
     text = await readFile(location.statePath, "utf8");
@@ -578,15 +631,101 @@ function validateState(value) {
     !isOptionalText(value.failureReason) ||
     !isOptionalInstant(value.resumeAt) ||
     !isUtcInstant(value.updatedAt) ||
-    !isHistory(value.history)
+    !isHistoryConsistent(value)
   ) {
     return { ok: false, reason: "invalid_state" };
   }
   return { ok: true, state: value };
 }
 
-function isHistory(value) {
-  return Array.isArray(value) && value.every(isHistoryEvent);
+function isHistoryConsistent(state) {
+  const history = state.history;
+  if (!Array.isArray(history) || history.length === 0 || !history.every(isHistoryEvent)) {
+    return false;
+  }
+  if (
+    history[0].event !== "initialized" ||
+    history[0].actionId !== null ||
+    history[0].kind !== null ||
+    history[0].actionStatus !== null ||
+    history[0].outcome !== null
+  ) {
+    return false;
+  }
+
+  const seenIntent = new Set();
+  const seenOutcome = new Set();
+  let openIntent = null;
+  let lastAction = null;
+
+  for (const event of history.slice(1)) {
+    if (event.event === "initialized") {
+      return false;
+    }
+    if (event.event === "intent") {
+      if (
+        event.actionStatus !== "intent" ||
+        event.actionId === null ||
+        !isNonblank(event.kind) ||
+        event.outcome !== null ||
+        openIntent !== null ||
+        seenIntent.has(event.actionId)
+      ) {
+        return false;
+      }
+      seenIntent.add(event.actionId);
+      openIntent = event;
+      lastAction = event;
+      continue;
+    }
+    if (event.event === "outcome") {
+      if (
+        event.actionStatus !== "outcome" ||
+        openIntent === null ||
+        event.actionId !== openIntent.actionId ||
+        event.kind !== openIntent.kind ||
+        seenOutcome.has(event.actionId)
+      ) {
+        return false;
+      }
+      seenOutcome.add(event.actionId);
+      openIntent = null;
+      lastAction = event;
+      continue;
+    }
+    if (event.event === "updated" || event.event === "metadata") {
+      if (
+        event.actionId !== null ||
+        event.kind !== null ||
+        event.actionStatus !== null ||
+        event.outcome !== null
+      ) {
+        return false;
+      }
+      continue;
+    }
+    return false;
+  }
+
+  if (openIntent !== null) {
+    return (
+      state.status !== "completed" &&
+      pendingMatches(state.pendingAction, openIntent, "intent")
+    );
+  }
+  if (lastAction !== null && lastAction.event === "outcome") {
+    return pendingMatches(state.pendingAction, lastAction, "outcome");
+  }
+  return state.pendingAction === null;
+}
+
+function pendingMatches(pendingAction, event, status) {
+  return (
+    pendingAction !== null &&
+    pendingAction.status === status &&
+    pendingAction.actionId === event.actionId &&
+    pendingAction.kind === event.kind
+  );
 }
 
 function isHistoryEvent(value) {

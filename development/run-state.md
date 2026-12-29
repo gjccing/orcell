@@ -16,13 +16,13 @@ Each run then lives at:
 {stateRoot}/{planId}/{runId}/state.json
 ```
 
-`.workflow/` is ignored by Git. Different plan IDs and run IDs use different directories. Illegal identifiers and symlinks that escape `stateRoot` are rejected.
+`.workflow/` is ignored by Git. Different plan IDs and run IDs use different directories. The caller may supply `stateRoot`, which is canonicalized. Under that root, the plan directory, run directory and `state.json` must not escape through a symlink or alias another run. A dangling symlink is not treated as a missing ordinary record.
 
 ## Authoritative checkpoint
 
 `state.json` is the single authoritative record. It stores the current run fields and the history events together. One atomic write commits both. A failed write leaves the previous record unchanged. Atomic write is not cross-process lock protection.
 
-History events keep `actionId`, `kind`, `phase`, `stage`, intent or outcome status, and outcome metadata when an action finishes. A completed `actionId` cannot be reused. A legal retry uses a new `actionId`.
+History events keep `actionId`, `kind`, `phase`, `stage`, intent or outcome status, and outcome metadata when an action finishes. History must start with the initialization event. Each action needs a matching intent before its outcome, and the same action cannot repeat an intent or outcome. `pendingAction` must match the last action record. An unfinished intent cannot be ignored. A completed run cannot contain an unfinished intent. An inconsistent checkpoint is rejected and left unchanged. A completed `actionId` cannot be reused. A legal retry uses a new `actionId`.
 
 ## Recorded fields
 

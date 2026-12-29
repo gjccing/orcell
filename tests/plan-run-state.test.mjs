@@ -756,3 +756,182 @@ test("stores run state under a caller-specified state root", async () => {
     assert.equal(await readFile(join(outside, "marker.txt"), "utf8"), "keep\n");
   });
 });
+
+test("rejects inconsistent history and pending action without rewriting the file", async () => {
+  await withTemp(async (workspaceRoot) => {
+    const plan = planApi.parsePlan(validPlanMarkdown());
+    await stateApi.initializeRun({
+      workspaceRoot,
+      planId: plan.plan.planId,
+      runId: "run-history",
+      plan: plan.plan,
+      planHash: plan.hash,
+    });
+    const statePath = join(
+      runDirectory(workspaceRoot, plan.plan.planId, "run-history"),
+      "state.json",
+    );
+    const valid = JSON.parse(await readFile(statePath, "utf8"));
+
+    const cases = [
+      { ...valid, history: [] },
+      {
+        ...valid,
+        history: [{ ...valid.history[0], event: "updated" }],
+      },
+      {
+        ...valid,
+        pendingAction: {
+          actionId: "invoke-1",
+          kind: "agent_invoke",
+          status: "intent",
+          logRef: null,
+          recordedAt: valid.updatedAt,
+          outcome: null,
+        },
+      },
+      {
+        ...valid,
+        status: "completed",
+        pendingAction: {
+          actionId: "invoke-1",
+          kind: "agent_invoke",
+          status: "intent",
+          logRef: null,
+          recordedAt: valid.updatedAt,
+          outcome: null,
+        },
+        history: [
+          valid.history[0],
+          {
+            at: valid.updatedAt,
+            event: "intent",
+            actionId: "invoke-1",
+            kind: "agent_invoke",
+            phase: "fixture.1",
+            stage: null,
+            actionStatus: "intent",
+            outcome: null,
+            logRef: null,
+            status: "completed",
+          },
+        ],
+      },
+      {
+        ...valid,
+        history: [
+          valid.history[0],
+          {
+            at: valid.updatedAt,
+            event: "outcome",
+            actionId: "invoke-1",
+            kind: "agent_invoke",
+            phase: "fixture.1",
+            stage: null,
+            actionStatus: "outcome",
+            outcome: { result: "recorded", recordedAt: valid.updatedAt },
+            logRef: null,
+            status: "initialized",
+          },
+        ],
+      },
+    ];
+
+    for (const body of cases) {
+      const original = `${JSON.stringify(body, null, 2)}\n`;
+      await writeFile(statePath, original);
+      const loaded = await stateApi.loadRun({
+        workspaceRoot,
+        planId: plan.plan.planId,
+        runId: "run-history",
+        planHash: plan.hash,
+      });
+      assert.equal(loaded.ok, false);
+      assert.equal(loaded.reason, "invalid_state");
+      const updated = await stateApi.updateRun({
+        workspaceRoot,
+        planId: plan.plan.planId,
+        runId: "run-history",
+        planHash: plan.hash,
+        patch: { status: "running" },
+      });
+      assert.equal(updated.reason, "invalid_state");
+      assert.equal(await readFile(statePath, "utf8"), original);
+    }
+  });
+});
+
+test("rejects a state.json symlink alias and a dangling state.json symlink", async () => {
+  await withTemp(async (workspaceRoot) => {
+    const plan = planApi.parsePlan(validPlanMarkdown());
+    await stateApi.initializeRun({
+      workspaceRoot,
+      planId: plan.plan.planId,
+      runId: "run-a",
+      plan: plan.plan,
+      planHash: plan.hash,
+    });
+    await stateApi.initializeRun({
+      workspaceRoot,
+      planId: plan.plan.planId,
+      runId: "run-b",
+      plan: plan.plan,
+      planHash: plan.hash,
+    });
+
+    const runA = runDirectory(workspaceRoot, plan.plan.planId, "run-a");
+    const runB = runDirectory(workspaceRoot, plan.plan.planId, "run-b");
+    const stateA = join(runA, "state.json");
+    const stateB = join(runB, "state.json");
+    const originalA = await readFile(stateA, "utf8");
+    const originalB = await readFile(stateB, "utf8");
+
+    await rm(stateB);
+    await symlink(stateA, stateB);
+    await assert.rejects(
+      () =>
+        stateApi.loadRun({
+          workspaceRoot,
+          planId: plan.plan.planId,
+          runId: "run-b",
+          planHash: plan.hash,
+        }),
+      /escaped the state root/,
+    );
+    await assert.rejects(
+      () =>
+        stateApi.updateRun({
+          workspaceRoot,
+          planId: plan.plan.planId,
+          runId: "run-b",
+          planHash: plan.hash,
+          patch: { status: "running" },
+        }),
+      /escaped the state root/,
+    );
+    assert.equal(await readFile(stateA, "utf8"), originalA);
+
+    await rm(stateB);
+    await symlink(join(runB, "missing-state.json"), stateB);
+    await assert.rejects(
+      () =>
+        stateApi.loadRun({
+          workspaceRoot,
+          planId: plan.plan.planId,
+          runId: "run-b",
+          planHash: plan.hash,
+        }),
+      /dangling symlink/,
+    );
+    const initialized = await stateApi.initializeRun({
+      workspaceRoot,
+      planId: plan.plan.planId,
+      runId: "run-b",
+      plan: plan.plan,
+      planHash: plan.hash,
+    }).catch((error) => error);
+    assert.equal(initialized instanceof Error, true);
+    assert.equal(await readFile(stateA, "utf8"), originalA);
+    assert.equal(originalB.includes("run-b"), true);
+  });
+});
