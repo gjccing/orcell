@@ -3,9 +3,9 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { validateWorkflow } from "orcell";
+import { buildWorkflow, runWorkflow as executeWorkflow, validateWorkflow } from "orcell";
 
 const localCodex = join(process.cwd(), "tests/fixtures/workflow-local-codex.mjs");
 const cloudCodex = join(process.cwd(), "tests/fixtures/workflow-codex-cloud.mjs");
@@ -170,7 +170,12 @@ async function withFixtures(run, extras = {}) {
     openGateway: async () => {
       return {
         async next() {
-          return answers.shift() ?? null;
+          const event = answers.shift() ?? null;
+          if (event?.d?.content === "accept") {
+            const message = notifications.findLast(text => text.includes("Decision ID: accept-"));
+            event.d.content = message.match(/Decision ID: (accept-[^\n]+)/)[1] + ": accept";
+          }
+          return event;
         },
         async close() {},
       };
@@ -231,6 +236,7 @@ async function cursorFetch(url, init, extras, cloud, fixtureDirectory) {
   if (init.method === "POST" && /\/v1\/agents\/[^/]+\/runs$/.test(path)) {
     cloud.launches += 1;
     const agent = path.split("/")[3];
+    cloud.sessions.push(agent);
     const ids = { agent, run: cursorIds(cloud.launches).run };
     const body = JSON.parse(init.body);
     cloud.phase = readPhase(body.prompt?.text ?? "");
@@ -344,14 +350,25 @@ function settings(repo, extras = {}) {
 
 async function runWorkflow(repo, extras = {}) {
   process.env.ORCELL_WORKFLOW_REMOTE = repo.remote;
-  const initialized = await workflowApi.initializeWorkflow({
-    cwd: repo.root,
-    planPath: repo.planPath,
-    runId: extras.runId ?? "",
-    settings: settings(repo, extras),
-  });
-  assert.equal(initialized.ok, true, initialized.reason);
-  return workflowApi.runPhaseLoop(initialized.context);
+  const artifactDirectory = await mkdtemp(join(tmpdir(), "orcell-dev-artifact-"));
+  const fixtureXml = join(dirname(workflowXml), `.fixture-${process.pid}-${Date.now()}.xml`);
+  const configuration = settings(repo, extras);
+  delete configuration.clock;
+  const original = await readFile(workflowXml, "utf8");
+  const xml = original.replace(
+    /export default function \(\) \{[\s\S]*?\n        \}/,
+    () => `export default function () { return ${JSON.stringify(configuration)}; }`,
+  ).replace('<input name="planPath"><![CDATA[input.planPath]]></input>',
+    () => `<input name="cwd"><![CDATA[${JSON.stringify(repo.root)}]]></input>
+      <input name="planPath"><![CDATA[input.planPath]]></input>`);
+  try {
+    await writeFile(fixtureXml, xml, { flag: "wx" });
+    const artifact = await buildWorkflow(fixtureXml, artifactDirectory);
+    return await executeWorkflow(artifact.entryPath, { planPath: repo.planPath, runId: extras.runId ?? "" });
+  } finally {
+    await rm(fixtureXml, { force: true });
+    await rm(artifactDirectory, { recursive: true, force: true });
+  }
 }
 
 async function launchCount(file) {
@@ -367,12 +384,12 @@ test("validates the development workflow XML", async () => {
   await validateWorkflow(workflowXml);
   const xml = await readFile(workflowXml, "utf8");
   assert.equal(xml.includes("orcell exec") || xml.includes("planPath"), true);
-  assert.equal(xml.includes("<scope id=\"planner\">"), true);
-  assert.equal(xml.includes("<scope id=\"developer\">"), true);
-  assert.equal(xml.includes("invoke(\"planner\""), true);
-  assert.equal(xml.includes("invoke(\"developer\""), true);
-  assert.equal(xml.includes("invoke(\"verify\""), true);
-  assert.equal(xml.includes("invoke(\"publish\""), true);
+  assert.equal(xml.includes("<step id=\"planner\""), true);
+  assert.equal(xml.includes("<step id=\"developer\""), true);
+  assert.equal(xml.includes("call(\"planner\""), true);
+  assert.equal(xml.includes("call(\"developer\""), true);
+  assert.equal(xml.includes("call(\"verify\""), true);
+  assert.equal(xml.includes("call(\"publish\""), true);
   assert.equal(xml.includes("comment text="), true);
 });
 
@@ -393,7 +410,7 @@ test("repairs a test failure on the original developer session", async () => {
       const result = await runWorkflow(repo, { remote: repo.remote });
       assert.equal(result.ok, true, result.reason);
       assert.equal(cloud.launches >= 2, true);
-      assert.equal(cloud.sessions[0], cloud.sessions[0]);
+      assert.equal(cloud.sessions[0], cloud.sessions[1]);
       const last = await readFile(join(repo.root, "work.txt"), "utf8");
       assert.equal(last, "pass\n");
     }, { remote: repo.remote, failThenFix: true });
@@ -437,8 +454,8 @@ test("waits through a short quota reset", async () => {
         developerProvider: "codex",
       });
       assert.equal(result.ok, true, result.reason);
-      assert.equal(await launchCount(join(repo.root, ".workflow")) >= 0, true);
-      assert.equal(cloud.launches >= 0, true);
+      assert.equal(clock.now() >= Date.parse("2026-12-29T00:00:30.000Z"), true);
+      assert.equal(cloud.launches, 0);
     }, {
       remote: repo.remote,
       clock,
@@ -492,7 +509,7 @@ test("resumes after interruption without repeating a completed implement", async
         settings: settings(repo, { remote: repo.remote }),
       });
       assert.equal(resumed.resumed, true);
-      const finished = await workflowApi.runPhaseLoop(resumed.context);
+      const finished = await runWorkflow(repo, { runId: resumed.context.runId });
       assert.equal(finished.ok, true, finished.reason);
       assert.equal(cloud.launches, launches);
     }, { remote: repo.remote });
@@ -579,7 +596,7 @@ test("does not repeat a completed workflow operation", async () => {
         settings: settings(repo, { remote: repo.remote }),
       });
       assert.equal(second.completed, true);
-      const reused = await workflowApi.runPhaseLoop(second.context);
+      const reused = await runWorkflow(repo, { runId: second.context.runId });
       assert.equal(reused.reused, true);
       assert.equal(cloud.launches, launches);
     }, { remote: repo.remote });
@@ -627,4 +644,82 @@ test("blocks a session identity conflict", async () => {
   });
   assert.equal(conflict.ok, false);
   assert.equal(conflict.reason, "session_mismatch");
+});
+
+
+test("requires the current decision ID and a listed Discord option", () => {
+  const config = { serverId: "server-1", channelId: "channel-1", userId: "user-1" };
+  const decision = { decisionId: "decision-1", options: ["accept", "reject"] };
+  const answer = content => discordApi.acceptDiscordAnswer({ t: "MESSAGE_CREATE", d: {
+    guild_id: "server-1", channel_id: "channel-1", author: { id: "user-1" }, content,
+  } }, config, decision);
+  assert.equal(answer("accept").ok, false);
+  assert.equal(answer("decision-other: accept").ok, false);
+  assert.equal(answer("decision-1: 3").ok, false);
+  assert.equal(answer("decision-1: 2").answer, "reject");
+});
+
+test("restarts final acceptance without another agent invocation", async () => {
+  await withRepo(async repo => {
+    await withFixtures(async ({ cloud }) => {
+      const paused = await runWorkflow(repo, { runId: "fixture-resume" });
+      assert.equal(paused.reason, "pending_decision");
+      const count = cloud.launches;
+      // A new gateway connection supplies the explicit acceptance ID.
+      discordApi.setDiscordTransportForTest({
+        rest: async () => ({ ok: true, body: { id: "message" } }),
+        openGateway: async () => ({ next: async () => ({ t: "MESSAGE_CREATE", d: {
+          guild_id: "server-1", channel_id: "channel-1", author: { id: "user-1" },
+          content: "accept-fixture-resume: accept",
+        } }), close: async () => {} }),
+      });
+      const resumed = await runWorkflow(repo, { runId: "fixture-resume" });
+      assert.equal(resumed.status, "completed", resumed.reason);
+      assert.equal(cloud.launches, count);
+    }, { remote: repo.remote, answers: [] });
+  });
+});
+
+test("verification subprocesses do not inherit provider or Discord credentials", async () => {
+  const { verificationEnvironment } = await import("../development/lib/verify.mjs");
+  const env = verificationEnvironment({ PATH: "/bin", HOME: "/home/controller", CURSOR_API_KEY: "secret", DISCORD_BOT_TOKEN: "secret", OPENAI_API_KEY: "secret", GITHUB_TOKEN: "secret", SSH_AUTH_SOCK: "secret" });
+  assert.deepEqual(env, { PATH: "/bin", HOME: "/home/controller" });
+});
+
+test("refuses a candidate ref that moved after the completed cloud invocation", async () => {
+  await withRepo(async repo => {
+    await withFixtures(async () => {
+      process.env.ORCELL_WORKFLOW_REMOTE = repo.remote;
+      const initialized = await workflowApi.initializeWorkflow({
+        cwd: repo.root, planPath: repo.planPath, settings: settings(repo),
+      });
+      const planned = await workflowApi.runPlannerStage(initialized.context);
+      const developed = await workflowApi.runDeveloperStage(planned.context, planned.prompt);
+      assert.equal(developed.ok, true, developed.reason);
+      git(repo.root, ["push", "--force", "origin", "HEAD:refs/heads/cursor/candidate-1"]);
+      const synced = await workflowApi.runSyncStage(developed.context, developed);
+      assert.equal(synced.ok, false);
+      assert.equal(synced.reason, "git_identity_conflict");
+      assert.equal(git(repo.root, ["status", "--porcelain"]), "");
+    }, { remote: repo.remote });
+  });
+});
+
+test("never overwrites independent local work during candidate synchronization", async () => {
+  await withRepo(async repo => {
+    await withFixtures(async () => {
+      process.env.ORCELL_WORKFLOW_REMOTE = repo.remote;
+      const initialized = await workflowApi.initializeWorkflow({
+        cwd: repo.root, planPath: repo.planPath, settings: settings(repo),
+      });
+      const planned = await workflowApi.runPlannerStage(initialized.context);
+      const developed = await workflowApi.runDeveloperStage(planned.context, planned.prompt);
+      assert.equal(developed.ok, true, developed.reason);
+      await writeFile(join(repo.root, "unrelated.txt"), "keep my local changes\n");
+      const synced = await workflowApi.runSyncStage(developed.context, developed);
+      assert.equal(synced.ok, false);
+      assert.equal(synced.reason, "workspace_changed");
+      assert.equal(await readFile(join(repo.root, "unrelated.txt"), "utf8"), "keep my local changes\n");
+    }, { remote: repo.remote });
+  });
 });

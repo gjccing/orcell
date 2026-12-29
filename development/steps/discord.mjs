@@ -29,6 +29,7 @@ export default async function discordStep(input) {
       {
         config,
         decisionId: input.decisionId,
+        phase: input.phase,
         question: input.question,
         options: input.options ?? [],
         statePath: input.statePath,
@@ -46,6 +47,8 @@ function formatNotification(input) {
     input.decisionId ? `Decision ID: ${input.decisionId}` : null,
     input.phase ? `Phase: ${input.phase}` : null,
     input.question ?? input.message ?? "",
+    input.options?.length ? `Options: ${input.options.join(" | ")}` : null,
+    input.decisionId ? `Reply: ${input.decisionId}: <option>` : null,
   ].filter((line) => line !== null);
   return lines.join("\n");
 }

@@ -89,12 +89,13 @@ export async function runProcess({
   managed = true,
   onStdout = null,
   onStderr = null,
+  env = process.env,
 }) {
   throwIfAborted(signal);
 
   const child = spawn(executable, args, {
     cwd,
-    env: process.env,
+    env,
     shell: false,
     stdio: ["pipe", "pipe", "pipe"],
     windowsHide: true,

@@ -142,7 +142,7 @@ export function prepareCloudImplementer(input) {
   const request = readRoleRequest(input, "implementer");
   return {
     ...request,
-    schema: implementerSchema,
+    schema: { ...implementerSchema, properties: { ...implementerSchema.properties, candidateBranch: { type: ["string", "null"] } } },
     prompt: [
       "Role: implementer",
       `Phase: ${request.phase}`,
@@ -153,7 +153,9 @@ export function prepareCloudImplementer(input) {
       "Do not review your own work.",
       "Do not create a pull request.",
       "Do not push the formal target branch.",
-      "Push only a candidate branch that is not the formal target branch.",
+      `Formal target branch: ${input.branch ?? "unknown"}. Confirmed base: ${input.baseSha ?? "unknown"}.`,
+      "Do not run any local or cloud tests, install, build, or typecheck. The controller verifies locally.",
+      "Push only a candidate branch based on the confirmed base. Return its exact name as candidateBranch.",
       "Do not call a reviewer.",
       "Do not switch provider or model.",
       "----- BEGIN CALLER PROMPT -----",

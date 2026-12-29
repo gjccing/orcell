@@ -1,64 +1,43 @@
+import { createHash, randomUUID } from "node:crypto";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { runProcess, throwIfAborted } from "./process.mjs";
 import { inspectGit } from "./git-workspace.mjs";
-import { loadRun, saveIntent, saveOutcome, updateRun } from "./run-state.mjs";
+import { loadRun, resolveSafeRunFile, saveIntent, saveOutcome, updateRun } from "./run-state.mjs";
 import { acquireWorkspaceLock, readWorkspaceLock } from "./workspace-lock.mjs";
 
 const SHA_PATTERN = /^[0-9a-f]{40}$/;
 
 export async function synchronizeCandidate(request, signal) {
   throwIfAborted(signal);
-  const loaded = await loadRun(request.state);
-  if (!loaded.ok) {
-    return loaded;
-  }
-  const inspection = await inspectGit(
-    {
-      cwd: request.cwd,
-      remote: request.remote,
-      remoteBranch: request.remoteBranch,
-    },
-    signal,
-  );
-  if (inspection.remoteQuery === "failed") {
-    return { ok: false, reason: "remote_unavailable", state: loaded.state };
-  }
-  if (
-    loaded.state.workspace !== inspection.canonicalRoot ||
-    loaded.state.branch !== inspection.branch
-  ) {
-    return { ok: false, reason: "identity_mismatch", state: loaded.state };
-  }
-  let lock = await readWorkspaceLock({ cwd: request.cwd }, signal);
   let acquired = null;
-  if (!lock.ok) {
-    acquired = await acquireWorkspaceLock(
-      {
-        cwd: request.cwd,
-        planId: loaded.state.planId,
-        runId: loaded.state.runId,
-      },
-      signal,
-    );
-    if (!acquired.ok) {
-      return { ok: false, reason: acquired.reason ?? "lock_required", state: loaded.state };
-    }
-    lock = { ok: true, lock: acquired.lock };
-  }
-  if (
-    lock.lock.planId !== loaded.state.planId ||
-    lock.lock.runId !== loaded.state.runId
-  ) {
-    if (acquired?.ok) {
-      await acquired.release();
-    }
-    return { ok: false, reason: "lock_required", state: loaded.state };
-  }
   try {
+    if (request.lockOwnerToken === undefined) {
+      acquired = await acquireWorkspaceLock({
+        cwd: request.cwd, planId: request.state.planId, runId: request.state.runId,
+      }, signal);
+      if (!acquired.ok) return acquired;
+    }
+    const lock = await readWorkspaceLock({ cwd: request.cwd }, signal);
+    if (!lock.ok || lock.lock.ownerToken !== (acquired?.lock.ownerToken ?? request.lockOwnerToken) ||
+        lock.lock.planId !== request.state.planId || lock.lock.runId !== request.state.runId) {
+      return { ok: false, reason: "lock_required" };
+    }
+    const loaded = await loadRun(request.state);
+    if (!loaded.ok) return loaded;
+    if (loaded.unfinishedIntent) return { ok: false, reason: "unfinished_intent", state: loaded.state };
+    const inspection = await inspectGit({
+      cwd: request.cwd, remote: request.remote, remoteBranch: request.remoteBranch,
+    }, signal);
+    if (inspection.remoteQuery === "failed") return { ok: false, reason: "remote_unavailable" };
+    if (loaded.state.workspace !== inspection.canonicalRoot ||
+        lock.lock.workspace !== inspection.canonicalRoot || loaded.state.branch !== inspection.branch) {
+      return { ok: false, reason: "identity_mismatch" };
+    }
     return await synchronizeHeld(request, loaded, inspection, signal);
   } finally {
-    if (acquired?.ok) {
-      await acquired.release();
-    }
+    if (acquired?.ok) await acquired.release();
   }
 }
 
@@ -71,14 +50,16 @@ async function synchronizeHeld(request, loaded, inspection, signal) {
     return { ok: false, reason: "invalid_candidate_branch", state: loaded.state };
   }
   if (
-    request.expectedFormalRemoteSha !== undefined &&
-    inspection.remoteSha !== request.expectedFormalRemoteSha
+    loaded.state.baseSha !== inspection.remoteSha ||
+    request.expectedFormalRemoteSha !== inspection.remoteSha
   ) {
     return { ok: false, reason: "git_identity_conflict", state: loaded.state };
   }
 
+  const validRef = await git(inspection.canonicalRoot, ["check-ref-format", `refs/heads/${request.candidateBranch}`], signal);
+  if (!validRef.ok) return { ok: false, reason: "invalid_candidate_branch" };
   const fetched = await git(inspection.canonicalRoot, [
-    "fetch",
+    "fetch", "--no-tags",
     request.remote ?? "origin",
     `refs/heads/${request.candidateBranch}`,
   ], signal);
@@ -90,59 +71,24 @@ async function synchronizeHeld(request, loaded, inspection, signal) {
   if (!resolved.ok || !SHA_PATTERN.test(fetchedSha)) {
     return { ok: false, reason: "candidate_fetch_failed", state: loaded.state };
   }
-  if (
-    typeof request.expectedCandidateSha === "string" &&
-    request.expectedCandidateSha !== fetchedSha
-  ) {
+  if (request.expectedCandidateSha !== fetchedSha) {
     return { ok: false, reason: "git_identity_conflict", state: loaded.state };
   }
 
-  if (!inspection.clean) {
-    if (await workingTreeMatches(inspection.canonicalRoot, fetchedSha, signal)) {
-      return {
-        ok: true,
-        reused: true,
-        candidateSha: fetchedSha,
-        candidateBranch: request.candidateBranch,
-        state: loaded.state,
-      };
+  const ancestor = await git(inspection.canonicalRoot,
+    ["merge-base", "--is-ancestor", loaded.state.baseSha, fetchedSha], signal);
+  if (!ancestor.ok) return { ok: false, reason: "candidate_base_mismatch", state: loaded.state };
+  if (inspection.staged.length > 0) return { ok: false, reason: "workspace_changed", state: loaded.state };
+  const reused = await workingTreeMatches(inspection.canonicalRoot, fetchedSha, signal);
+  let fromSha = "HEAD";
+  if (!reused && !inspection.clean) {
+    const previous = await previousCandidate(loaded.state, request.state);
+    if (!previous || !(await workingTreeMatches(inspection.canonicalRoot, previous, signal))) {
+      return { ok: false, reason: "workspace_changed", state: loaded.state };
     }
-    if (
-      typeof request.previousCandidateSha === "string" &&
-      SHA_PATTERN.test(request.previousCandidateSha) &&
-      (await workingTreeMatches(inspection.canonicalRoot, request.previousCandidateSha, signal))
-    ) {
-      const updated = await applyCandidateTree(
-        inspection.canonicalRoot,
-        fetchedSha,
-        signal,
-        request.previousCandidateSha,
-      );
-      if (!updated.ok) {
-        return { ...updated, state: loaded.state };
-      }
-      return {
-        ok: true,
-        reused: false,
-        candidateSha: fetchedSha,
-        candidateBranch: request.candidateBranch,
-        state: loaded.state,
-      };
-    }
-    return { ok: false, reason: "workspace_changed", state: loaded.state };
+    fromSha = previous;
   }
-
-  if (await workingTreeMatches(inspection.canonicalRoot, fetchedSha, signal)) {
-    return {
-      ok: true,
-      reused: true,
-      candidateSha: fetchedSha,
-      candidateBranch: request.candidateBranch,
-      state: loaded.state,
-    };
-  }
-
-  const actionId = request.actionId ?? `sync-${Date.now()}`;
+  const actionId = request.actionId ?? `sync-${randomUUID()}`;
   const intent = await saveIntent({
     ...request.state,
     intent: { actionId, kind: "candidate_sync" },
@@ -151,10 +97,8 @@ async function synchronizeHeld(request, loaded, inspection, signal) {
     return intent;
   }
 
-  const applied = await applyCandidateTree(
-    inspection.canonicalRoot,
-    fetchedSha,
-    signal,
+  const applied = reused ? { ok: true } : await applyCandidateTree(
+    inspection.canonicalRoot, fetchedSha, signal, fromSha,
   );
   if (!applied.ok) {
     return { ...applied, state: (await loadRun(request.state)).state, unfinishedIntent: true };
@@ -168,15 +112,21 @@ async function synchronizeHeld(request, loaded, inspection, signal) {
     },
     signal,
   );
-  if (after.headSha !== inspection.headSha) {
+  if (after.headSha !== inspection.headSha || after.remoteSha !== inspection.remoteSha ||
+      !(await workingTreeMatches(inspection.canonicalRoot, fetchedSha, signal))) {
     return { ok: false, reason: "git_identity_conflict", state: loaded.state };
   }
+  const evidence = await resolveSafeRunFile(request.state, `${actionId}.json`);
+  const contents = JSON.stringify({ actionId, phase: loaded.state.currentPhase, sha: fetchedSha, branch: request.candidateBranch });
+  await writeFile(evidence.path, contents, { flag: "wx", mode: 0o600 });
   const outcome = await saveOutcome({
     ...request.state,
     outcome: {
       actionId,
       kind: "candidate_sync",
       result: "completed",
+      logRef: evidence.path,
+      hash: createHash("sha256").update(contents).digest("hex"),
       status: "running",
     },
   });
@@ -185,19 +135,33 @@ async function synchronizeHeld(request, loaded, inspection, signal) {
   }
   const updated = await updateRun({
     ...request.state,
-    patch: { currentStage: "synchronized", status: "running" },
+    patch: { currentStage: "synchronized", status: "running", candidateSha: null, testEvidence: null, reviewVerdict: null },
   });
+  if (!updated.ok) return updated;
   return {
     ok: true,
-    reused: false,
+    reused,
     candidateSha: fetchedSha,
     candidateBranch: request.candidateBranch,
-    state: updated.ok ? updated.state : outcome.state,
+    state: updated.state,
   };
 }
 
+async function previousCandidate(state, ref) {
+  const event = state.history.findLast(event => event.event === "outcome" && event.kind === "candidate_sync" &&
+    event.phase === state.currentPhase && event.outcome?.result === "completed");
+  if (!event) return null;
+  const file = await resolveSafeRunFile(ref, `${event.actionId}.json`);
+  if (file.path !== event.logRef) return null;
+  const data = await readFile(file.path, "utf8");
+  if (createHash("sha256").update(data).digest("hex") !== event.outcome.hash) return null;
+  const record = JSON.parse(data);
+  return record.actionId === event.actionId && record.phase === state.currentPhase &&
+    SHA_PATTERN.test(record.sha) ? record.sha : null;
+}
+
 async function applyCandidateTree(cwd, candidateSha, signal, fromSha = "HEAD") {
-  const diff = await git(cwd, ["diff", "--binary", "--full-index", fromSha, candidateSha], signal);
+  const diff = await git(cwd, ["diff", "--no-ext-diff", "--no-textconv", "--binary", "--full-index", fromSha, candidateSha, "--"], signal);
   if (!diff.ok) {
     return { ok: false, reason: "candidate_diff_failed" };
   }
@@ -219,39 +183,24 @@ async function applyCandidateTree(cwd, candidateSha, signal, fromSha = "HEAD") {
 }
 
 async function workingTreeMatches(cwd, candidateSha, signal) {
-  const candidateFiles = await git(cwd, ["ls-tree", "-r", "--name-only", candidateSha], signal);
-  const headFiles = await git(cwd, ["ls-tree", "-r", "--name-only", "HEAD"], signal);
-  const untracked = await git(cwd, ["ls-files", "--others", "--exclude-standard"], signal);
-  if (!candidateFiles.ok || !headFiles.ok || !untracked.ok) {
-    return false;
+  // Compare the entire non-ignored working tree, including added/deleted files
+  // and mode changes, without altering the real Git index.
+  const directory = await mkdtemp(join(tmpdir(), "orcell-candidate-index-"));
+  const env = { ...process.env, GIT_INDEX_FILE: join(directory, "index") };
+  try {
+    const read = await git(cwd, ["read-tree", "HEAD"], signal, env);
+    if (!read.ok) return false;
+    const add = await git(cwd, ["add", "-A", "--", "."], signal, env);
+    if (!add.ok) return false;
+    const work = await git(cwd, ["write-tree"], signal, env);
+    const expected = await git(cwd, ["rev-parse", `${candidateSha}^{tree}`], signal);
+    return work.ok && expected.ok && work.stdout.trim() === expected.stdout.trim();
+  } finally {
+    await rm(directory, { recursive: true, force: true });
   }
-  const expected = new Set(candidateFiles.stdout.split(/\r?\n/).filter(Boolean));
-  const present = new Set([
-    ...headFiles.stdout.split(/\r?\n/).filter(Boolean),
-    ...untracked.stdout.split(/\r?\n/).filter(Boolean),
-  ]);
-  for (const file of expected) {
-    if (!present.has(file)) {
-      return false;
-    }
-    const workHash = await git(cwd, ["hash-object", "--", file], signal);
-    const candidateHash = await git(cwd, ["rev-parse", `${candidateSha}:${file}`], signal);
-    if (!workHash.ok || !candidateHash.ok || workHash.stdout.trim() !== candidateHash.stdout.trim()) {
-      return false;
-    }
-  }
-  for (const file of present) {
-    if (!expected.has(file)) {
-      const headHash = await git(cwd, ["rev-parse", `HEAD:${file}`], signal);
-      if (headHash.ok) {
-        return false;
-      }
-    }
-  }
-  return true;
 }
 
-async function git(cwd, args, signal) {
+async function git(cwd, args, signal, env) {
   const result = await runProcess({
     executable: "git",
     args: ["-C", cwd, ...args],
@@ -259,6 +208,7 @@ async function git(cwd, args, signal) {
     prompt: null,
     signal: signal ?? new AbortController().signal,
     managed: true,
+    env,
   });
   return {
     ok: result.ok && result.exitCode === 0,

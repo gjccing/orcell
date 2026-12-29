@@ -5,11 +5,11 @@
   "completed": ["10.5.1", "10.5.2", "10.5.3", "10.5.4", "10.5.5", "10.5.6", "10.5.6.1", "10.5.7", "10.5.8", "10.5.9.1", "10.5.9.2", "10.5.9.3", "10.5.9.4", "10.5.9.5"],
   "phase": "10.5.9.6",
   "spec": "development/phases/README.md",
-  "state": "implementing",
+  "state": "review",
   "mode": "manual",
   "base": "3a4a26a5141fcd2bf2f12120ace7eee1d9a3a61c",
   "candidate": null,
   "reviewRound": 0,
-  "checks": [],
+  "checks": ["frozen install", "typecheck", "build", "fixture-backed test suite"],
   "decision": null
 }

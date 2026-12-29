@@ -3,6 +3,8 @@ import { join } from "node:path";
 import { getSignal } from "orcell/runtime";
 import {
   beginAuditSession,
+  appendAuditStdout,
+  appendAuditStderr,
   finalizeAuditSession,
 } from "../lib/audit.mjs";
 import {
@@ -41,13 +43,14 @@ export default async function codexCloudAdapter(input) {
     });
     return `${help.stdout ?? ""}\n${help.stderr ?? ""}`;
   });
-  if (!confirmed.ok && input.fixture !== true) {
+  if ((!confirmed.ok || (request.sessionId !== undefined && !confirmed.confirmed.resume) ||
+      (request.sessionId === undefined && !confirmed.confirmed.environmentId)) && input.fixture !== true) {
     return unknownFailure("cloud_interface_unconfirmed");
   }
   if (
     request.sessionId === undefined &&
-    typeof input.environmentId === "string" &&
-    input.environmentName === input.environmentId
+    (typeof input.environmentId !== "string" || input.environmentId.trim() === "" ||
+      input.environmentName === input.environmentId)
   ) {
     return unknownFailure("environment_id_required");
   }
@@ -61,6 +64,7 @@ export default async function codexCloudAdapter(input) {
     return unknownFailure(built.reason);
   }
 
+  const prompt = request.schema === undefined ? request.prompt : request.prompt + "\nReturn only JSON matching this schema:\n" + JSON.stringify(request.schema);
   const startedAt = new Date().toISOString();
   const audit = await beginAuditSession({
     enabled: request.audit?.enabled === true,
@@ -70,7 +74,7 @@ export default async function codexCloudAdapter(input) {
     provider: "codex",
     model: request.model ?? null,
     workspace: request.cwd,
-    prompt: request.prompt,
+    prompt,
     outputSchema: request.schema ?? null,
     startedAt,
   });
@@ -84,19 +88,20 @@ export default async function codexCloudAdapter(input) {
       executable,
       args: built.args,
       cwd: request.cwd,
-      prompt: request.prompt,
+      prompt,
       signal,
       managed: true,
+      onStdout: audit.enabled ? chunk => appendAuditStdout(audit.session, chunk) : null,
+      onStderr: audit.enabled ? chunk => appendAuditStderr(audit.session, chunk) : null,
     });
   } catch (error) {
-    if (signal.aborted) {
-      throw signal.reason;
-    }
+    if (audit.enabled) await finalizeAuditSession(audit.session, { complete: false });
+    if (signal.aborted) throw signal.reason;
     throw error;
   }
 
   const parsed = parseCodexCloudJsonl(processResult.stdout);
-  if (!processResult.ok || processResult.exitCode !== 0 || !parsed.ok) {
+  if (!processResult.ok || processResult.truncated || processResult.exitCode !== 0 || !parsed.ok) {
     return finish(
       audit,
       {
@@ -154,7 +159,7 @@ export default async function codexCloudAdapter(input) {
       text: parsed.text,
       output,
       sessionId: parsed.sessionId,
-      candidateBranch: await readCodexCandidateBranch(input),
+      candidateBranch: input.fixture === true ? await readCodexCandidateBranch(input) : (typeof output?.candidateBranch === "string" ? output.candidateBranch : null),
       usage: parsed.usage,
     },
     startedAt,
@@ -183,6 +188,8 @@ async function finish(audit, result, startedAt, raw) {
 }
 
 async function readCodexCandidateBranch(input) {
+  // Local fixture marker is not evidence of a live cloud branch.
+  if (input.fixture !== true) return null;
   if (typeof input.candidateBranch === "string" && input.candidateBranch.trim() !== "") {
     return input.candidateBranch;
   }

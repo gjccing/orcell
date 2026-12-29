@@ -84,6 +84,7 @@ export async function startCursorCloudAgent(request, signal) {
       failure: unknownFailure("invalid_session").failure,
     };
   }
+  await request.onStarted?.({ sessionId: agentId, runId });
   return waitForCursorCloudRun(
     { ...request, sessionId: agentId, runId },
     signal,
@@ -116,6 +117,7 @@ export async function resumeCursorCloudAgent(request, signal) {
       failure: unknownFailure("invalid_session").failure,
     };
   }
+  await request.onStarted?.({ sessionId: request.sessionId, runId });
   return waitForCursorCloudRun({ ...request, runId }, signal);
 }
 
@@ -164,7 +166,8 @@ async function waitForCursorCloudRun(request, signal) {
       signal,
     );
     if (!loaded.ok) {
-      return loaded;
+      return { ok: false, reason: "cloud_task_unconfirmed", failure: unknownFailure("cloud_task_unconfirmed").failure,
+        sessionId: request.sessionId, runId: request.runId };
     }
     const status = loaded.body?.status;
     if (ACTIVE.has(status) || status === undefined) {

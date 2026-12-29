@@ -1,3 +1,5 @@
+import { writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { getSignal } from "orcell/runtime";
 import {
   beginAuditSession,
@@ -26,6 +28,7 @@ export default async function cursorCloudAdapter(input) {
     return unknownFailure(compiled.detail);
   }
 
+  const prompt = request.schema === undefined ? request.prompt : request.prompt + "\nReturn only JSON matching this schema:\n" + JSON.stringify(request.schema);
   const startedAt = new Date().toISOString();
   const audit = await beginAuditSession({
     enabled: request.audit?.enabled === true,
@@ -35,7 +38,7 @@ export default async function cursorCloudAdapter(input) {
     provider: "cursor",
     model: request.model ?? null,
     workspace: request.cwd,
-    prompt: request.prompt,
+    prompt,
     outputSchema: request.schema ?? null,
     startedAt,
   });
@@ -44,7 +47,7 @@ export default async function cursorCloudAdapter(input) {
   }
 
   const cloudRequest = {
-    prompt: request.prompt,
+    prompt,
     model: request.model,
     sessionId: request.sessionId,
     apiKey: input.apiKey,
@@ -53,6 +56,9 @@ export default async function cursorCloudAdapter(input) {
     repositoryUrl: input.repositoryUrl,
     startingRef: input.startingRef,
     pollMs: input.pollMs,
+    onStarted: audit.enabled ? async receipt => {
+      await writeFile(join(audit.session.recordDirectory, "cloud-task.json"), JSON.stringify(receipt), { flag: "wx", mode: 0o600 });
+    } : undefined,
   };
 
   if (
@@ -73,9 +79,8 @@ export default async function cursorCloudAdapter(input) {
         ? await startCursorCloudAgent(cloudRequest, signal)
         : await resumeCursorCloudAgent(cloudRequest, signal);
   } catch (error) {
-    if (signal.aborted) {
-      throw signal.reason;
-    }
+    if (audit.enabled) await finalizeAuditSession(audit.session, { complete: false });
+    if (signal.aborted) throw signal.reason;
     throw error;
   }
 

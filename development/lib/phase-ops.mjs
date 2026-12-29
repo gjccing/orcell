@@ -39,6 +39,7 @@ import {
 import { acquireWorkspaceLock, readWorkspaceLock } from "./workspace-lock.mjs";
 import { currentClock, waitForRecovery } from "./recovery.mjs";
 import { runVerification } from "./verify.mjs";
+import { runProcess } from "./process.mjs";
 
 const PROVIDERS = new Set(["cursor", "codex"]);
 const GIT_KINDS = new Set(["git_stage", "git_commit", "git_push"]);
@@ -101,7 +102,9 @@ export function buildFixPrompt(input) {
     `Branch: ${input.branch}`,
     `Base SHA: ${input.baseSha ?? "unknown"}`,
     `Candidate SHA: ${input.candidateSha ?? "uncommitted"}`,
-    "Do not commit, push, create a branch, or open a pull request.",
+    input.cloud === true
+      ? "Update and push only the current cloud candidate branch. Do not push the formal branch or open a pull request."
+      : "Do not commit, push, create a branch, or open a pull request.",
     "Do not call a reviewer.",
     "Do not switch provider or model.",
     "Resume the original implementer session.",
@@ -333,6 +336,7 @@ async function executeFix(request, state, signal) {
     return reused;
   }
   const prompt = buildFixPrompt({
+    cloud: request.cloud === true,
     phase: state.currentPhase,
     branch: state.branch,
     baseSha: state.baseSha,
@@ -375,6 +379,7 @@ async function executeVerify(request, state, signal) {
     headSha: request.inspection.headSha,
     fingerprint: request.inspection.contentFingerprint,
     commands: normalizeCommands(request.commands),
+    isolated: request.isolated === true,
   });
   if (!intentEvidence.ok) {
     return intentEvidence;
@@ -402,6 +407,7 @@ async function executeVerify(request, state, signal) {
         cwd: request.cwd,
         logDirectory,
         commands: request.commands,
+        isolated: request.isolated === true,
       },
       signal,
     );
@@ -426,6 +432,7 @@ async function executeVerify(request, state, signal) {
     headSha: request.inspection.headSha,
     fingerprint: request.inspection.contentFingerprint,
     commands: normalizeCommands(request.commands),
+    isolated: request.isolated === true,
     results: verified.results ?? [],
     summary,
     evidence: verified.evidence ?? null,
@@ -694,12 +701,14 @@ async function invokeImplementer(request, state, signal, invocation) {
     phase: state.currentPhase,
     prompt: invocation.prompt,
     cwd: request.cwd,
+    branch: state.branch,
+    baseSha: state.baseSha,
   });
   const invoked = await invokeRole(request, state, signal, {
     role: "implementer",
     stage: invocation.stage,
     prompt: preparedRole.prompt,
-    schema: implementerSchema,
+    schema: preparedRole.schema,
     interpret: (result) => interpretImplementerResult(result, preparedRole),
     actionPrefix: invocation.actionPrefix,
   });
@@ -728,6 +737,26 @@ async function invokeImplementer(request, state, signal, invocation) {
       state: invoked.state,
     };
   }
+  let candidateBranch = null;
+  let candidateSha = null;
+  if (request.cloud === true) {
+    candidateBranch = invoked.candidateBranch;
+    if (typeof candidateBranch !== "string" || candidateBranch === state.branch) {
+      return { ok: false, reason: "candidate_branch_unconfirmed", state: invoked.state };
+    }
+    const ref = `refs/heads/${candidateBranch}`;
+    const valid = await runProcess({ executable: "git", args: ["check-ref-format", ref],
+      cwd: request.cwd, prompt: null, signal });
+    if (!valid.ok || valid.exitCode !== 0) return { ok: false, reason: "candidate_branch_unconfirmed", state: invoked.state };
+    const resolved = await runProcess({ executable: "git", args: ["ls-remote", "--exit-code", request.remote ?? "origin", ref],
+      cwd: request.cwd, prompt: null, signal });
+    const match = resolved.stdout?.trim().split("\t");
+    if (!resolved.ok || resolved.exitCode !== 0 || match?.length !== 2 ||
+        !/^[0-9a-f]{40}$/.test(match[0]) || match[1] !== ref) {
+      return { ok: false, reason: "candidate_sha_unconfirmed", state: invoked.state };
+    }
+    candidateSha = match[0];
+  }
   const written = await persistNamedEvidence(
     request.state,
     `${invocation.kind}-${invoked.actionId}.json`,
@@ -740,6 +769,8 @@ async function invokeImplementer(request, state, signal, invocation) {
       auditHash: invoked.auditRef.hash,
       headSha: after.headSha,
       fingerprint: after.contentFingerprint,
+      candidateBranch,
+      candidateSha,
       sourceActionId: invocation.sourceActionId ?? null,
       sourceEvidenceHash: invocation.sourceEvidenceHash ?? null,
     },
@@ -771,7 +802,8 @@ async function invokeImplementer(request, state, signal, invocation) {
     reused: false,
     summary: invoked.output.summary,
     sessionId: invoked.sessionId,
-    candidateBranch: invoked.candidateBranch ?? null,
+    candidateBranch,
+    candidateSha,
     state: updated.state,
   };
 }
@@ -1065,7 +1097,8 @@ async function confirmedRoleSession(request, state, role) {
     if (
       event.event !== "outcome" ||
       event.kind !== "agent_invocation" ||
-      event.outcome?.result !== "completed"
+      event.outcome?.result !== "completed" ||
+      (role === "implementer" && event.phase !== state.currentPhase)
     ) {
       continue;
     }
@@ -1156,6 +1189,7 @@ async function restoreAgentOperation(request, state, signal, spec) {
     summary: restored.result.summary ?? null,
     sessionId: restored.result.sessionId ?? null,
     candidateBranch: restored.result.candidateBranch ?? null,
+    candidateSha: restored.result.candidateSha ?? null,
     state,
   };
 }
@@ -1252,7 +1286,8 @@ async function restoreVerifyOperation(request, state, signal) {
   if (!evidence.ok) {
     return { ok: false, reason: "blocked", detail: evidence.reason, state };
   }
-  if (!commandsEqual(evidence.record.commands, request.commands)) {
+  if (!commandsEqual(evidence.record.commands, request.commands) ||
+      (evidence.record.isolated === true) !== (request.isolated === true)) {
     return null;
   }
   if (evidence.record.phase !== undefined && evidence.record.phase !== state.currentPhase) {
@@ -1325,6 +1360,8 @@ async function restoreAgentResult(request, state, completed, spec) {
       sessionId: audit.record.sessionId ?? null,
       headSha: evidence.record.headSha,
       fingerprint: evidence.record.fingerprint,
+      candidateBranch: evidence.record.candidateBranch ?? null,
+      candidateSha: evidence.record.candidateSha ?? null,
     },
   };
 }
@@ -1365,6 +1402,19 @@ async function restoreReviewResult(request, state, completed, confirmed) {
       candidateSha: interpreted.output.candidateSha,
     },
   };
+}
+
+export async function readCloudCandidate(stateRef, state) {
+  const prefix = state.currentStage === "fixed" ? "fix" : "implement";
+  const completed = lastOutcomeForPrefix(state, prefix, "completed");
+  if (!completed || completed.phase !== state.currentPhase) return { ok: false, reason: "candidate_unconfirmed" };
+  const restored = await restoreAgentResult({ state: stateRef }, state, completed, {});
+  if (!restored.ok) return restored;
+  const { candidateBranch, candidateSha } = restored.result;
+  if (typeof candidateBranch !== "string" || !/^[0-9a-f]{40}$/.test(candidateSha ?? "")) {
+    return { ok: false, reason: "candidate_unconfirmed" };
+  }
+  return { ok: true, candidateBranch, candidateSha };
 }
 
 async function verifyCompletedAudit(request, completed) {

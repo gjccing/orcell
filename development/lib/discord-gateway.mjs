@@ -38,7 +38,7 @@ export async function sendDiscordNotification(request, signal) {
     config,
     "POST",
     `/channels/${config.channelId}/messages`,
-    { content },
+    { content, allowed_mentions: { parse: [] } },
     signal,
   );
   return posted.ok
@@ -55,6 +55,7 @@ export async function waitForDiscordAnswer(request, signal) {
   if (!record.ok) {
     return record;
   }
+  if (!decisionMatches(record.record, request)) return { ok: false, status: "blocked", reason: "identity_mismatch" };
   if (record.record.status === "answered") {
     return {
       ok: true,
@@ -86,11 +87,11 @@ export async function waitForDiscordAnswer(request, signal) {
           };
         }
         if (
-          latest.record.decisionId !== request.decisionId ||
-          latest.record.question !== request.question
+          !decisionMatches(latest.record, request)
         ) {
           return { ok: false, status: "blocked", reason: "identity_mismatch" };
         }
+        if (signal?.aborted) throw signal.reason;
         const answered = {
           ...latest.record,
           status: "answered",
@@ -135,27 +136,22 @@ export function acceptDiscordAnswer(event, config, request) {
     return { ok: false, reason: "empty" };
   }
   const prefix = `${request.decisionId}:`;
-  const answer = content.startsWith(prefix)
-    ? content.slice(prefix.length).trim()
-    : content;
-  if (answer === "") {
-    return { ok: false, reason: "empty" };
-  }
-  if (
-    Array.isArray(request.options) &&
-    request.options.length > 0 &&
-    !request.options.includes(answer) &&
-    !/^[1-9][0-9]*$/.test(answer)
-  ) {
-    return { ok: true, answer };
-  }
-  if (/^[1-9][0-9]*$/.test(answer) && Array.isArray(request.options)) {
-    const option = request.options[Number(answer) - 1];
-    if (typeof option === "string") {
-      return { ok: true, answer: option };
-    }
-  }
-  return { ok: true, answer };
+  if (!content.startsWith(prefix)) return { ok: false, reason: "decision_mismatch" };
+  const answer = content.slice(prefix.length).trim();
+  if (answer === "") return { ok: false, reason: "empty" };
+  const options = request.options ?? [];
+  if (options.length === 0 || options.includes(answer)) return { ok: true, answer };
+  const option = /^[1-9][0-9]*$/.test(answer) ? options[Number(answer) - 1] : undefined;
+  return typeof option === "string" ? { ok: true, answer: option } : { ok: false, reason: "invalid_option" };
+}
+
+function decisionMatches(record, request) {
+  return record.decisionId === request.decisionId && record.question === request.question &&
+    record.phase === request.phase && Array.isArray(record.options) &&
+    JSON.stringify(record.options) === JSON.stringify(request.options ?? []) &&
+    ((record.status === "pending" && record.answer === null) ||
+      (record.status === "answered" && nonblank(record.answer) &&
+        (record.options.length === 0 || record.options.includes(record.answer))));
 }
 
 export function sanitizeDiscordText(text) {
@@ -179,13 +175,21 @@ async function openGateway(config, signal) {
   let notify = null;
   let closed = false;
   let heartbeat = null;
+  let sequence = null;
+  const markClosed = () => {
+    closed = true;
+    if (heartbeat !== null) clearInterval(heartbeat);
+    notify?.();
+  };
   socket.addEventListener("message", (event) => {
-    const payload = JSON.parse(String(event.data));
+    let payload;
+    try { payload = JSON.parse(String(event.data)); } catch { markClosed(); socket.close(); return; }
+    if (Number.isSafeInteger(payload.s)) sequence = payload.s;
     if (payload.op === 10) {
       const interval = payload.d?.heartbeat_interval ?? 45_000;
       heartbeat = setInterval(() => {
         if (socket.readyState === WebSocket.OPEN) {
-          socket.send(JSON.stringify({ op: 1, d: null }));
+          socket.send(JSON.stringify({ op: 1, d: sequence }));
         }
       }, interval);
       socket.send(
@@ -203,10 +207,8 @@ async function openGateway(config, signal) {
     queue.push(payload);
     notify?.();
   });
-  socket.addEventListener("close", () => {
-    closed = true;
-    notify?.();
-  });
+  socket.addEventListener("close", markClosed);
+  socket.addEventListener("error", markClosed);
   return {
     async next(waitSignal) {
       while (queue.length === 0 && !closed) {
@@ -214,12 +216,18 @@ async function openGateway(config, signal) {
           throw waitSignal.reason;
         }
         await new Promise((resolve, reject) => {
-          notify = resolve;
           const onAbort = () => {
             notify = null;
+            waitSignal?.removeEventListener("abort", onAbort);
             reject(waitSignal.reason);
           };
+          notify = () => {
+            notify = null;
+            waitSignal?.removeEventListener("abort", onAbort);
+            resolve();
+          };
           waitSignal?.addEventListener("abort", onAbort, { once: true });
+          if (waitSignal?.aborted) onAbort();
         });
       }
       return queue.shift() ?? null;
@@ -284,11 +292,7 @@ async function writeDecisionRecord(statePath, record) {
   const temporaryPath = `${statePath}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
   const handle = await open(temporaryPath, "wx", 0o600);
   try {
-    await handle.writeFile(`${JSON.stringify(record, null, 2)}\n`, "utf8");
-  } finally {
-    await handle.close();
-  }
-  try {
+    try { await handle.writeFile(`${JSON.stringify(record, null, 2)}\n`, "utf8"); } finally { await handle.close(); }
     await rename(temporaryPath, statePath);
   } catch (error) {
     try {

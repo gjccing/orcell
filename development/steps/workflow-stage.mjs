@@ -4,6 +4,7 @@ import {
   notifyStage,
   reloadWorkflowContext,
   runDeveloperStage,
+  runCommitStage,
   runHumanStage,
   runPlannerStage,
   runPublishStage,
@@ -14,6 +15,7 @@ import {
 
 export default async function workflowStage(input) {
   const signal = getSignal();
+  input = { ...input.request, stage: input.stage };
   const context = await resolveContext(input, signal);
   if (context?.ok === false) {
     return context;
@@ -29,10 +31,12 @@ export default async function workflowStage(input) {
       return runSyncStage(context, input.developed, signal);
     case "verify":
       return runVerifyStage(context, signal);
+    case "commit":
+      return runCommitStage(context, signal);
     case "review":
       return runReviewStage(context, input.candidateSha, signal);
     case "publish":
-      return runPublishStage(context, input.verified, signal);
+      return runPublishStage(context, input.candidateSha, signal);
     case "notify":
       return notifyStage(context, input.kind, input.message);
     case "acceptance":

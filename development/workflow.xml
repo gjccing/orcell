@@ -46,285 +46,164 @@
     </step>
   </comment>
 
-  <comment text="Control loop: Load Plan, Planner, Human Decision, Cloud Developer, Synchronize Candidate, Local Verification, Static Review, Publish, Next Phase. Test or Review failure returns to the original Developer Session.">
+  <comment text="The XML owns the sequence. Each stage reloads its checkpoint. A single lease protects the run until it stops.">
     <step id="dispatch">
       <input name="initialized"><![CDATA[nodes.initialize]]></input>
-      <input name="settings"><![CDATA[nodes.settings]]></input>
       <![CDATA[
-        import { invoke, unschedule, wait } from "orcell/runtime";
-        import { isPhaseComplete, workflowHandle } from "./lib/workflow-run.mjs";
+        import { getSignal, invoke, unschedule, wait } from "orcell/runtime";
+        import { isPhaseComplete, openWorkflowLease, reloadWorkflowContext, workflowHandle } from "./lib/workflow-run.mjs";
 
-        export default async function (input) {
-          unschedule("planner");
-          unschedule("human");
-          unschedule("developer");
-          unschedule("sync");
-          unschedule("verify");
-          unschedule("review");
-          unschedule("publish");
-          unschedule("fix");
-          unschedule("notify");
-          unschedule("acceptance");
-          if (input.initialized?.ok !== true) {
-            return input.initialized;
+        export default async function ({ initialized }) {
+          for (const id of ["planner", "human", "developer", "sync", "verify", "commit", "review", "publish", "fix", "notify", "acceptance"]) {
+            unschedule(id);
           }
-          const context = input.initialized.context;
-          if (context.completed === true) {
-            return { ok: true, status: "completed", reused: true };
-          }
+          if (!initialized.ok) return initialized;
+          let context = initialized.context;
+          if (context.completed) return { ok: true, status: "completed", reused: true, context };
           const handle = workflowHandle(context);
-          const phases = context.plan.plan.phases;
-          const maxFixRounds = input.settings.maxFixRounds ?? 2;
-          let state = context.state;
-          for (const phase of phases) {
-            if (isPhaseComplete(state, phase.phaseId, phases)) {
-              continue;
-            }
-            let planned = await wait(invoke("planner", { handle, stage: "planner" }));
-            if (planned.reason === "pending_decision" || planned.state?.pendingDecision) {
-              planned = await wait(invoke("human", { handle, stage: "human", planned }));
-            }
-            if (planned?.ok !== true) {
-              await wait(invoke("notify", {
-                handle,
-                stage: "notify",
-                kind: "Human Decision Request",
-                message: planned?.reason ?? "pending_decision"
-              }));
-              return planned;
-            }
-            const prompt = planned.prompt;
-            let developed = await wait(invoke("developer", { handle, stage: "developer", prompt }));
-            if (developed?.ok !== true) {
-              await wait(invoke("notify", {
-                handle,
-                stage: "notify",
-                kind: quotaKind(developed),
-                message: developed?.reason ?? "developer_failed"
-              }));
-              return developed;
-            }
-            let synced = await wait(invoke("sync", { handle, stage: "sync", developed }));
-            if (synced?.ok !== true) {
-              await wait(invoke("notify", { handle, stage: "notify", kind: "Blocked", message: synced?.reason ?? "sync_failed" }));
-              return synced;
-            }
-            let verified = await wait(invoke("verify", { handle, stage: "verify" }));
-            let rounds = 0;
-            let published = null;
-            while (rounds <= maxFixRounds) {
-              if (verified?.ok !== true) {
-                if (rounds >= maxFixRounds) {
-                  await wait(invoke("notify", { handle, stage: "notify", kind: "Blocked", message: verified?.reason ?? "verification_failed" }));
-                  return verified;
+          const lease = await openWorkflowLease(handle, getSignal());
+          if (!lease.ok) return lease;
+          handle.lockOwnerToken = lease.lock.ownerToken;
+          try {
+            const call = async (id, request = {}) => {
+              const result = await wait(invoke(id, { request: { handle, ...request } }));
+              if (result.context) context = result.context;
+              return result;
+            };
+            const stop = async (result) => {
+              const quota = ["quota_pause", "long_wait", "unknown_recovery_time", "resume_wait", "quota_exhausted", "rate_limited"].includes(result.reason);
+              await call("notify", { kind: quota ? "Quota Pause" : "Blocked", message: quota ? `Quota recovery: ${result.resumeAt ?? "unknown"}. Restart the same command after recovery. (${result.reason})` : result.reason ?? "operation_failed" });
+              return result;
+            };
+            const refreshed = await reloadWorkflowContext(handle, getSignal());
+            if (!refreshed.ok) return refreshed;
+            context = refreshed.context;
+            const phases = context.plan.plan.phases;
+            for (const phase of phases) {
+              if (isPhaseComplete(context.state, phase.phaseId, phases)) continue;
+              if (context.state.currentPhase !== phase.phaseId) return stop({ ok: false, reason: "phase_mismatch" });
+              while (true) {
+                const state = context.state;
+                const stage = state.currentStage;
+                const fixes = state.history.filter(event => event.phase === phase.phaseId &&
+                  event.event === "outcome" && event.actionId?.startsWith("fix-") &&
+                  event.outcome?.result === "completed").length;
+                if (stage === "reviewed" && state.reviewVerdict === "PASS") {
+                  const result = await call("publish", { candidateSha: state.candidateSha });
+                  if (!result.ok) return stop(result);
+                  break;
                 }
-                const fixed = await wait(invoke("fix", {
-                  handle,
-                  stage: "developer",
-                  prompt,
-                  extras: { fix: true, source: "verification" }
-                }));
-                if (fixed?.ok !== true) {
-                  await wait(invoke("notify", { handle, stage: "notify", kind: quotaKind(fixed), message: fixed?.reason ?? "fix_failed" }));
-                  return fixed;
+                if (stage === "reviewed" && state.reviewVerdict !== "CHANGES_REQUESTED") {
+                  return stop({ ok: false, reason: "review_blocked" });
                 }
-                synced = await wait(invoke("sync", { handle, stage: "sync", developed: fixed }));
-                if (synced?.ok !== true) {
-                  await wait(invoke("notify", { handle, stage: "notify", kind: "Blocked", message: synced?.reason ?? "sync_failed" }));
-                  return synced;
+                if (stage === "implemented" || stage === "fixed") {
+                  const result = await call("sync");
+                  if (!result.ok) return stop(result);
+                  continue;
                 }
-                verified = await wait(invoke("verify", { handle, stage: "verify" }));
-                rounds += 1;
-                continue;
+                if (stage === "synchronized" || stage === "verify" || stage === "verified") {
+                  const result = state.testEvidence && stage === "verified"
+                    ? { ok: true } : await call("verify");
+                  if (!result.ok) {
+                    if (result.reason !== "check_failed" || fixes >= handle.settings.maxFixRounds) return stop(result);
+                    const fixed = await call("fix", { extras: { fix: true, source: "verification" } });
+                    if (!fixed.ok) return stop(fixed);
+                    continue;
+                  }
+                  const committed = await call("commit");
+                  if (!committed.ok) return stop(committed);
+                  const review = await call("review", { candidateSha: committed.candidateSha });
+                  if (!review.ok && review.verdict !== "CHANGES_REQUESTED") return stop(review);
+                  continue;
+                }
+                if (stage === "review") {
+                  const result = await call("review", { candidateSha: state.candidateSha });
+                  if (!result.ok && result.verdict !== "CHANGES_REQUESTED") return stop(result);
+                  continue;
+                }
+                if (stage === "reviewed" || stage === "fix") {
+                  if (fixes >= handle.settings.maxFixRounds) return stop({ ok: false, reason: "fix_limit" });
+                  const source = state.reviewVerdict === "CHANGES_REQUESTED" ? "review" : "verification";
+                  const fixed = await call("fix", { extras: { fix: true, source } });
+                  if (!fixed.ok) return stop(fixed);
+                  continue;
+                }
+                if (stage !== null && !["planning", "plan", "decision", "planned", "implement"].includes(stage)) {
+                  return stop({ ok: false, reason: "unknown_stage" });
+                }
+                let planned = await call("planner");
+                if (planned.reason === "pending_decision" || planned.state?.pendingDecision) {
+                  planned = await call("human", { planned });
+                }
+                if (!planned.ok) return stop(planned);
+                const developed = await call("developer", { prompt: planned.prompt });
+                if (!developed.ok) return stop(developed);
               }
-              published = await wait(invoke("publish", { handle, stage: "publish", verified }));
-              if (published?.ok === true) {
-                state = published.context?.state ?? state;
-                break;
-              }
-              if (published?.verdict !== "CHANGES_REQUESTED") {
-                await wait(invoke("notify", { handle, stage: "notify", kind: "Blocked", message: published?.reason ?? "review_failed" }));
-                return published;
-              }
-              if (rounds >= maxFixRounds) {
-                await wait(invoke("notify", { handle, stage: "notify", kind: "Blocked", message: "fix_limit" }));
-                return published;
-              }
-              const fixed = await wait(invoke("fix", {
-                handle,
-                stage: "developer",
-                prompt,
-                extras: { fix: true, source: "review" }
-              }));
-              if (fixed?.ok !== true) {
-                await wait(invoke("notify", { handle, stage: "notify", kind: quotaKind(fixed), message: fixed?.reason ?? "fix_failed" }));
-                return fixed;
-              }
-              synced = await wait(invoke("sync", { handle, stage: "sync", developed: fixed }));
-              if (synced?.ok !== true) {
-                await wait(invoke("notify", { handle, stage: "notify", kind: "Blocked", message: synced?.reason ?? "sync_failed" }));
-                return synced;
-              }
-              verified = await wait(invoke("verify", { handle, stage: "verify" }));
-              rounds += 1;
             }
-            if (published?.ok !== true) {
-              return published ?? { ok: false, reason: "publish_failed" };
-            }
+            return await call("acceptance");
+          } finally {
+            const released = await lease.release();
+            if (!released.ok) throw new Error("Workspace lease could not be released: " + released.reason);
           }
-          await wait(invoke("notify", {
-            handle,
-            stage: "notify",
-            kind: "Workflow Completed",
-            message: "All phases completed. Waiting for final human acceptance."
-          }));
-          return wait(invoke("acceptance", { handle, stage: "acceptance" }));
-        }
-
-        function quotaKind(result) {
-          return result?.reason === "quota_pause" || result?.reason === "long_wait" || result?.reason === "unknown_recovery_time"
-            ? "Quota Pause"
-            : "Blocked";
         }
       ]]>
     </step>
   </comment>
 
-  <scope id="planner">
-    <input name="handle"/>
-    <input name="stage"/>
-    <comment text="Load Plan and run the local Planner.">
-      <step id="planner-step" src="./steps/workflow-stage.mjs">
-        <input name="handle"><![CDATA[input.handle]]></input>
-        <input name="stage"><![CDATA[input.stage]]></input>
-      </step>
-    </comment>
-    <output><![CDATA[nodes["planner-step"]]]></output>
-  </scope>
+  <step id="planner" src="./steps/workflow-stage.mjs">
+    <input name="stage"><![CDATA["planner"]]></input>
+    <input name="request"/>
+  </step>
 
-  <scope id="human">
-    <input name="handle"/>
-    <input name="stage"/>
-    <input name="planned"/>
-    <comment text="Human Decision when needed. Discord is the default. Terminal remains available.">
-      <step id="human-step" src="./steps/workflow-stage.mjs">
-        <input name="handle"><![CDATA[input.handle]]></input>
-        <input name="stage"><![CDATA[input.stage]]></input>
-        <input name="planned"><![CDATA[input.planned]]></input>
-      </step>
-    </comment>
-    <output><![CDATA[nodes["human-step"]]]></output>
-  </scope>
+  <step id="human" src="./steps/workflow-stage.mjs">
+    <input name="stage"><![CDATA["human"]]></input>
+    <input name="request"/>
+  </step>
 
-  <scope id="developer">
-    <input name="handle"/>
-    <input name="stage"/>
-    <input name="prompt"/>
-    <comment text="Cloud Developer. Does not run tests, review itself, create a PR, or push the formal branch.">
-      <step id="developer-step" src="./steps/workflow-stage.mjs">
-        <input name="handle"><![CDATA[input.handle]]></input>
-        <input name="stage"><![CDATA[input.stage]]></input>
-        <input name="prompt"><![CDATA[input.prompt]]></input>
-      </step>
-    </comment>
-    <output><![CDATA[nodes["developer-step"]]]></output>
-  </scope>
+  <step id="developer" src="./steps/workflow-stage.mjs">
+    <input name="stage"><![CDATA["developer"]]></input>
+    <input name="request"/>
+  </step>
 
-  <scope id="sync">
-    <input name="handle"/>
-    <input name="stage"/>
-    <input name="developed"/>
-    <comment text="Fetch the cloud candidate, verify identity, and keep unfinished local work.">
-      <step id="sync-step" src="./steps/workflow-stage.mjs">
-        <input name="handle"><![CDATA[input.handle]]></input>
-        <input name="stage"><![CDATA[input.stage]]></input>
-        <input name="developed"><![CDATA[input.developed]]></input>
-      </step>
-    </comment>
-    <output><![CDATA[nodes["sync-step"]]]></output>
-  </scope>
+  <step id="sync" src="./steps/workflow-stage.mjs">
+    <input name="stage"><![CDATA["sync"]]></input>
+    <input name="request"/>
+  </step>
 
-  <scope id="verify">
-    <input name="handle"/>
-    <input name="stage"/>
-    <comment text="Local Verification. Install, typecheck, build, and test. No LLM.">
-      <step id="verify-step" src="./steps/workflow-stage.mjs">
-        <input name="handle"><![CDATA[input.handle]]></input>
-        <input name="stage"><![CDATA[input.stage]]></input>
-      </step>
-    </comment>
-    <output><![CDATA[nodes["verify-step"]]]></output>
-  </scope>
+  <step id="verify" src="./steps/workflow-stage.mjs">
+    <input name="stage"><![CDATA["verify"]]></input>
+    <input name="request"/>
+  </step>
 
-  <scope id="review">
-    <input name="handle"/>
-    <input name="stage"/>
-    <input name="candidateSha"/>
-    <comment text="Static Review. Local code gathers Git Diff, spec, and source. The Reviewer LLM does not operate GitHub or run tests.">
-      <step id="review-step" src="./steps/workflow-stage.mjs">
-        <input name="handle"><![CDATA[input.handle]]></input>
-        <input name="stage"><![CDATA[input.stage]]></input>
-        <input name="candidateSha"><![CDATA[input.candidateSha]]></input>
-      </step>
-    </comment>
-    <output><![CDATA[nodes["review-step"]]]></output>
-  </scope>
+  <step id="commit" src="./steps/workflow-stage.mjs">
+    <input name="stage"><![CDATA["commit"]]></input>
+    <input name="request"/>
+  </step>
 
-  <scope id="publish">
-    <input name="handle"/>
-    <input name="stage"/>
-    <input name="verified"/>
-    <comment text="Commit the verified candidate and push the formal branch only after tests and Review pass.">
-      <step id="publish-step" src="./steps/workflow-stage.mjs">
-        <input name="handle"><![CDATA[input.handle]]></input>
-        <input name="stage"><![CDATA[input.stage]]></input>
-        <input name="verified"><![CDATA[input.verified]]></input>
-      </step>
-    </comment>
-    <output><![CDATA[nodes["publish-step"]]]></output>
-  </scope>
+  <step id="review" src="./steps/workflow-stage.mjs">
+    <input name="stage"><![CDATA["review"]]></input>
+    <input name="request"/>
+  </step>
 
-  <scope id="fix">
-    <input name="handle"/>
-    <input name="stage"/>
-    <input name="prompt"/>
-    <input name="extras"/>
-    <comment text="Fix Prompt returns to the original Developer Session, then Candidate is synchronized again.">
-      <step id="fix-step" src="./steps/workflow-stage.mjs">
-        <input name="handle"><![CDATA[input.handle]]></input>
-        <input name="stage"><![CDATA[input.stage]]></input>
-        <input name="prompt"><![CDATA[input.prompt]]></input>
-        <input name="extras"><![CDATA[input.extras]]></input>
-      </step>
-    </comment>
-    <output><![CDATA[nodes["fix-step"]]]></output>
-  </scope>
+  <step id="publish" src="./steps/workflow-stage.mjs">
+    <input name="stage"><![CDATA["publish"]]></input>
+    <input name="request"/>
+  </step>
 
-  <scope id="notify">
-    <input name="handle"/>
-    <input name="stage"/>
-    <input name="kind"/>
-    <input name="message"/>
-    <step id="notify-step" src="./steps/workflow-stage.mjs">
-      <input name="handle"><![CDATA[input.handle]]></input>
-      <input name="stage"><![CDATA[input.stage]]></input>
-      <input name="kind"><![CDATA[input.kind]]></input>
-      <input name="message"><![CDATA[input.message]]></input>
-    </step>
-    <output><![CDATA[nodes["notify-step"]]]></output>
-  </scope>
+  <step id="fix" src="./steps/workflow-stage.mjs">
+    <input name="stage"><![CDATA["developer"]]></input>
+    <input name="request"/>
+  </step>
 
-  <scope id="acceptance">
-    <input name="handle"/>
-    <input name="stage"/>
-    <comment text="Wait for final human acceptance.">
-      <step id="acceptance-step" src="./steps/workflow-stage.mjs">
-        <input name="handle"><![CDATA[input.handle]]></input>
-        <input name="stage"><![CDATA[input.stage]]></input>
-      </step>
-    </comment>
-    <output><![CDATA[nodes["acceptance-step"]]]></output>
-  </scope>
+  <step id="notify" src="./steps/workflow-stage.mjs">
+    <input name="stage"><![CDATA["notify"]]></input>
+    <input name="request"/>
+  </step>
+
+  <step id="acceptance" src="./steps/workflow-stage.mjs">
+    <input name="stage"><![CDATA["acceptance"]]></input>
+    <input name="request"/>
+  </step>
 
   <output><![CDATA[nodes.dispatch]]></output>
 </workflow>

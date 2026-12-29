@@ -9,6 +9,7 @@ import { inspectGit } from "./git-workspace.mjs";
 import { recheckRestart } from "./invocation.mjs";
 import {
   runFix,
+  readCloudCandidate,
   runGitOperation,
   runImplement,
   runReview,
@@ -24,7 +25,7 @@ import {
   resolveSafeRunFile,
   updateRun,
 } from "./run-state.mjs";
-import { ORCELL_DEVELOPMENT_CHECKS } from "./verify.mjs";
+import { ORCELL_DEVELOPMENT_CHECKS, checkVerificationSandbox } from "./verify.mjs";
 import { acquireWorkspaceLock } from "./workspace-lock.mjs";
 
 const FIVE_HOURS_MS = 5 * 60 * 60 * 1000;
@@ -43,13 +44,15 @@ function resolveSignal(signal) {
 export async function initializeWorkflow(input, signal) {
   signal = resolveSignal(signal);
   const cwd = resolve(input.cwd ?? process.cwd());
-  await loadDotEnv(cwd);
   const planPath = resolvePlanPath(cwd, input.planPath);
   const plan = await loadPlan(planPath);
   if (!plan.ok) {
     return plan;
   }
   const settings = normalizeSettings(input.settings ?? {});
+  if (!settings.fixture && !await checkVerificationSandbox(cwd, signal)) {
+    return { ok: false, reason: "verification_isolation_unavailable" };
+  }
   const stateRoot = defaultDevelopmentStateRoot(cwd);
   const inspection = await inspectGit(
     { cwd, remote: settings.remote, remoteBranch: settings.branch },
@@ -58,6 +61,7 @@ export async function initializeWorkflow(input, signal) {
   if (inspection.remoteQuery === "failed") {
     return { ok: false, reason: "remote_unavailable" };
   }
+  if (inspection.branch !== settings.branch) return { ok: false, reason: "branch_mismatch" };
   const requestedRunId = blankToNull(input.runId);
   const resumed = await findResumableRun(stateRoot, plan, requestedRunId);
   if (!resumed.ok) {
@@ -75,6 +79,9 @@ export async function initializeWorkflow(input, signal) {
   };
   let loaded = await loadRun(stateRef);
   if (!loaded.ok && loaded.reason === "missing") {
+    if (!inspection.clean || inspection.headSha !== inspection.remoteSha) {
+      return { ok: false, reason: "initial_baseline_mismatch" };
+    }
     const initialized = await initializeRun({
       ...stateRef,
       plan: plan.plan,
@@ -150,16 +157,37 @@ export function workflowHandle(context) {
   };
 }
 
+export async function openWorkflowLease(handle, signal) {
+  const plan = await loadPlan(handle.planPath);
+  if (!plan.ok) return plan;
+  return acquireWorkspaceLock({ cwd: handle.cwd, planId: plan.plan.planId, runId: handle.runId }, signal);
+}
+
 export async function reloadWorkflowContext(handle, signal) {
-  return initializeWorkflow(
-    {
-      cwd: handle.cwd,
-      planPath: handle.planPath,
-      runId: handle.runId,
-      settings: handle.settings,
-    },
-    signal,
-  );
+  const plan = await loadPlan(handle.planPath);
+  if (!plan.ok) return plan;
+  const loaded = await loadRun({
+    stateRoot: handle.stateRoot, planId: plan.plan.planId,
+    runId: handle.runId, planHash: plan.hash,
+  });
+  if (!loaded.ok) return loaded;
+  const inspection = await inspectGit({
+    cwd: handle.cwd, remote: handle.settings.remote, remoteBranch: handle.settings.branch,
+  }, signal);
+  if (inspection.remoteQuery === "failed") return { ok: false, reason: "remote_unavailable" };
+  if (inspection.canonicalRoot !== loaded.state.workspace ||
+      inspection.branch !== loaded.state.branch ||
+      handle.settings.branch !== loaded.state.branch) {
+    return { ok: false, reason: "identity_mismatch" };
+  }
+  if (loaded.state.baseSha !== null && inspection.remoteSha !== loaded.state.baseSha &&
+      inspection.remoteSha !== loaded.state.candidateSha) {
+    return { ok: false, reason: "git_identity_conflict" };
+  }
+  if (loaded.unfinishedIntent) return { ok: false, reason: "unfinished_intent", state: loaded.state };
+  return { ok: true, context: { ...buildContext({
+    ...handle, plan, inspection, state: loaded.state,
+  }), lockOwnerToken: handle.lockOwnerToken } };
 }
 
 export function isPhaseComplete(state, phaseId, phases) {
@@ -186,10 +214,7 @@ export async function runDeveloperStage(context, prompt, extras = {}, signal) {
   const developed = extras.fix === true
     ? await runFix(developerRequest(context, prompt, extras), signal)
     : await runImplement(developerRequest(context, prompt, extras), signal);
-  const recovered = await maybeFallback(context, developed, prompt, extras.fix === true ? "fix" : "implement", signal);
-  if (recovered.ok && recovered.candidateBranch) {
-    await writeCandidateBranch(context, recovered.candidateBranch);
-  }
+  const recovered = await maybeFallback(context, developed, prompt, extras.fix === true ? "fix" : "implement", signal, extras);
   return { ...recovered, context: await refreshContext(context) };
 }
 
@@ -207,36 +232,45 @@ export async function runVerifyStage(context, signal) {
 
 export async function runReviewStage(context, candidateSha, signal) {
   signal = resolveSignal(signal);
-  const reviewed = await runReview(reviewerRequest(context, candidateSha), signal);
+  const request = reviewerRequest(context, candidateSha);
+  let reviewed = await runReview(request, signal);
+  if (!reviewed.ok && (["quota_exhausted", "rate_limited"].includes(reviewed.failure?.kind) || reviewed.reason === "resume_wait")) {
+    const recovery = await handleQuota(context, reviewed, signal);
+    reviewed = recovery.retry ? await runReview({ ...request, retry: true }, signal) : recovery;
+  }
   return { ...reviewed, context: await refreshContext(context) };
 }
 
-export async function runPublishStage(context, verified, signal) {
+export async function runCommitStage(context, signal) {
   signal = resolveSignal(signal);
-  const committed = await commitVerified(context, verified, signal);
-  if (!committed.ok) {
-    return committed;
+  const result = await commitVerified(context, null, signal);
+  return { ...result, context: await refreshContext(context) };
+}
+
+export async function runPublishStage(context, candidateSha, signal) {
+  signal = resolveSignal(signal);
+  const { state, inspection } = context;
+  if (
+    state.currentStage !== "reviewed" || state.reviewVerdict !== "PASS" ||
+    state.candidateSha !== candidateSha || inspection.headSha !== candidateSha ||
+    !inspection.clean
+  ) {
+    return { ok: false, reason: "review_required" };
   }
-  const reviewed = await runReviewStage(context, committed.candidateSha, signal);
-  if (!(reviewed.ok && reviewed.verdict === "PASS")) {
-    return { ...reviewed, committed };
+  if (inspection.remoteSha !== state.baseSha && inspection.remoteSha !== candidateSha) {
+    return { ok: false, reason: "git_identity_conflict" };
   }
-  const published = await publishCandidate(context, committed, signal);
-  if (!published.ok) {
-    return { ...published, candidateSha: committed.candidateSha };
+  // A completed push is reconciled from History and the exact remote head.
+  const pushed = state.history.some((event) => event.phase === state.currentPhase &&
+    event.event === "outcome" && event.kind === "git_push" &&
+    event.outcome?.result === "completed");
+  if (!(pushed && inspection.remoteSha === candidateSha)) {
+    const published = await publishCandidate(context, { candidateSha }, signal);
+    if (!published.ok) return published;
   }
-  const phase = context.plan.plan.phases.find((item) => item.phaseId === context.state.currentPhase);
-  const advanced = phase
-    ? await advancePhase(await refreshContext(context), phase, signal)
-    : { ok: true, context: await refreshContext(context) };
-  if (!advanced.ok) {
-    return advanced;
-  }
-  return {
-    ...published,
-    candidateSha: committed.candidateSha,
-    context: advanced.context,
-  };
+  const phase = context.plan.plan.phases.find((item) => item.phaseId === state.currentPhase);
+  const advanced = await advancePhase(await refreshContext(context), phase, signal);
+  return advanced.ok ? { ok: true, candidateSha, context: advanced.context } : advanced;
 }
 
 export async function notifyStage(context, kind, message) {
@@ -250,154 +284,8 @@ export async function acceptanceStage(context, signal) {
 
 async function refreshContext(context) {
   const loaded = await loadRun(stateRef(context));
-  return loaded.ok ? { ...context, state: loaded.state } : context;
-}
-
-export async function runPhaseLoop(context, signal) {
-  signal = resolveSignal(signal);
-  if (context.completed === true || context.state?.status === "completed") {
-    return { ok: true, status: "completed", reused: true, context };
-  }
-  const phases = context.plan.plan.phases;
-  let current = context;
-  for (const phase of phases) {
-    const loaded = await loadRun(stateRef(current));
-    if (!loaded.ok) {
-      return loaded;
-    }
-    if (phaseCompleted(loaded.state, phase.phaseId, phases)) {
-      continue;
-    }
-    if (
-      loaded.state.currentPhase !== phase.phaseId &&
-      !phaseReached(loaded.state, phase.phaseId, phases)
-    ) {
-      const advanced = await updateRun({
-        ...stateRef(current),
-        patch: { currentPhase: phase.phaseId, currentStage: "planning", status: "running" },
-      });
-      if (!advanced.ok) {
-        return advanced;
-      }
-    }
-    const outcome = await runOnePhase(current, phase, signal);
-    if (!outcome.ok) {
-      return outcome;
-    }
-    current = outcome.context;
-  }
-  return finishWorkflow(current, signal);
-}
-
-export async function runOnePhase(context, phase, signal) {
-  signal = resolveSignal(signal);
-  context = await refreshInspection(context, signal);
-  let planned = await runPlannerFlow(plannerRequest(context), signal);
-  if (planned.reason === "pending_decision" || planned.state?.pendingDecision) {
-    const decided = await resolveHumanDecision(context, planned, signal);
-    if (!decided.ok) {
-      return decided;
-    }
-    planned = decided;
-  }
-  if (!planned.ok) {
-    return handleStop(context, planned, "Human Decision Request", signal);
-  }
-
-  let prompt = planned.prompt;
-  if (typeof prompt !== "string" || prompt.trim() === "") {
-    const reloaded = await runPlannerFlow(plannerRequest(context), signal);
-    if (!reloaded.ok || typeof reloaded.prompt !== "string") {
-      return handleStop(context, reloaded.ok ? { ok: false, reason: "missing_prompt" } : reloaded, "Blocked", signal);
-    }
-    prompt = reloaded.prompt;
-  }
-
-  let developed = await runImplement(developerRequest(context, prompt), signal);
-  developed = await maybeFallback(context, developed, prompt, "implement", signal);
-  if (!developed.ok) {
-    return handleStop(context, developed, developed.reason === "quota_exhausted" || developed.reason === "quota_pause" || developed.reason === "long_wait" || developed.reason === "unknown_recovery_time" ? "Quota Pause" : "Blocked", signal);
-  }
-  if (developed.candidateBranch) {
-    await writeCandidateBranch(context, developed.candidateBranch, developed.candidateSha);
-  }
-
-  const synced = await syncFromDeveloper(context, developed, signal);
-  if (!synced.ok) {
-    return handleStop(context, synced, "Blocked", signal);
-  }
-
-  let verified = await runVerify(verifyRequest(context), signal);
-  let reviewed = null;
-  let rounds = 0;
-  while (rounds <= context.settings.maxFixRounds) {
-    if (!verified.ok) {
-      if (rounds >= context.settings.maxFixRounds) {
-        return handleStop(context, verified, "Blocked", signal);
-      }
-      const fixed = await runFix(developerRequest(context, prompt, { source: "verification" }), signal);
-      const recovered = await maybeFallback(context, fixed, prompt, "fix", signal);
-      if (!recovered.ok) {
-        return handleStop(context, recovered, "Blocked", signal);
-      }
-      if (recovered.candidateBranch) {
-        await writeCandidateBranch(context, recovered.candidateBranch, recovered.candidateSha);
-      }
-      const resynced = await syncFromDeveloper(context, recovered, signal);
-      if (!resynced.ok) {
-        return handleStop(context, resynced, "Blocked", signal);
-      }
-      verified = await runVerify(verifyRequest(context), signal);
-      rounds += 1;
-      continue;
-    }
-
-    const committed = await commitVerified(context, verified, signal);
-    if (!committed.ok) {
-      return handleStop(context, committed, "Blocked", signal);
-    }
-    reviewed = await runReview(
-      reviewerRequest(context, committed.candidateSha),
-      signal,
-    );
-    if (reviewed.ok && reviewed.verdict === "PASS") {
-      const published = await publishCandidate(context, committed, signal);
-      if (!published.ok) {
-        return handleStop(context, published, "Blocked", signal);
-      }
-      const advanced = await advancePhase(context, phase, signal);
-      if (!advanced.ok) {
-        return advanced;
-      }
-      return {
-        ok: true,
-        phase: phase.phaseId,
-        candidateSha: committed.candidateSha,
-        context: advanced.context,
-      };
-    }
-    if (reviewed.verdict !== "CHANGES_REQUESTED") {
-      return handleStop(context, reviewed, "Blocked", signal);
-    }
-    if (rounds >= context.settings.maxFixRounds) {
-      return handleStop(context, reviewed, "Blocked", signal);
-    }
-    const fixed = await runFix(developerRequest(context, prompt, { source: "review" }), signal);
-    const recovered = await maybeFallback(context, fixed, prompt, "fix", signal);
-    if (!recovered.ok) {
-      return handleStop(context, recovered, "Blocked", signal);
-    }
-    if (recovered.candidateBranch) {
-      await writeCandidateBranch(context, recovered.candidateBranch, recovered.candidateSha);
-    }
-    const resynced = await syncFromDeveloper(context, recovered, signal);
-    if (!resynced.ok) {
-      return handleStop(context, resynced, "Blocked", signal);
-    }
-    verified = await runVerify(verifyRequest(context), signal);
-    rounds += 1;
-  }
-  return handleStop(context, { ok: false, reason: "fix_limit" }, "Blocked", signal);
+  if (!loaded.ok) throw new Error("Cannot reload checkpoint: " + loaded.reason);
+  return { ...context, state: loaded.state };
 }
 
 async function finishWorkflow(context, signal) {
@@ -424,12 +312,12 @@ async function finishWorkflow(context, signal) {
   });
   return {
     ok: completed.ok,
-    status: "completed",
+    status: completed.ok ? "completed" : "blocked",
     context: { ...context, state: completed.ok ? completed.state : context.state },
   };
 }
 
-async function maybeFallback(context, result, prompt, operation, signal) {
+async function maybeFallback(context, result, prompt, operation, signal, extras) {
   if (result.ok) {
     return result;
   }
@@ -438,13 +326,13 @@ async function maybeFallback(context, result, prompt, operation, signal) {
     const recovered = await handleQuota(context, result, signal);
     if (recovered.retry === true) {
       return operation === "fix"
-        ? runFix({ ...developerRequest(context, prompt, { source: "verification" }), retry: true }, signal)
+        ? runFix({ ...developerRequest(context, prompt, extras), retry: true }, signal)
         : runImplement({ ...developerRequest(context, prompt), retry: true }, signal);
     }
-    if (recovered.ok !== true) {
+    if (recovered.ok !== true && ["long_wait", "unknown_recovery_time", "quota_pause"].includes(recovered.reason)) {
       const policy = context.settings.providerSwitch;
       if (policy === "fallback" && context.settings.fallbackProvider) {
-        return startFallbackSession(context, prompt, operation, signal);
+        return startFallbackSession(context, prompt, operation, signal, extras);
       }
       if (policy === "ask-human") {
         const decision = await askDecision(context, {
@@ -457,7 +345,7 @@ async function maybeFallback(context, result, prompt, operation, signal) {
           independentWork: "No provider switch happens unless you choose fallback.",
         }, signal);
         if (decision.answer === "fallback") {
-          return startFallbackSession(context, prompt, operation, signal);
+          return startFallbackSession(context, prompt, operation, signal, extras);
         }
       }
     }
@@ -466,11 +354,12 @@ async function maybeFallback(context, result, prompt, operation, signal) {
   return result;
 }
 
-async function startFallbackSession(context, prompt, operation, signal) {
-  await updateRun({
+async function startFallbackSession(context, prompt, operation, signal, extras) {
+  const resumed = await updateRun({
     ...stateRef(context),
     patch: { status: "running", resumeAt: null, failureReason: null },
   });
+  if (!resumed.ok) return resumed;
   const fallback = {
     ...context,
     settings: {
@@ -483,7 +372,7 @@ async function startFallbackSession(context, prompt, operation, signal) {
   if (operation === "fix") {
     return runFix(
       developerRequest(fallback, evidence, {
-        source: "verification",
+        source: extras.source,
         sessionId: undefined,
         recovery: true,
       }),
@@ -524,8 +413,8 @@ async function handleQuota(context, result, signal) {
     shortWaitMs: context.settings.shortWaitMs ?? FIVE_HOURS_MS,
     attempt: result.state?.attempts ?? 0,
     maxAttempts: context.settings.maxAttempts,
-    safeToRetry: true,
-    previousInvocationComplete: true,
+    safeToRetry: ["quota_exhausted", "rate_limited"].includes(result.failure?.kind ?? result.state?.failureReason),
+    previousInvocationComplete: result.state?.pendingAction?.status === "outcome" && result.state.pendingAction.outcome?.result === "failed",
   });
   if (
     (decision.action === "wait" || decision.action === "retry") &&
@@ -534,18 +423,13 @@ async function handleQuota(context, result, signal) {
     if ((decision.waitMs ?? 0) > 0) {
       await waitForRecovery({ waitMs: decision.waitMs, clock: context.settings.clock ?? currentClock() }, signal);
     }
-    await updateRun({
+    const resumed = await updateRun({
       ...stateRef(context),
       patch: { status: "running", resumeAt: null, failureReason: null },
     });
-    return { ok: true, retry: true };
+    return resumed.ok ? { ok: true, retry: true } : resumed;
   }
-  await notify(
-    context,
-    "Quota Pause",
-    `Quota recovery is ${retryAt ?? "unknown"}. Restart the same command after the confirmed reset time.`,
-  );
-  await updateRun({
+  const paused = await updateRun({
     ...stateRef(context),
     patch: {
       status: "paused",
@@ -553,39 +437,30 @@ async function handleQuota(context, result, signal) {
       resumeAt: retryAt,
     },
   });
-  return { ok: false, reason: decision.reason ?? "quota_pause", resumeAt: retryAt };
+  return paused.ok ? { ok: false, reason: decision.reason ?? "quota_pause", resumeAt: retryAt } : paused;
 }
 
 async function syncFromDeveloper(context, developed, signal) {
-  const branch =
-    developed.candidateBranch ??
-    (await readCandidateBranch(context)) ??
-    context.settings.candidateBranch;
-  if (typeof branch !== "string" || branch.trim() === "") {
-    return { ok: false, reason: "candidate_branch_missing" };
-  }
-  await writeCandidateBranch(context, branch);
-  const previous = await readCandidateRecord(context);
-  return synchronizeCandidate(
-    {
-      cwd: context.cwd,
-      remote: context.settings.remote,
-      remoteBranch: context.settings.branch,
-      candidateBranch: branch,
-      previousCandidateSha: previous?.sha,
-      expectedFormalRemoteSha: context.inspection.remoteSha,
-      state: stateRef(context),
-    },
-    signal,
-  ).then(async (synced) => {
-    if (synced.ok && synced.candidateSha) {
-      await writeCandidateBranch(context, branch, synced.candidateSha);
-    }
-    return synced;
-  });
+  const candidate = await readCloudCandidate(stateRef(context), context.state);
+  if (!candidate.ok) return candidate;
+  return synchronizeCandidate({
+    cwd: context.cwd,
+    remote: context.settings.remote,
+    remoteBranch: context.settings.branch,
+    candidateBranch: candidate.candidateBranch,
+    expectedCandidateSha: candidate.candidateSha,
+    expectedFormalRemoteSha: context.state.baseSha,
+    lockOwnerToken: context.lockOwnerToken,
+    state: stateRef(context),
+  }, signal);
 }
 
 async function commitVerified(context, verified, signal) {
+  if (context.state.candidateSha !== null &&
+      context.inspection.headSha === context.state.candidateSha &&
+      context.inspection.clean) {
+    return { ok: true, reused: true, candidateSha: context.state.candidateSha };
+  }
   const files = await changedFiles(context.cwd, signal);
   if (files.length === 0) {
     return { ok: false, reason: "no_candidate_changes" };
@@ -627,7 +502,7 @@ async function publishCandidate(context, committed, signal) {
       kind: "git_push",
       candidateSha: committed.candidateSha,
       expectedHead: inspection.headSha,
-      expectedRemoteSha: inspection.remoteSha,
+      expectedRemoteSha: context.state.baseSha,
     }),
     signal,
   );
@@ -664,9 +539,7 @@ async function askDecision(context, decision, signal) {
       ...decision,
       statePath,
     });
-    if (discord.status === "answered") {
-      return discord;
-    }
+    return discord;
   }
   return askHuman({ ...decision, statePath });
 }
@@ -700,14 +573,6 @@ async function persistPendingDecision(statePath, decision) {
   }
 }
 
-async function handleStop(context, result, kind, signal) {
-  await notify(context, kind === "Blocked" ? "Blocked" : kind, result.reason ?? "stopped");
-  if (kind === "Workflow Failure" || result.reason === "failed") {
-    await notify(context, "Workflow Failure", result.reason ?? "failed");
-  }
-  return result;
-}
-
 async function notify(context, kind, message) {
   if (context.settings.human !== "discord" && context.settings.notifyDiscord !== true) {
     return { ok: true, skipped: true };
@@ -739,7 +604,7 @@ async function findResumableRun(stateRoot, plan, requestedRunId) {
       planHash: plan.hash,
     });
     if (!loaded.ok) {
-      if (requestedRunId === entry.name) {
+      if (requestedRunId === entry.name || requestedRunId === null) {
         return loaded;
       }
       continue;
@@ -765,6 +630,7 @@ async function findResumableRun(stateRoot, plan, requestedRunId) {
   if (unfinished.length === 1) {
     return { ok: true, runId: unfinished[0].runId };
   }
+  if (completed.length > 1) return { ok: false, reason: "run_ambiguous" };
   if (completed.length === 1) {
     return { ok: true, runId: completed[0].runId };
   }
@@ -777,6 +643,7 @@ function plannerRequest(context) {
     planPath: context.planPath,
     stateRoot: context.stateRoot,
     runId: context.runId,
+    lockOwnerToken: context.lockOwnerToken,
     provider: context.settings.plannerProvider,
     model: context.settings.plannerModel,
     budget: context.settings.budget,
@@ -793,6 +660,7 @@ function developerRequest(context, prompt, extras = {}) {
     planPath: context.planPath,
     stateRoot: context.stateRoot,
     runId: context.runId,
+    lockOwnerToken: context.lockOwnerToken,
     provider: context.settings.developerProvider,
     model: context.settings.developerModel,
     budget: context.settings.budget,
@@ -820,7 +688,9 @@ function verifyRequest(context) {
     planPath: context.planPath,
     stateRoot: context.stateRoot,
     runId: context.runId,
+    lockOwnerToken: context.lockOwnerToken,
     commands: context.settings.commands ?? ORCELL_DEVELOPMENT_CHECKS,
+    isolated: context.settings.fixture !== true,
     remote: context.settings.remote,
     remoteBranch: context.settings.branch,
   };
@@ -832,10 +702,11 @@ function reviewerRequest(context, candidateSha) {
     planPath: context.planPath,
     stateRoot: context.stateRoot,
     runId: context.runId,
+    lockOwnerToken: context.lockOwnerToken,
     provider: context.settings.reviewerProvider,
     model: context.settings.reviewerModel,
     budget: context.settings.budget,
-    prompt: "Review the supplied candidate.",
+    prompt: "Review the supplied candidate against this confirmed plan:\n" + context.plan.markdown,
     candidateSha,
     remote: context.settings.remote,
     remoteBranch: context.settings.branch,
@@ -848,6 +719,7 @@ function gitRequest(context, extras) {
     planPath: context.planPath,
     stateRoot: context.stateRoot,
     runId: context.runId,
+    lockOwnerToken: context.lockOwnerToken,
     remote: context.settings.remote,
     remoteBranch: context.settings.branch,
     authorization: {
@@ -914,8 +786,8 @@ function normalizeSettings(settings) {
     fixture: settings.fixture === true,
     pollMs: settings.pollMs ?? 1_000,
     clock: settings.clock,
-    apiKey: settings.apiKey,
-    baseUrl: settings.baseUrl,
+    apiKey: settings.fixture === true ? settings.apiKey : undefined,
+    baseUrl: settings.fixture === true ? settings.baseUrl : undefined,
     codexExecutable: settings.codexExecutable,
   };
 }
@@ -934,76 +806,14 @@ function blankToNull(value) {
 function phaseCompleted(state, phaseId, phases) {
   const currentIndex = phases.findIndex((phase) => phase.phaseId === state.currentPhase);
   const targetIndex = phases.findIndex((phase) => phase.phaseId === phaseId);
-  return currentIndex > targetIndex;
-}
-
-function phaseReached(state, phaseId, phases) {
-  const currentIndex = phases.findIndex((phase) => phase.phaseId === state.currentPhase);
-  const targetIndex = phases.findIndex((phase) => phase.phaseId === phaseId);
-  return currentIndex >= targetIndex;
-}
-
-async function loadDotEnv(cwd) {
-  try {
-    const text = await readFile(join(cwd, ".env"), "utf8");
-    for (const line of text.split(/\r?\n/)) {
-      const trimmed = line.trim();
-      if (trimmed === "" || trimmed.startsWith("#") || !trimmed.includes("=")) {
-        continue;
-      }
-      const index = trimmed.indexOf("=");
-      const key = trimmed.slice(0, index).trim();
-      const value = trimmed.slice(index + 1).trim();
-      if (process.env[key] === undefined) {
-        process.env[key] = value;
-      }
-    }
-  } catch (error) {
-    if (!(error && typeof error === "object" && error.code === "ENOENT")) {
-      throw error;
-    }
-  }
+  return currentIndex > targetIndex ||
+    (currentIndex === targetIndex &&
+      ["published", "accepted"].includes(state.currentStage));
 }
 
 async function changedFiles(cwd, signal) {
   const inspection = await inspectGit({ cwd }, signal);
   return [...new Set([...inspection.staged, ...inspection.unstaged, ...inspection.untracked])];
-}
-
-async function readCandidateBranch(context) {
-  const record = await readCandidateRecord(context);
-  return record?.branch ?? null;
-}
-
-async function readCandidateRecord(context) {
-  try {
-    const file = await resolveSafeRunFile(stateRef(context), "candidate-branch.json");
-    const value = JSON.parse(await readFile(file.path, "utf8"));
-    return {
-      branch: typeof value.branch === "string" ? value.branch : null,
-      sha: typeof value.sha === "string" ? value.sha : null,
-    };
-  } catch {
-    return null;
-  }
-}
-
-async function writeCandidateBranch(context, branch, sha = null) {
-  const { writeFile } = await import("node:fs/promises");
-  const file = await resolveSafeRunFile(stateRef(context), "candidate-branch.json");
-  const previous = await readCandidateRecord(context);
-  await writeFile(
-    file.path,
-    `${JSON.stringify({ branch, sha: sha ?? previous?.sha ?? null }, null, 2)}\n`,
-  );
-}
-
-async function refreshInspection(context, signal) {
-  const inspection = await inspectGit(
-    { cwd: context.cwd, remote: context.settings.remote, remoteBranch: context.settings.branch },
-    signal,
-  );
-  return { ...context, inspection };
 }
 
 async function advancePhase(context, phase, signal) {
