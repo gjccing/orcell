@@ -1,5 +1,3 @@
-# Review prompt
+# Static review
 
-Independently review phase <id> against <spec>. Read AGENTS.md and development/roles/reviewer.md. Inspect <base>..<candidate> on <branch> and relevant tests. Previous findings <ids or none>. Implementer reports <checks>. Do not run code or change files.
-
-Return verdict PASS, CHANGES_REQUESTED or BLOCKED, phase and reviewed SHA. For each blocker give location, evidence, impact and acceptance test. Distinguish missing evidence from a proven defect. PASS needs only the verdict and scope. For CHANGES_REQUESTED include one ready-to-send fix prompt.
+The controller supplies the active phase, owner decisions, verified candidate SHA, complete diff and check status. Inspect affected code and regression coverage only. Return PASS, CHANGES_REQUESTED or BLOCKED. Each finding needs a location, evidence, impact and minimal regression test. Set fixPrompt to null; the controller renders the repair request. Do not execute tests or modify files.

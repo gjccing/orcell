@@ -198,6 +198,7 @@ test("the default self-hosting workflow pins Codex role models and explicitly di
     assert.ok(block.includes(`<input name="model"><![CDATA["${model}"]]></input>`));
   }
   assert.match(xml, /requireCodexCloud: true/);
+  assert.match(xml, /protectController: true/);
   assert.match(xml, /<input name="providerSwitch"><!\[CDATA\["wait"\]\]><\/input>/);
   assert.match(xml, /<input name="fallbackProvider"><!\[CDATA\[null\]\]><\/input>/);
   const env = await readFile(new URL("../.env.example", import.meta.url), "utf8");

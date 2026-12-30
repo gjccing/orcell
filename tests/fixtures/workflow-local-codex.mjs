@@ -80,7 +80,7 @@ if (mode === "quota-message") {
           regressionTest: "tests/development-workflow.test.mjs",
         },
       ],
-      fixPrompt: "Stay on this phase and repair the reported finding.",
+      fixPrompt: null,
       reason: null,
     });
   } else {

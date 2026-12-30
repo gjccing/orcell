@@ -60,6 +60,36 @@ export function parsePlan(text) {
   };
 }
 
+// Only the active manifest entry is materialized. Shared prose is retained
+// verbatim (apart from outer whitespace); the original hash still binds all phases.
+export function formatPhaseContext(loaded, phaseId) {
+  const phase = loaded.plan.phases.find((item) => item.phaseId === phaseId);
+  if (!phase) throw new Error("Unknown active phase");
+  const manifest = extractManifest(loaded.markdown);
+  if (!manifest.ok) throw new Error("Invalid confirmed plan");
+  return [
+    `Plan ID: ${loaded.plan.planId}`,
+    `Plan hash: ${loaded.hash}`,
+    `Phase: ${phase.phaseId}`,
+    `Goal: ${phase.goal}`,
+    `Scope: ${phase.scope}`,
+    `Constraints: ${phase.constraints}`,
+    "Acceptance:",
+    ...phase.acceptance.map((item) => `- ${item}`),
+    "----- BEGIN SHARED PLAN NOTES -----",
+    manifest.background || "(none)",
+    "----- END SHARED PLAN NOTES -----",
+  ].join("\n");
+}
+
+export function formatDecisionHistory(history) {
+  const decisions = history.entries.map((entry) =>
+    `- ${entry.decisionId} (${entry.phase ?? "unknown phase"}): ${entry.question} => ${entry.answer}`,
+  );
+  return ["----- BEGIN OWNER DECISIONS -----", ...(decisions.length ? decisions : ["(none)"]),
+    "----- END OWNER DECISIONS -----"].join("\n");
+}
+
 function extractManifest(text) {
   const lines = text.split(/\r?\n/);
   const headingIndexes = [];
@@ -90,7 +120,11 @@ function extractManifest(text) {
     return invalid("invalid_manifest");
   }
 
-  return { ok: true, json: body.join("\n") };
+  return {
+    ok: true,
+    json: body.join("\n"),
+    background: [...lines.slice(0, headingIndexes[0]), ...lines.slice(index + 1)].join("\n").trim(),
+  };
 }
 
 function validateManifest(manifest) {

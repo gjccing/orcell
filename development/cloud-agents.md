@@ -64,7 +64,11 @@ model or provider fallback.
    No provider credentials need to be copied into the cloud environment.
 4. The local controller verifies the confirmed candidate using the host's
    `pnpm`, then commits, reviews and pushes the formal branch. The developer
-   does not run tests. All roles wait or stop on quota exhaustion instead of
+   writes regression tests but does not execute them. Reviewer receives the full
+   verified candidate diff and returns only structured findings. The controller
+   builds repair requests from those findings or bounded diagnostic excerpts;
+   full verification logs remain available for audit. Oversized diffs stop
+   before reviewer invocation rather than being silently truncated. All roles wait or stop on quota exhaustion instead of
    switching providers.
 
 Once the environment is configured and the local branch is clean and current:

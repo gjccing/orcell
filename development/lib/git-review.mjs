@@ -49,6 +49,8 @@ export async function readReviewDiff(request, signal) {
       "--no-ext-diff",
       "--no-textconv",
       "--no-color",
+      "--no-relative",
+      "--ignore-submodules=none",
       "--end-of-options",
       baseCommit,
       candidateCommit,
@@ -85,6 +87,8 @@ async function runGit(cwd, args, signal) {
     prompt: null,
     signal,
   });
+  // Never allow PASS from a partial diff or spend a reviewer invocation on it.
+  if (result.truncated) return unknownFailure("diff_truncated");
   if (!result.ok) {
     return unknownFailure("diff_unavailable");
   }

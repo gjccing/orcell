@@ -4,7 +4,7 @@ A development plan is one Markdown file. It is a Development Workflow business c
 
 ## Manifest position
 
-The loader requires exactly one line that is exactly `## Manifest`. The next non-empty line must be a ` ```json ` fence. The loader reads until the closing fence and parses that body with `JSON.parse`. Later Markdown is background, architecture decisions and implementation notes.
+The loader requires exactly one line that is exactly `## Manifest`. The next non-empty line must be a ` ```json ` fence. The loader reads until the closing fence and parses that body with `JSON.parse`. Later Markdown is background, architecture decisions and implementation notes. The controller supplies only the active manifest entry to each role, together with all prose outside the manifest and recorded owner answers; the original whole-file hash continues to bind the run.
 
 ## Manifest fields
 

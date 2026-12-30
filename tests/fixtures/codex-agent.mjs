@@ -254,7 +254,7 @@ if (mode === "hang") {
         regressionTest: "tests/codex-adapter.test.mjs",
       },
     ],
-    fixPrompt: "Stay on this phase and repair the reported finding.",
+    fixPrompt: null,
   });
 } else if (mode === "review-blocked") {
   writeJsonl({

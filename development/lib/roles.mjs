@@ -78,7 +78,8 @@ export const reviewerSchema = {
         },
       },
     },
-    fixPrompt: { type: ["string", "null"] },
+    // Reserved for compatibility with persisted reviewer audits; the controller builds repairs.
+    fixPrompt: { type: "null" },
     reason: { type: ["string", "null"] },
   },
 };
@@ -105,10 +106,10 @@ export function preparePlanner(input) {
       `Role: planner`,
       `Phase: ${request.phase}`,
       "Return only JSON that matches the supplied output schema.",
-      "Do not modify the working tree.",
-      "Read the confirmed phase specification and relevant design decisions.",
+      "Read-only planning: no edits, Git operations, test execution, builds, installs, or external agents.",
+      "Inspect only source, tests and decisions relevant to the active phase; the controller confirms Git identity and executes the workflow.",
       "If a decision is still open, return status decision_request.",
-      "Otherwise return status ready and a self-contained implementation prompt for the assigned developer.",
+      "Otherwise return status ready and concise phase-specific implementation notes in prompt. Do not repeat the supplied contract or orchestration instructions.",
       "----- BEGIN CALLER PROMPT -----",
       request.prompt,
       "----- END CALLER PROMPT -----",
@@ -126,11 +127,10 @@ export function prepareImplementer(input) {
       `Phase: ${request.phase}`,
       "Return only JSON that matches the supplied output schema.",
       "Read development/roles/implementer.md and follow that implementer role.",
-      "Implement only the confirmed planner prompt.",
-      "You may run local checks that help the implementation.",
+      "Implement only the controller-supplied active phase contract and compatible planner notes.",
+      "Write implementation and regression tests; the controller runs the mandatory verification. Do not repeat full-suite checks.",
       "Do not commit, push, create a branch, or open a pull request.",
-      "Do not call a reviewer.",
-      "Do not switch provider or model.",
+      "Do not invoke other agents or switch providers/models.",
       "----- BEGIN CALLER PROMPT -----",
       request.prompt,
       "----- END CALLER PROMPT -----",
@@ -154,18 +154,16 @@ export function prepareCloudImplementer(input) {
       "Role: implementer",
       `Phase: ${request.phase}`,
       "Return only JSON that matches the supplied output schema.",
-      "Implement only the confirmed planner prompt.",
+      "Implement only the controller-supplied active phase contract and compatible planner notes.",
       "Work in the assigned cloud development environment.",
-      "Do not run the project test suite.",
-      "Do not review your own work.",
+      "Write regression tests for success, failure and relevant boundaries. Do not claim test results or review your own work.",
       "Do not create a pull request.",
-      "Do not push the formal target branch.",
+      "Do not push main or the formal target branch, change the controller, alter the plan, or modify unrelated branches.",
       `Formal target branch: ${input.branch ?? "unknown"}. Confirmed base: ${input.baseSha ?? "unknown"}.`,
       "Do not run any local or cloud tests, install, build, or typecheck. The controller verifies locally.",
       "Fetch the formal target ref and verify the confirmed base SHA before editing. If it is not available or the repository is incorrect, return blocked; never use main as a fallback.",
       "Push only a candidate branch based on the confirmed base. Never force-push or overwrite other work. Return its exact name as candidateBranch and the pushed commit as candidateSha.",
-      "Do not call a reviewer.",
-      "Do not switch provider or model.",
+      "Do not invoke other agents or switch providers/models.",
       "----- BEGIN CALLER PROMPT -----",
       request.prompt,
       "----- END CALLER PROMPT -----",
@@ -193,7 +191,9 @@ export async function prepareReviewer(input, signal) {
       "Return only JSON that matches the supplied output schema.",
       "Do not modify the working tree.",
       "Read development/roles/reviewer.md and follow that reviewer role.",
-      "Perform only a static review of the supplied base..candidate diff.",
+      "The controller verified Git identity and supplies the full diff. Do not recompute Git status, diff, or test results.",
+      "Perform only a static review of the supplied base..candidate diff; inspect relevant unchanged source/tests only when required for a finding.",
+      "Return concrete findings (location, evidence, impact, regressionTest) only; set fixPrompt to null. The controller constructs repairs.",
       "Do not execute project code or tests.",
       "Do not edit files.",
       `Base SHA: ${request.baseSha}`,
@@ -327,7 +327,8 @@ function validateReviewer(output, request, result) {
   if (output.verdict === "CHANGES_REQUESTED") {
     if (
       findings.length === 0 ||
-      !isNonblankString(output.fixPrompt) ||
+      // Accept legacy audited results, but new invocations require null via the schema.
+      (output.fixPrompt !== null && !isNonblankString(output.fixPrompt)) ||
       output.reason !== null
     ) {
       return withSession(unknownFailure("invalid_structured_output"), result);

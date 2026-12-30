@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { readFile, storedContents, writeFile } from "./run-files.mjs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, relative, sep } from "node:path";
 import { runProcess, throwIfAborted } from "./process.mjs";
 import { inspectGit } from "./git-workspace.mjs";
 import { loadRun, resolveSafeRunFile, saveIntent, saveOutcome, updateRun } from "./run-state.mjs";
@@ -46,7 +46,7 @@ async function synchronizeHeld(request, loaded, inspection, signal) {
   if (
     typeof request.candidateBranch !== "string" ||
     request.candidateBranch.trim() === "" ||
-    request.candidateBranch === inspection.branch
+    ["main", "master", inspection.branch].includes(request.candidateBranch)
   ) {
     return { ok: false, reason: "invalid_candidate_branch", state: loaded.state };
   }
@@ -79,6 +79,13 @@ async function synchronizeHeld(request, loaded, inspection, signal) {
   const ancestor = await git(inspection.canonicalRoot,
     ["merge-base", "--is-ancestor", loaded.state.baseSha, fetchedSha], signal);
   if (!ancestor.ok) return { ok: false, reason: "candidate_base_mismatch", state: loaded.state };
+  if (request.protectController === true) {
+    const scope = await verifyCandidateScope({
+      cwd: inspection.canonicalRoot, baseSha: loaded.state.baseSha, candidateSha: fetchedSha,
+      planPath: request.planPath,
+    }, signal);
+    if (!scope.ok) return { ...scope, state: loaded.state };
+  }
   if (inspection.staged.length > 0) return { ok: false, reason: "workspace_changed", state: loaded.state };
   const reused = await workingTreeMatches(inspection.canonicalRoot, fetchedSha, signal);
   let fromSha = "HEAD";
@@ -181,6 +188,27 @@ async function applyCandidateTree(cwd, candidateSha, signal, fromSha = "HEAD") {
     return { ok: false, reason: "candidate_apply_failed" };
   }
   return { ok: true };
+}
+
+// The self-hosting experiment must not modify the controller which verifies it.
+// The total phase diff is checked, including deletions and renames, before any
+// candidate code runs. Other workflows may choose not to protect these paths.
+export async function verifyCandidateScope({ cwd, baseSha, candidateSha, planPath }, signal) {
+  if (!SHA_PATTERN.test(baseSha ?? "") || !SHA_PATTERN.test(candidateSha ?? "")) {
+    return { ok: false, reason: "candidate_scope_unconfirmed" };
+  }
+  const result = await git(cwd, ["diff", "--no-ext-diff", "--no-textconv", "--no-relative",
+    "--ignore-submodules=none", "--no-renames", "--name-only", "-z", "--end-of-options", baseSha, candidateSha, "--"], signal);
+  if (!result.ok) return { ok: false, reason: "candidate_scope_unconfirmed" };
+  const planRelative = typeof planPath === "string" ? relative(cwd, planPath) : null;
+  const protectedPlan = planRelative && !isAbsolute(planRelative) && planRelative !== ".." &&
+    !planRelative.startsWith(".." + sep) ? planRelative.split(sep).join("/") : null;
+  const paths = result.stdout.split("\0").filter(Boolean);
+  const forbidden = paths.filter(path => path === "AGENTS.md" ||
+    path === "development" || path.startsWith("development/") || path === protectedPlan);
+  return forbidden.length > 0
+    ? { ok: false, reason: "protected_path_changed", paths: forbidden }
+    : { ok: true };
 }
 
 export async function workingTreeMatchesCandidate(cwd, candidateSha, signal) {

@@ -20,7 +20,9 @@ import {
   recheckRestart,
   verifyResumeIdentity,
 } from "./invocation.mjs";
-import { isSafeIdentifier, loadPlan } from "./plan.mjs";
+import { isSafeIdentifier, loadPlan, formatPhaseContext, formatDecisionHistory } from "./plan.mjs";
+import { loadDecisionHistory } from "./planner-flow.mjs";
+import { summarizeVerificationFailure } from "./verification-failure.mjs";
 import {
   implementerSchema,
   interpretImplementerResult,
@@ -44,10 +46,10 @@ import { currentClock, waitForRecovery } from "./recovery.mjs";
 import { runVerification } from "./verify.mjs";
 import { runProcess } from "./process.mjs";
 
+export { summarizeVerificationFailure } from "./verification-failure.mjs";
+
 const PROVIDERS = new Set(["cursor", "codex"]);
 const GIT_KINDS = new Set(["git_stage", "git_commit", "git_push"]);
-const SUMMARY_LINE_LIMIT = 40;
-const SUMMARY_BYTE_LIMIT = 8_192;
 
 export async function runImplement(request, signal) {
   return runHeldOperation(request, resolveSignal(signal), "implement", executeImplement);
@@ -67,35 +69,6 @@ export async function runFix(request, signal) {
 
 export async function runGitOperation(request, signal) {
   return runHeldOperation(request, resolveSignal(signal), "git", executeGit);
-}
-
-export async function summarizeVerificationFailure(results) {
-  if (!Array.isArray(results) || results.length === 0) {
-    return {
-      command: null,
-      exitCode: null,
-      status: "failed",
-      excerpt: "verification produced no command results",
-      stdoutRef: null,
-      stderrRef: null,
-    };
-  }
-  const failed = [...results].reverse().find((result) => result.status !== "passed")
-    ?? results[results.length - 1];
-  const stderr = await readLogExcerpt(failed.stderrRef);
-  const stdout = await readLogExcerpt(failed.stdoutRef);
-  const excerpt = [stderr, stdout]
-    .filter((text) => text !== "")
-    .join("\n")
-    .trim();
-  return {
-    command: failed.command ?? null,
-    exitCode: failed.exitCode ?? null,
-    status: failed.status ?? "failed",
-    excerpt: excerpt === "" ? "verification failed without captured output" : excerpt,
-    stdoutRef: failed.stdoutRef ?? null,
-    stderrRef: failed.stderrRef ?? null,
-  };
 }
 
 export function buildFixPrompt(input) {
@@ -118,6 +91,7 @@ export function buildFixPrompt(input) {
       `Command: ${input.summary.command ?? "unknown"}`,
       `Exit code: ${input.summary.exitCode ?? "unknown"}`,
       `Status: ${input.summary.status ?? "failed"}`,
+      `Failure reason: ${input.summary.reason ?? "check_failed"}`,
       input.summary.excerpt ?? "",
       "----- END VERIFICATION FAILURE -----",
     );
@@ -130,9 +104,6 @@ export function buildFixPrompt(input) {
         `Impact: ${finding.impact}`,
         `Regression: ${finding.regressionTest}`,
       );
-    }
-    if (typeof input.fixPrompt === "string" && input.fixPrompt.trim() !== "") {
-      lines.push(input.fixPrompt);
     }
     lines.push("----- END REVIEW FINDINGS -----");
   }
@@ -347,7 +318,6 @@ async function executeFix(request, state, signal) {
     source: source.source,
     summary: source.summary,
     findings: source.findings,
-    fixPrompt: source.fixPrompt,
   });
   return invokeImplementer(request, state, signal, {
     stage: "fix",
@@ -424,7 +394,7 @@ async function executeVerify(request, state, signal) {
 
   const summary = verified.ok
     ? null
-    : await summarizeVerificationFailure(verified.results);
+    : await summarizeVerificationFailure(verified.results, verified.reason);
   const evidence = {
     kind: "verification_outcome",
     actionId,
@@ -525,10 +495,12 @@ async function executeReview(request, state, signal) {
     return { ...before, state };
   }
 
+  const roleContext = await confirmedRoleContext(request, state);
+  if (!roleContext.ok) return roleContext;
   const preparedRole = await prepareReviewer(
     {
       phase: state.currentPhase,
-      prompt: request.prompt ?? "Review the supplied candidate.",
+      prompt: [roleContext.prompt, `Controller verification: ${state.testEvidence.passed} commands passed for this exact candidate; inspect test adequacy, not execution.`, request.prompt ?? "Review the supplied candidate."].join("\n"),
       cwd: request.cwd,
       baseSha: confirmed.baseSha,
       candidateSha: confirmed.candidateSha,
@@ -700,9 +672,11 @@ async function invokeImplementer(request, state, signal, invocation) {
     },
     signal,
   );
+  const roleContext = await confirmedRoleContext(request, state);
+  if (!roleContext.ok) return roleContext;
   const preparedRole = (request.cloud === true ? prepareCloudImplementer : prepareImplementer)({
     phase: state.currentPhase,
-    prompt: invocation.prompt,
+    prompt: [roleContext.prompt, invocation.prompt].join("\n"),
     cwd: request.cwd,
     branch: state.branch,
     baseSha: state.baseSha,
@@ -743,11 +717,15 @@ async function invokeImplementer(request, state, signal, invocation) {
   let candidateBranch = null;
   let candidateSha = null;
   if (request.cloud === true) {
+    if (after.remoteQuery === "failed" || after.remoteSha !== before.remoteSha ||
+        after.branch !== before.branch || after.canonicalRoot !== before.canonicalRoot) {
+      return { ok: false, reason: "git_identity_conflict", state: invoked.state };
+    }
     candidateBranch = invoked.output?.candidateBranch;
     const reportedSha = typeof invoked.output?.candidateSha === "string"
       ? invoked.output.candidateSha.toLowerCase()
       : null;
-    if (typeof candidateBranch !== "string" || candidateBranch.trim() === "" || candidateBranch === state.branch) {
+    if (typeof candidateBranch !== "string" || candidateBranch.trim() === "" || ["main", "master", state.branch].includes(candidateBranch)) {
       return { ok: false, reason: "candidate_branch_unconfirmed", state: invoked.state };
     }
     const ref = `refs/heads/${candidateBranch}`;
@@ -1468,6 +1446,17 @@ async function failureFromAudit(request, state) {
     return reclassifyStoredFailure(null, verified.record.response, verified.record.endedAt);
   }
   return { kind: "unknown_failure", retryAt: null };
+}
+
+// Supply the exact phase and recorded owner answers independently of any LLM's
+// paraphrase. No other manifest phase is needed in the agent context.
+async function confirmedRoleContext(request, state) {
+  const history = await loadDecisionHistory(request.state);
+  if (!history.ok) return { ...history, state };
+  return {
+    ok: true,
+    prompt: [formatPhaseContext(request.plan, state.currentPhase), formatDecisionHistory(history)].join("\n"),
+  };
 }
 
 async function resolveFixSource(request, state) {
@@ -2194,21 +2183,6 @@ function normalizeCommands(commands) {
 
 function commandsEqual(left, right) {
   return JSON.stringify(normalizeCommands(left)) === JSON.stringify(normalizeCommands(right));
-}
-
-async function readLogExcerpt(path) {
-  if (typeof path !== "string") {
-    return "";
-  }
-  try {
-    const text = await readFile(path, "utf8");
-    const clipped =
-      text.length > SUMMARY_BYTE_LIMIT ? text.slice(-SUMMARY_BYTE_LIMIT) : text;
-    const lines = clipped.split(/\r?\n/);
-    return lines.slice(-SUMMARY_LINE_LIMIT).join("\n").trim();
-  } catch {
-    return "";
-  }
 }
 
 async function writeAtomic(path, contents) {

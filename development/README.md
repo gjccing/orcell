@@ -28,12 +28,13 @@ The original Phase 1 drafts explain design intent. For shipped signatures consul
   synchronizes it, runs the checks, commits, performs independent review and pushes
   the formal experiment branch only after PASS.
 - Provider quota exhaustion waits or stops; there is no Cursor fallback.
+- The controller renders only the active phase manifest entry plus shared notes and owner decisions. It supplies the full verified candidate diff, executes mandatory checks, selects bounded failure diagnostics, and builds repair prompts from persisted evidence. Agents do not repeat these operations. In the default self-hosting workflow, Git scope checks reject changes to the controller directory, root AGENTS.md and active plan before candidate execution or publication.
 - Discord handles decisions and final acceptance. No merge to main or publication.
 
 See [cloud setup](cloud-agents.md) before starting. The controller's durable run
 state, not this handoff or progress.json, records experiment execution.
 
-## Loop
+## Manual loop
 
 1. [Architect](roles/architect.md) and owner settle scope. [Planner](roles/planner.md) produces a self-contained [implementation prompt](templates/implement.md).
 2. If blocked, use the [decision request](templates/decision.md). Capture the owner's answer in the active spec or a decision record. Resume from the same phase and baseline.

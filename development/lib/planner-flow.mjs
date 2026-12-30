@@ -19,7 +19,7 @@ import {
   recheckRestart,
   verifyResumeIdentity,
 } from "./invocation.mjs";
-import { loadPlan, isSafeIdentifier } from "./plan.mjs";
+import { loadPlan, isSafeIdentifier, formatPhaseContext, formatDecisionHistory } from "./plan.mjs";
 import {
   interpretPlannerResult,
   plannerSchema,
@@ -1078,53 +1078,23 @@ async function callAdapter(request, invocation) {
 async function buildCallerPrompt(request, phase, history, answer) {
   const spec = await readOptional(request.specPath);
   const plannerRole = await readOptional(join(DEVELOPMENT_ROOT, "roles/planner.md"));
-  const implementTemplate = await readOptional(
-    join(DEVELOPMENT_ROOT, "templates/implement.md"),
-  );
-  const decisionTemplate = await readOptional(
-    join(DEVELOPMENT_ROOT, "templates/decision.md"),
-  );
   const agents = await readOptional(join(request.cwd, "AGENTS.md"));
-  const decisions = history.entries
-    .map((entry) => `- ${entry.decisionId}: ${entry.question} => ${entry.answer}`)
-    .join("\n");
 
   return [
-    "Produce a self-contained implementation prompt for a fresh session.",
-    "Do not depend on any prior chat.",
+    "Plan only the current phase; produce concise implementation notes (paths, interfaces, dependencies, edge cases, regression scenarios, unresolved decisions).",
     "Do not enlarge the assigned phase scope.",
-    "Do not grant Git, budget, provider or other authorization.",
-    "The plan text is not Git authority.",
-    `Repository workspace: ${request.inspection.canonicalRoot}`,
+    "The controller supplies the confirmed contract, owner decisions, Git identity, role rules and verification; do not repeat them in the developer notes or grant authority.",
     `Branch: ${request.inspection.branch}`,
     `Verified base: ${request.inspection.headSha}`,
-    `Plan ID: ${request.plan.plan.planId}`,
-    `Plan hash: ${request.plan.hash}`,
-    `Phase: ${phase.phaseId}`,
-    `Goal: ${phase.goal}`,
-    `Scope: ${phase.scope}`,
-    `Constraints: ${phase.constraints}`,
-    "Acceptance:",
-    ...phase.acceptance.map((item) => `- ${item}`),
-    "----- BEGIN PLAN -----",
-    request.plan.markdown,
-    "----- END PLAN -----",
-    "----- BEGIN DECISION HISTORY -----",
-    decisions === "" ? "(none)" : decisions,
+    formatPhaseContext(request.plan, phase.phaseId),
+    formatDecisionHistory(history),
     answer === null ? "" : `Latest owner answer: ${answer}`,
-    "----- END DECISION HISTORY -----",
     spec === null ? "" : "----- BEGIN PHASE SPEC -----",
     spec ?? "",
     spec === null ? "" : "----- END PHASE SPEC -----",
     "----- BEGIN PLANNER ROLE -----",
     plannerRole ?? "",
     "----- END PLANNER ROLE -----",
-    "----- BEGIN IMPLEMENT TEMPLATE -----",
-    implementTemplate ?? "",
-    "----- END IMPLEMENT TEMPLATE -----",
-    "----- BEGIN DECISION TEMPLATE -----",
-    decisionTemplate ?? "",
-    "----- END DECISION TEMPLATE -----",
     agents === null ? "" : "----- BEGIN AGENTS -----",
     agents ?? "",
     agents === null ? "" : "----- END AGENTS -----",
@@ -1437,7 +1407,7 @@ async function savePlannerResult(state, result) {
   }
 }
 
-async function loadDecisionHistory(state) {
+export async function loadDecisionHistory(state) {
   const file = await resolveSafeRunFile(state, "decisions.json");
   const loaded = await readJsonRecord(file.path);
   if (!loaded.ok && loaded.reason === "missing") {

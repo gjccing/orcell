@@ -208,7 +208,7 @@ test("returns PASS, CHANGES_REQUESTED and BLOCKED reviewer verdicts", async () =
     const changes = await runWorkflow(artifact.entryPath, reviewerInput(reviewRepo));
     assert.equal(changes.ok, true);
     assert.equal(changes.output.verdict, "CHANGES_REQUESTED");
-    assert.equal(typeof changes.output.fixPrompt, "string");
+    assert.equal(changes.output.fixPrompt, null);
 
     process.env.ORCELL_CODEX_FIXTURE_MODE = "review-blocked";
     const blocked = await runWorkflow(artifact.entryPath, reviewerInput(reviewRepo));

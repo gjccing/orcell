@@ -6,7 +6,7 @@ import { getSignal } from "orcell/runtime";
 import askHuman from "../steps/ask-human.mjs";
 import discordStep from "../steps/discord.mjs";
 import { verifyAuditReference } from "./audit.mjs";
-import { synchronizeCandidate, workingTreeMatchesCandidate } from "./candidate-sync.mjs";
+import { synchronizeCandidate, workingTreeMatchesCandidate, verifyCandidateScope } from "./candidate-sync.mjs";
 import { inspectGit } from "./git-workspace.mjs";
 import { recheckRestart } from "./invocation.mjs";
 import {
@@ -274,6 +274,8 @@ export async function runVerifyStage(context, signal) {
 
 export async function runReviewStage(context, candidateSha, signal) {
   signal = resolveSignal(signal);
+  const scope = await checkProtectedScope(context, candidateSha, signal);
+  if (!scope.ok) return { ...scope, context };
   const request = reviewerRequest(context, candidateSha);
   let reviewed = await runReview(request, signal);
   if (!reviewed.ok && (["quota_exhausted", "rate_limited"].includes(reviewed.failure?.kind) || reviewed.reason === "resume_wait")) {
@@ -285,6 +287,12 @@ export async function runReviewStage(context, candidateSha, signal) {
 
 export async function runCommitStage(context, signal) {
   signal = resolveSignal(signal);
+  if (context.settings.protectController) {
+    const candidate = await readCloudCandidate(stateRef(context), context.state);
+    if (!candidate.ok) return { ...candidate, context };
+    const scope = await checkProtectedScope(context, candidate.candidateSha, signal);
+    if (!scope.ok) return { ...scope, context };
+  }
   const result = await commitVerified(context, null, signal);
   return { ...result, context: await refreshContext(context) };
 }
@@ -302,6 +310,8 @@ export async function runPublishStage(context, candidateSha, signal) {
   if (inspection.remoteSha !== state.baseSha && inspection.remoteSha !== candidateSha) {
     return { ok: false, reason: "git_identity_conflict" };
   }
+  const scope = await checkProtectedScope(context, candidateSha, signal);
+  if (!scope.ok) return { ...scope, context };
   // A completed push is reconciled from History and the exact remote head.
   const pushed = state.history.some((event) => event.phase === state.currentPhase &&
     event.event === "outcome" && event.kind === "git_push" &&
@@ -546,6 +556,8 @@ async function confirmCandidateTree(context, signal) {
   if (!candidate.ok) return candidate;
   const fetched = await synchronizeCandidateFetch(context, candidate, signal);
   if (!fetched.ok) return fetched;
+  const scope = await checkProtectedScope(context, candidate.candidateSha, signal);
+  if (!scope.ok) return scope;
   const matches = await workingTreeMatchesCandidate(context.cwd, candidate.candidateSha, signal);
   if (!matches) {
     return {
@@ -556,6 +568,13 @@ async function confirmCandidateTree(context, signal) {
     };
   }
   return { ok: true, candidateBranch: candidate.candidateBranch, candidateSha: candidate.candidateSha };
+}
+
+async function checkProtectedScope(context, candidateSha, signal) {
+  if (!context.settings.protectController) return { ok: true };
+  return verifyCandidateScope({
+    cwd: context.cwd, baseSha: context.state.baseSha, candidateSha, planPath: context.planPath,
+  }, signal);
 }
 
 async function synchronizeCandidateFetch(context, candidate, signal) {
@@ -600,6 +619,8 @@ async function syncFromDeveloper(context, developed, signal) {
     candidateBranch: candidate.candidateBranch,
     expectedCandidateSha: candidate.candidateSha,
     expectedFormalRemoteSha: context.state.baseSha,
+    protectController: context.settings.protectController,
+    planPath: context.planPath,
     lockOwnerToken: context.lockOwnerToken,
     state: stateRef(context),
   }, signal);
@@ -855,7 +876,7 @@ function reviewerRequest(context, candidateSha) {
     provider: context.settings.reviewerProvider,
     model: context.settings.reviewerModel,
     budget: context.settings.budget,
-    prompt: "Review the supplied candidate against this confirmed plan:\n" + context.plan.markdown,
+    prompt: "Review only the active phase against the controller-supplied contract.",
     candidateSha,
     remote: context.settings.remote,
     remoteBranch: context.settings.branch,
@@ -928,6 +949,7 @@ function normalizeSettings(settings) {
     cursorEnvironmentName: settings.cursorEnvironmentName ?? "Orcell",
     codexEnvironmentId: settings.codexEnvironmentId ?? "",
     requireCodexCloud: settings.requireCodexCloud === true,
+    protectController: settings.protectController === true,
     repositoryUrl: settings.repositoryUrl,
     candidateBranch: settings.candidateBranch,
     human: settings.human ?? "discord",

@@ -19,6 +19,7 @@
             remote: "origin",
             branch: "experiment/self-hosting",
             requireCodexCloud: true,
+            protectController: true,
             repositoryUrl: "https://github.com/gjccing/orcell",
             codexEnvironmentId: process.env.ORCELL_CODEX_ENVIRONMENT_ID ?? "",
             human: "discord",

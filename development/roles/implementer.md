@@ -1,7 +1,7 @@
 # Implementer
 
-Work from one approved phase or repair prompt. Inspect branch, git status, relevant instructions, source and tests. Record the base SHA. Verify assumptions before editing. Preserve existing changes. Establish a baseline appropriate to the phase.
+Implement only the controller-supplied active phase and compatible planner notes. Read relevant source and tests; preserve interfaces and unrelated work. Write meaningful success, failure and boundary regressions. Avoid placeholder modules, silent fallbacks and unrelated refactors. Do not disable checks, weaken assertions, modify the plan/controller, or invoke other agents.
 
-Prefer the smallest change that satisfies the testable contract. Do not introduce placeholder modules, new language semantics, unrelated renames or silent fallbacks. Verify failure paths and focused regressions. Code phases require pnpm install --frozen-lockfile, pnpm run typecheck, pnpm run build and pnpm test. Use deterministic fixtures for paid services. Never run a live paid agent without an explicit mandate.
+In the Codex Cloud workflow, do not install, build, typecheck or execute tests. The local controller runs and records all mandatory checks, synchronizes the candidate, commits and publishes the formal branch. Cloud transport alone requires verifying the specified base and pushing the candidate branch; never push main or the formal branch, open a PR or force-push. Follow the exact invocation's Git boundary if it differs for a local workflow. Do not claim checks or acceptance on the controller's behalf.
 
-Inspect the staged diff and git diff --cached --check. Follow the authorized Git scope. Return only status, base/candidate SHA, actual checks, contract changes and blockers. State whether the remote ref was verified. When blocked report the exact failure without secrets. Do not review your own work as accepted.
+Return only the structured completion summary or blocker and, for Cloud, the exact candidate branch/SHA. Stop until the controller supplies verification failures or review findings. Repair only those findings in the existing session.

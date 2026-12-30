@@ -1,4 +1,3 @@
-# Repair prompt
+# Repair request (controller-generated)
 
-Stay on Orcell phase <id>, branch <branch>, original phase base <sha>, current candidate <sha>. Read <spec> and development/roles/implementer.md.
-Finding <id> at <file:line>. Given <setup>, when <action>, observed <behavior>, expected <contract>. Add <regression> that fails on the candidate and passes after repair. Preserve <boundaries>. Avoid unrelated refactors. Run <checks>, review the cumulative diff and follow <Git authorization>. Return the new SHA or diff, checks and remaining blockers. Stop for re-review.
+The controller binds the active phase, branch, base, candidate and original session. Supply only the persisted verification failure (command, exit status, selected diagnostics) or structured review findings (location, evidence, impact, regression). Repair the reported issue without unrelated changes; the controller repeats verification and review.

@@ -304,6 +304,11 @@ function publishCursorCandidate(extras, fixtureDirectory, prompt) {
     execFileSync("bash", ["-lc", `printf 'fixed\\n' > '${join(work, "review-fix.txt")}'`]);
     git(work, ["add", "--", "review-fix.txt"]);
   }
+  if (extras.changeController === true) {
+    execFileSync("mkdir", ["-p", join(work, "development")]);
+    execFileSync("bash", ["-lc", `printf 'changed\\n' > '${join(work, "development", "controller.mjs")}'`]);
+    git(work, ["add", "--", "development/controller.mjs"]);
+  }
   git(work, ["commit", "-m", "cloud candidate"]);
   git(work, ["push", "-f", "origin", `HEAD:refs/heads/${branch}`]);
   return git(work, ["rev-parse", "HEAD"]);
@@ -1003,6 +1008,27 @@ test("verification subprocesses do not inherit provider or Discord credentials",
   const { verificationEnvironment } = await import("../development/lib/verify.mjs");
   const env = verificationEnvironment({ PATH: "/bin", HOME: "/home/controller", CURSOR_API_KEY: "secret", DISCORD_BOT_TOKEN: "secret", OPENAI_API_KEY: "secret", GITHUB_TOKEN: "secret", SSH_AUTH_SOCK: "secret" });
   assert.deepEqual(env, { PATH: "/bin", HOME: "/home/controller" });
+});
+
+test("protected controller changes stop synchronization before candidate code runs", async () => {
+  await withRepo(async repo => {
+    await withFixtures(async ({ fixtureDirectory }) => {
+      process.env.ORCELL_WORKFLOW_REMOTE = repo.remote;
+      const initialized = await workflowApi.initializeWorkflow({
+        cwd: repo.root, planPath: repo.planPath,
+        settings: settings(repo, { settings: { protectController: true } }),
+      });
+      const planned = await workflowApi.runPlannerStage(initialized.context);
+      const developed = await workflowApi.runDeveloperStage(planned.context, planned.prompt);
+      assert.equal(developed.ok, true, developed.reason);
+      const synced = await workflowApi.runSyncStage(developed.context, developed);
+      assert.equal(synced.ok, false);
+      assert.equal(synced.reason, "protected_path_changed");
+      assert.deepEqual(synced.paths, ["development/controller.mjs"]);
+      assert.equal(git(repo.root, ["status", "--porcelain"]), "");
+      assert.equal(await launchCount(join(fixtureDirectory, "review-launches.log")), 0);
+    }, { remote: repo.remote, changeController: true });
+  });
 });
 
 test("refuses a candidate ref that moved after the completed cloud invocation", async () => {
