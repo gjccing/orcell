@@ -267,3 +267,31 @@ esac
     assert.equal(result.sessionId, sessionId);
   }
 });
+
+test("a legacy incomplete turn needs evidence of a Cloud CLI rejection for controller diagnostics", async () => {
+  const { controllerRepairReason } = await import("../development/lib/cloud-codex.mjs");
+  const record = { provider: "codex", failure: { kind: "unknown_failure", detail: "incomplete_turn" } };
+  assert.equal(controllerRepairReason(record), null);
+  record.stderr = "Error: Cloud resume uses the thread's saved environment and model\n";
+  assert.equal(controllerRepairReason(record), "cloud_resume_model_or_environment_override");
+  assert.equal(controllerRepairReason({ ...record, stdout: '{"type":"turn.started"}' }), null);
+});
+
+test("phase scores cannot override missing acceptance evidence or invent usage", async () => {
+  const { validChecklist, qualityScore, phaseMetrics, rubric } = await import("../development/lib/phase-quality.mjs");
+  const acceptance = ["required behavior"];
+  assert.ok(!validChecklist({ status: "ready", checklist: {} }, acceptance));
+  const review = { verdict: "PASS", clarification: null, scores: rubric,
+    assessment: { A1: { status: "met", evidence: "work.txt and its regression test" } } };
+  assert.equal(qualityScore(review, acceptance), 100);
+  for (const status of ["unmet", "unclear"]) {
+    assert.equal(qualityScore({ ...review, assessment: { A1: { status, evidence: "missing" } } }, acceptance), null);
+  }
+  assert.equal(qualityScore({ ...review, assessment: { A1: { status: "met", evidence: " " } } }, acceptance), null);
+  assert.equal(qualityScore({ ...review, scores: { ...rubric, scope: 36 } }, acceptance), null);
+  const record = { invocationId: "planner-1", usage: { inputTokens: 3, outputTokens: 2, cost: 0.1 } };
+  assert.equal(phaseMetrics([record]).totalTokens, 5);
+  const partial = phaseMetrics([record, { invocationId: "review-1" }]);
+  assert.equal(partial.totalTokens, null);
+  assert.equal(partial.cost, null);
+});

@@ -9,6 +9,7 @@ import {
 } from "../lib/audit.mjs";
 import {
   buildCodexCloudArgs,
+  cloudExitDetail,
   codexCloudExecutable,
   confirmCodexCloudInterface,
   parseCodexCloudJsonl,
@@ -167,13 +168,6 @@ export default async function codexCloudAdapter(input) {
     startedAt,
     processResult.stdout,
   );
-}
-
-// Keep arbitrary stderr in the audit log, out of status and Discord messages.
-function cloudExitDetail(stderr) {
-  return stderr?.includes("Cloud resume uses the thread's saved environment and model")
-    ? "cloud_resume_model_or_environment_override"
-    : "nonzero_exit";
 }
 
 async function finish(audit, result, startedAt, raw) {

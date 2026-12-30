@@ -87,3 +87,11 @@ must still be verified with the owner's configured environment. Fixture-only
 branch markers are not accepted as live evidence. If remote outcome is
 uncertain, stop for reconciliation. This repository does not register accounts,
 create API keys, or pay for provider access.
+
+### Recovery and manual intervention
+
+Failed checks and requested changes go back to the original developer. Codex
+developer and reviewer network failures with a recorded terminal failure use
+bounded backoff within the run budget. A disconnected stream without a terminal
+failure stops for reconciliation. Quota recovery uses the configured wait window.
+Git conflicts, exhausted retries and exhausted budgets need an owner decision.

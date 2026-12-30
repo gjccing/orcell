@@ -79,6 +79,16 @@ async function synchronizeHeld(request, loaded, inspection, signal) {
   const ancestor = await git(inspection.canonicalRoot,
     ["merge-base", "--is-ancestor", loaded.state.baseSha, fetchedSha], signal);
   if (!ancestor.ok) return { ok: false, reason: "candidate_base_mismatch", state: loaded.state };
+  // Every development round must publish a new commit on this phase's branch.
+  if (fetchedSha === loaded.state.baseSha) {
+    return { ok: false, reason: "candidate_not_advanced", state: loaded.state };
+  }
+  const previous = await previousCandidate(loaded.state, request.state);
+  if (loaded.state.currentStage === "fixed" &&
+      (!previous || previous.branch !== request.candidateBranch || previous.sha === fetchedSha ||
+       !(await git(inspection.canonicalRoot, ["merge-base", "--is-ancestor", previous.sha, fetchedSha], signal)).ok)) {
+    return { ok: false, reason: "candidate_not_advanced", state: loaded.state };
+  }
   if (request.protectController === true) {
     const scope = await verifyCandidateScope({
       cwd: inspection.canonicalRoot, baseSha: loaded.state.baseSha, candidateSha: fetchedSha,
@@ -90,11 +100,10 @@ async function synchronizeHeld(request, loaded, inspection, signal) {
   const reused = await workingTreeMatches(inspection.canonicalRoot, fetchedSha, signal);
   let fromSha = "HEAD";
   if (!reused && !inspection.clean) {
-    const previous = await previousCandidate(loaded.state, request.state);
-    if (!previous || !(await workingTreeMatches(inspection.canonicalRoot, previous, signal))) {
+    if (!previous || !(await workingTreeMatches(inspection.canonicalRoot, previous.sha, signal))) {
       return { ok: false, reason: "workspace_changed", state: loaded.state };
     }
-    fromSha = previous;
+    fromSha = previous.sha;
   }
   const actionId = request.actionId ?? `sync-${randomUUID()}`;
   const intent = await saveIntent({
@@ -165,7 +174,7 @@ async function previousCandidate(state, ref) {
   if (createHash("sha256").update(data).digest("hex") !== event.outcome.hash) return null;
   const record = JSON.parse(data);
   return record.actionId === event.actionId && record.phase === state.currentPhase &&
-    SHA_PATTERN.test(record.sha) ? record.sha : null;
+    SHA_PATTERN.test(record.sha) ? record : null;
 }
 
 async function applyCandidateTree(cwd, candidateSha, signal, fromSha = "HEAD") {

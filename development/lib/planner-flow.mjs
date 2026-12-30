@@ -22,7 +22,6 @@ import {
 import { loadPlan, isSafeIdentifier, formatPhaseContext, formatDecisionHistory } from "./plan.mjs";
 import {
   interpretPlannerResult,
-  plannerSchema,
   preparePlanner,
 } from "./roles.mjs";
 import {
@@ -264,6 +263,7 @@ async function invokePlanner(request, phase, signal, answer, retry = false) {
   }
   const callerPrompt = await buildCallerPrompt(request, phase, history, answer);
   const preparedRole = preparePlanner({
+    acceptance: request.quality ? phase.acceptance : undefined,
     phase: phase.phaseId,
     prompt: callerPrompt,
     cwd: request.cwd,
@@ -294,7 +294,7 @@ async function invokePlanner(request, phase, signal, answer, retry = false) {
       state: request.state,
       provider: request.provider,
       prompt: preparedRole.prompt,
-      schema: plannerSchema,
+      schema: preparedRole.schema,
       actionId,
       retry,
     },
@@ -685,6 +685,8 @@ async function recoverFailedInvocation(request, state, signal, failure) {
     state: request.state,
     signal,
     recovery: {
+      shortWaitMs: request.workflowQuota ? 0 : undefined,
+      now: (request.clock ?? currentClock()).now(),
       failure: auditFailure,
       attempt: Math.max(0, state.attempts - 1),
       maxAttempts: budget.maxAttempts ?? 0,
@@ -848,21 +850,15 @@ async function resumePendingDecision(request, state, phase, signal) {
   );
 }
 
-async function persistAnsweredDecision(
-  request,
-  phase,
-  pending,
-  decision,
-  human,
-) {
+export async function recordOwnerDecision(request, phaseId, decisionId, decision, human) {
   const history = await loadDecisionHistory(request.state);
   if (!history.ok) {
     return history;
   }
-  if (!history.entries.some((entry) => entry.decisionId === pending.decisionId)) {
+  if (!history.entries.some((entry) => entry.decisionId === decisionId)) {
     history.entries.push({
-      decisionId: pending.decisionId,
-      phase: phase.phaseId,
+      decisionId,
+      phase: phaseId,
       planHash: request.plan.hash,
       question: decision.question,
       options: decision.options,
@@ -880,6 +876,18 @@ async function persistAnsweredDecision(
     }
   }
 
+  return { ok: true };
+}
+
+async function persistAnsweredDecision(
+  request,
+  phase,
+  pending,
+  decision,
+  human,
+) {
+  const saved = await recordOwnerDecision(request, phase.phaseId, pending.decisionId, decision, human);
+  if (!saved.ok) return saved;
   const cleared = await updateRun({
     ...request.state,
     patch: {
@@ -1009,6 +1017,7 @@ async function confirmedSession(request, state) {
   for (let index = state.history.length - 1; index >= 0; index -= 1) {
     const event = state.history[index];
     if (
+      event.phase !== state.currentPhase ||
       event.event !== "outcome" ||
       event.kind !== "agent_invocation" ||
       event.outcome?.result !== "completed" ||
@@ -1505,6 +1514,8 @@ function readRequest(request) {
     retry: request.retry === true,
     clock: request.clock,
     deferHuman: request.deferHuman === true,
+    quality: request.quality === true,
+    workflowQuota: request.workflowQuota === true,
   };
 }
 

@@ -291,7 +291,8 @@ function publishCursorCandidate(extras, fixtureDirectory, prompt) {
     git(work, ["remote", "add", "origin", remote]);
   }
   git(work, ["fetch", "origin"]);
-  git(work, ["checkout", "-B", "cloud", "origin/main"]);
+  const repair = prompt.includes("VERIFICATION FAILURE") || prompt.includes("REVIEW FINDINGS");
+  git(work, ["checkout", "-B", "cloud", repair ? "origin/" + branch : "origin/main"]);
   const failing =
     extras.failThenFix === true &&
     !prompt.includes("VERIFICATION FAILURE") &&
@@ -542,6 +543,44 @@ test("repairs a review failure on the original developer session", async () => {
   });
 });
 
+test("a repair reporting the same candidate stops before review or formal push", async () => {
+  await withRepo(async repo => {
+    const base = git(repo.remote, ["rev-parse", "main"]);
+    await withFixtures(async ({ fixtureDirectory }) => {
+      const result = await runWorkflow(repo, { remote: repo.remote, developerProvider: "codex" });
+      assert.equal(result.reason, "candidate_not_advanced");
+      assert.equal(await launchCount(join(fixtureDirectory, "review-launches.log")), 0);
+      assert.equal(git(repo.remote, ["rev-parse", "main"]), base);
+    }, { remote: repo.remote, cloudMode: "stale-fix" });
+  });
+});
+
+test("each phase owns three sessions and only a reviewed phase advances", async () => {
+  await withRepo(async repo => {
+    await withFixtures(async ({ fixtureDirectory }) => {
+      const result = await runWorkflow(repo, { remote: repo.remote, developerProvider: "codex" });
+      assert.equal(result.ok, true, result.reason);
+      const events = (await readFile(join(fixtureDirectory, "sessions.jsonl"), "utf8"))
+        .trim().split("\n").map(line => JSON.parse(line));
+      assert.deepEqual(events.map(e => [e.phase, e.role, e.resumed]), [
+        ["fixture.1", "planner", false], ["fixture.1", "developer", false],
+        ["fixture.1", "reviewer", false], ["fixture.1", "developer", true],
+        ["fixture.1", "reviewer", true], ["fixture.2", "planner", false],
+        ["fixture.2", "developer", false], ["fixture.2", "reviewer", false],
+      ]);
+      assert.equal(new Set(events.map(e => e.session)).size, 6);
+      assert.equal(events[1].session, events[3].session);
+      assert.equal(events[2].session, events[4].session);
+      const [full, delta] = events[4].stdin.split("----- BEGIN REPAIR DIFF -----");
+      assert.match(full, /diff --git a\/work.txt/);
+      assert.match(delta, /diff --git a\/review-fix.txt/);
+      assert.doesNotMatch(delta, /diff --git a\/work.txt/);
+      assert.ok(!events[7].stdin.includes("BEGIN REPAIR DIFF"));
+      assert.equal(git(repo.remote, ["rev-list", "--count", "cursor/candidate-1"]), "3");
+    }, { remote: repo.remote, localMode: "review-fix" });
+  }, 2);
+});
+
 test("advances automatically across multiple phases", async () => {
   await withRepo(async (repo) => {
     await withFixtures(async () => {
@@ -579,7 +618,7 @@ test("waits through a short quota reset", async () => {
   });
 });
 
-test("pauses and notifies on long quota exhaustion", async () => {
+test("pauses and notifies at exactly five hours and waits on an early restart", async () => {
   await withRepo(async (repo) => {
     const clock = fixtureClock();
     await withFixtures(async ({ notifications }) => {
@@ -594,11 +633,17 @@ test("pauses and notifies on long quota exhaustion", async () => {
         true,
       );
       assert.equal(notifications.some((text) => text.includes("Quota Pause")), true);
+      assert.equal(clock.now(), Date.parse("2026-12-29T00:00:00.000Z"));
+      clock.advance(1);
+      process.env.ORCELL_CODEX_CLOUD_MODE = "success";
+      const resumed = await runWorkflow(repo, { remote: repo.remote, developerProvider: "codex" });
+      assert.equal(resumed.ok, true, resumed.reason);
+      assert.equal(clock.now(), Date.parse("2026-12-29T05:00:00.000Z"));
     }, {
       remote: repo.remote,
       clock,
       cloudMode: "quota-long",
-      retryAt: "2026-12-29T08:00:00.000Z",
+      retryAt: "2026-12-29T05:00:00.000Z",
     });
   });
 });
@@ -733,7 +778,7 @@ test("orcell exec reports a usage limit and resumes from the earlier JSONL", asy
       const audit = records.findLast((entry) => entry.runFile === "audit/planner-1/record.json");
       assert.equal(audit.content.failure.kind, "quota_exhausted");
 
-      const resumed = execWorkflow(repo, { ORCELL_WORKFLOW_CLOCK_OFFSET_MS: String(3 * 60 * 60 * 1000) });
+      const resumed = execWorkflow(repo, { ORCELL_WORKFLOW_CLOCK_OFFSET_MS: String(7 * 60 * 60 * 1000) });
       assert.equal(resumed.output.status, "completed", resumed.stderr);
       assert.notEqual(resumed.logPath, failed.logPath);
       const after = await onlyFixtureRun(repo);
@@ -1169,5 +1214,133 @@ test("never overwrites independent local work during candidate synchronization",
       assert.equal(synced.reason, "workspace_changed");
       assert.equal(await readFile(join(repo.root, "unrelated.txt"), "utf8"), "keep my local changes\n");
     }, { remote: repo.remote });
+  });
+});
+
+test("Cloud resume flag rejection stops for controller repair without repeating the fix", async () => {
+  await withRepo(async repo => {
+    await withFixtures(async ({ fixtureDirectory, notifications }) => {
+      const stopped = await runWorkflow(repo, {
+        remote: repo.remote, developerProvider: "codex", providerSwitch: "wait",
+        settings: { fallbackProvider: null, fallbackModel: null },
+      });
+      assert.equal(stopped.reason, "cloud_resume_model_or_environment_override");
+      assert.ok(notifications.some(text => text.includes("[Controller Repair]")));
+      assert.equal((await onlyFixtureRun(repo)).state.currentStage, "fix");
+      assert.equal(await launchCount(join(fixtureDirectory, "cloud-launches.log")), 2);
+    }, { remote: repo.remote, cloudMode: "blocked-fix" });
+  });
+});
+
+for (const [mode, reason, launches] of [
+  ["network-once", null, 2],
+  ["network-always", "retry_limit", 3],
+  ["uncertain-stream", "uncertain_result", 1],
+]) {
+  test(`Cloud network routing: ${mode}`, async () => {
+    await withRepo(async repo => {
+      await withFixtures(async ({ fixtureDirectory, notifications }) => {
+        const result = await runWorkflow(repo, {
+          remote: repo.remote, developerProvider: "codex",
+          settings: { maxAttempts: 3, fallbackProvider: null, fallbackModel: null },
+        });
+        assert.equal(result.ok, reason === null, result.reason);
+        if (reason) assert.equal(result.reason, reason);
+        assert.equal(await launchCount(join(fixtureDirectory, "cloud-launches.log")), launches);
+        assert.equal(notifications.some(text => text.includes("[Controller Repair]")), false);
+        assert.equal(notifications.some(text => text.includes("[Human Decision]")), !!reason);
+      }, { remote: repo.remote, cloudMode: mode });
+    });
+  });
+}
+
+test("scope ambiguity resumes the phase planner and reviewer once, with no score-based repair", async () => {
+  await withRepo(async repo => {
+    await withFixtures(async ({ fixtureDirectory }) => {
+      const result = await runWorkflow(repo, { remote: repo.remote, developerProvider: "codex" });
+      assert.equal(result.ok, true, result.reason);
+      const events = (await readFile(join(fixtureDirectory, "sessions.jsonl"), "utf8"))
+        .trim().split("\n").map(line => JSON.parse(line));
+      assert.deepEqual(events.map(e => e.role), ["planner", "developer", "reviewer", "planner", "reviewer"]);
+      assert.equal(events[0].session, events[3].session);
+      assert.equal(events[2].session, events[4].session);
+      assert.match(events[2].stdin, /Check work.txt against fixture tests/);
+      assert.match(events[3].stdin, /Does the fixture require/);
+      assert.match(events[4].stdin, /Planner clarification:/);
+      const log = await readFile(join(repo.root, ".workflow", result.context.runId + ".jsonl"), "utf8");
+      const report = log.trim().split("\n").map(line => JSON.parse(line)).find(e => e.type === "development.quality");
+      assert.equal(report.score, 32);
+      assert.equal(report.repairs, 0);
+      assert.equal(report.invocations, 5);
+      assert.equal(report.cost, null);
+      assert.equal(report.verdict, "PASS");
+    }, { remote: repo.remote, localMode: "clarify" });
+  });
+});
+
+test("repeated verification failure consults the original planner before the second fix", async () => {
+  await withRepo(async repo => {
+    await withFixtures(async ({ fixtureDirectory }) => {
+      const result = await runWorkflow(repo, { remote: repo.remote, developerProvider: "codex" });
+      assert.equal(result.ok, true, result.reason);
+      const events = (await readFile(join(fixtureDirectory, "sessions.jsonl"), "utf8"))
+        .trim().split("\n").map(line => JSON.parse(line));
+      assert.deepEqual(events.map(e => e.role), ["planner", "developer", "developer", "planner", "developer", "reviewer"]);
+      assert.equal(events[0].session, events[3].session);
+      assert.equal(events[1].session, events[4].session);
+      const log = await readFile(join(repo.root, ".workflow", result.context.runId + ".jsonl"), "utf8");
+      const report = log.trim().split("\n").map(line => JSON.parse(line)).find(e => e.type === "development.quality");
+      assert.equal(report.repairs, 2);
+    }, { remote: repo.remote, cloudMode: "fail-twice" });
+  });
+});
+
+test("planner escalates unresolved review scope to the owner and records the answer", async () => {
+  await withRepo(async repo => {
+    const answers = ["consult-review-1: read-only", "accept"].map(content => ({
+      t: "MESSAGE_CREATE", d: { guild_id: "server-1", channel_id: "channel-1",
+        author: { id: "user-1", bot: false }, content },
+    }));
+    await withFixtures(async ({ fixtureDirectory }) => {
+      const result = await runWorkflow(repo, { remote: repo.remote, developerProvider: "codex" });
+      assert.equal(result.ok, true, result.reason);
+      const last = JSON.parse(await readFile(join(fixtureDirectory, "last-local.json"), "utf8"));
+      assert.match(last.stdin, /Owner decision: Which sandbox.*read-only/);
+      const log = await readFile(join(repo.root, ".workflow", result.context.runId + ".jsonl"), "utf8");
+      assert.match(log, /decisions\.json/);
+    }, { remote: repo.remote, localMode: "consult-owner", answers });
+  });
+});
+
+test("quota waits resume planner, repair and review at each reset without restarting the phase", async () => {
+  await withRepo(async repo => {
+    const clock = fixtureClock();
+    await withFixtures(async ({ fixtureDirectory }) => {
+      const result = await runWorkflow(repo, { remote: repo.remote, developerProvider: "codex" });
+      assert.equal(result.ok, true, result.reason);
+      assert.equal(clock.now(), Date.parse("2026-12-29T08:00:00.000Z"));
+      const events = (await readFile(join(fixtureDirectory, "sessions.jsonl"), "utf8"))
+        .trim().split("\n").map(line => JSON.parse(line));
+      assert.deepEqual(events.map(e => e.role), ["planner", "developer", "developer", "reviewer"]);
+      assert.equal(events[1].session, events[2].session);
+      const log = await readRunLog(join(repo.root, ".workflow", result.context.runId + ".jsonl"));
+      const waits = log.filter(e => e.stage === "quotaWait" && e.status === "started");
+      assert.deepEqual(waits.map(e => e.lastActionId), ["planner-1", "fix-1", "review-1"]);
+    }, { remote: repo.remote, clock, localMode: "quota-roles", cloudMode: "quota-fix",
+      retryAt: "2026-12-29T06:00:00.000Z" });
+  });
+});
+
+test("quota without a reset time pauses without guessing a delay", async () => {
+  await withRepo(async repo => {
+    const clock = fixtureClock();
+    const start = clock.now();
+    await withFixtures(async ({ fixtureDirectory, notifications }) => {
+      const result = await runWorkflow(repo, { remote: repo.remote, developerProvider: "codex" });
+      assert.equal(result.reason, "unknown_recovery_time");
+      assert.equal(clock.now(), start);
+      assert.equal(await launchCount(join(fixtureDirectory, "cloud-launches.log")), 1);
+      assert.ok(notifications.some(text => text.includes("Quota Pause")));
+    }, { remote: repo.remote, clock, cloudMode: "quota-unknown" });
   });
 });

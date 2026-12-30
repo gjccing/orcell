@@ -11,7 +11,7 @@ if (args.includes("--help")) {
 
 const fixtureDirectory = process.env.ORCELL_CODEX_CLOUD_FIXTURE_DIR;
 const remote = process.env.ORCELL_WORKFLOW_REMOTE;
-const branch = process.env.ORCELL_WORKFLOW_CANDIDATE_BRANCH ?? "cursor/candidate-codex";
+const branchName = process.env.ORCELL_WORKFLOW_CANDIDATE_BRANCH ?? "cursor/candidate-codex";
 const mode = process.env.ORCELL_CODEX_CLOUD_MODE ?? "success";
 
 if (!fixtureDirectory || !remote) {
@@ -25,14 +25,17 @@ for await (const chunk of process.stdin) {
   chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
 }
 const stdin = Buffer.concat(chunks).toString("utf8");
+const phase = readField(stdin, "Phase");
+const branch = phase === "fixture.2" ? branchName + "-2" : branchName;
 appendFileSync(join(fixtureDirectory, "cloud-launches.log"), `${process.pid}\n`);
 writeFileSync(
   join(fixtureDirectory, "last-cloud.json"),
   JSON.stringify({ argv: args, stdin }),
 );
 
-if (mode === "quota-short" && launchCount(fixtureDirectory) === 1) {
-  writeEvent({ type: "thread.started", thread_id: "codex-cloud-session" });
+if ((mode === "quota-short" && launchCount(fixtureDirectory) === 1) ||
+    (mode === "quota-fix" && launchCount(fixtureDirectory) === 2)) {
+  writeEvent({ type: "thread.started", thread_id: args.includes("resume") ? args[args.indexOf("resume") + 1] : "codex-cloud-session" });
   writeEvent({
     type: "turn.failed",
     error: {
@@ -64,16 +67,35 @@ if (mode === "quota-unknown") {
   process.exit(1);
 }
 
+if (mode === "network-always" || (mode === "network-once" && launchCount(fixtureDirectory) === 1) ||
+    mode === "uncertain-stream") {
+  writeEvent({ type: "thread.started", thread_id: "codex-cloud-session" });
+  writeEvent({ type: mode === "uncertain-stream" ? "error" : "turn.failed",
+    error: { code: "http_connection_failed" } });
+  process.exit(1);
+}
+
+if (mode === "blocked-fix" && args.includes("resume") && launchCount(fixtureDirectory) === 2) {
+  process.stderr.write("Error: Cloud resume uses the thread's saved environment and model\n");
+  process.exit(1);
+}
+
 const failing =
-  mode === "fail-then-fix" &&
+  ["quota-fix", "blocked-fix", "fail-then-fix", "stale-fix"].includes(mode) &&
   !stdin.includes("VERIFICATION FAILURE") &&
   !stdin.includes("REVIEW FINDINGS");
-publishCandidate(failing ? "fail" : "pass", stdin.includes("REVIEW FINDINGS"));
+if (mode !== "stale-fix" || !args.includes("resume")) {
+  const repeat = mode === "fail-twice" && launchCount(fixtureDirectory) <= 2;
+  publishCandidate(repeat ? "fail-" + launchCount(fixtureDirectory) : failing ? "fail" : "pass", stdin.includes("REVIEW FINDINGS"));
+}
 writeFileSync(join(process.cwd(), ".workflow", "codex-candidate-branch"), `${branch}\n`);
 
 const session = args.includes("resume")
   ? args[args.indexOf("resume") + 1]
-  : "codex-cloud-session";
+  : "codex-cloud-session-" + phase;
+appendFileSync(join(fixtureDirectory, "sessions.jsonl"), JSON.stringify({
+  role: "developer", phase, session, resumed: args.includes("resume"),
+}) + "\n");
 writeEvent({ type: "thread.started", thread_id: session });
 writeEvent({ type: "turn.started" });
 writeEvent({
@@ -106,7 +128,8 @@ function publishCandidate(contents, reviewFix) {
     // The fixture remote already exists on later launches.
   }
   git(work, ["fetch", "origin"]);
-  git(work, ["checkout", "-B", "cloud", "origin/main"]);
+  const repair = stdin.includes("VERIFICATION FAILURE") || reviewFix;
+  git(work, ["checkout", "-B", "cloud", repair ? "origin/" + branch : "origin/main"]);
   writeFileSync(join(work, "work.txt"), `${contents}\n`);
   writeFileSync(join(work, "phase.txt"), `${readField(stdin, "Phase") || "fixture"}\n`);
   if (reviewFix) {
@@ -117,7 +140,7 @@ function publishCandidate(contents, reviewFix) {
     git(work, ["add", "--", "review-fix.txt"]);
   }
   git(work, ["commit", "-m", "cloud candidate"]);
-  git(work, ["push", "-f", "origin", `HEAD:refs/heads/${branch}`]);
+  git(work, ["push", "origin", `HEAD:refs/heads/${branch}`]);
 }
 
 function git(cwd, gitArgs) {

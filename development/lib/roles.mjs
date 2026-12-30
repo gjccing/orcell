@@ -1,3 +1,4 @@
+import { assessmentSchema, planningSchema, validChecklist, qualityScore, rubric } from "./phase-quality.mjs";
 import { unknownFailure } from "./process.mjs";
 import { isPlainObject } from "./request.mjs";
 import { normalizeSha, readReviewDiff } from "./git-review.mjs";
@@ -101,13 +102,15 @@ export function preparePlanner(input) {
   const request = readRoleRequest(input, "planner");
   return {
     ...request,
-    schema: plannerSchema,
+    acceptance: input.acceptance,
+    schema: input.acceptance ? planningSchema(plannerSchema, input.acceptance) : plannerSchema,
     prompt: [
       `Role: planner`,
       `Phase: ${request.phase}`,
       "Return only JSON that matches the supplied output schema.",
       "Read-only planning: no edits, Git operations, test execution, builds, installs, or external agents.",
       "Inspect only source, tests and decisions relevant to the active phase; the controller confirms Git identity and executes the workflow.",
+      ...(input.acceptance ? ["For ready, fill checklist A1 onward in manifest order with one observable evidence target per criterion. For a decision request use null."] : []),
       "If a decision is still open, return status decision_request.",
       "Otherwise return status ready and concise phase-specific implementation notes in prompt. Do not repeat the supplied contract or orchestration instructions.",
       "----- BEGIN CALLER PROMPT -----",
@@ -162,6 +165,7 @@ export function prepareCloudImplementer(input) {
       `Formal target branch: ${input.branch ?? "unknown"}. Confirmed base: ${input.baseSha ?? "unknown"}.`,
       "Do not run any local or cloud tests, install, build, or typecheck. The controller verifies locally.",
       "Fetch the formal target ref and verify the confirmed base SHA before editing. If it is not available or the repository is incorrect, return blocked; never use main as a fallback.",
+      "For every successful implementation or repair, create a new commit and push it. Keep the same candidate branch within a phase and extend its previous tip.",
       "Push only a candidate branch based on the confirmed base. Never force-push or overwrite other work. Return its exact name as candidateBranch and the pushed commit as candidateSha.",
       "Do not invoke other agents or switch providers/models.",
       "----- BEGIN CALLER PROMPT -----",
@@ -181,14 +185,30 @@ export async function prepareReviewer(input, signal) {
     return diff;
   }
 
+  const repair = [];
+  if (input.previousCandidateSha !== undefined) {
+    const previous = normalizeSha(input.previousCandidateSha, "previousCandidateSha");
+    const delta = await readReviewDiff({ ...request, baseSha: previous }, signal);
+    if (!delta.ok) return delta;
+    repair.push(
+      `Previous reviewed candidate: ${previous}. Recheck earlier findings and the complete phase diff.`,
+      "----- BEGIN REPAIR DIFF -----", delta.stdout, "----- END REPAIR DIFF -----",
+    );
+  }
   return {
     ok: true,
     ...request,
-    schema: reviewerSchema,
+    acceptance: input.acceptance,
+    schema: input.acceptance ? assessmentSchema(reviewerSchema, input.acceptance) : reviewerSchema,
     prompt: [
       "Role: reviewer",
       `Phase: ${request.phase}`,
       "Return only JSON that matches the supplied output schema.",
+      ...(input.acceptance ? [
+        "Assess every acceptance item A1 onward in order. Cite concrete file, test or diff evidence. PASS requires every item met. For defects use CHANGES_REQUESTED and actionable findings.",
+        "If scope, conflicting requirements or a planning mistake prevents a verdict, use BLOCKED and put the exact question in clarification. Otherwise set clarification to null.",
+        "Score each category in whole points up to its maximum. Scores are advisory only. Maxima: " + JSON.stringify(rubric),
+      ] : []),
       "Do not modify the working tree.",
       "Read development/roles/reviewer.md and follow that reviewer role.",
       "The controller verified Git identity and supplies the full diff. Do not recompute Git status, diff, or test results.",
@@ -201,6 +221,7 @@ export async function prepareReviewer(input, signal) {
       "----- BEGIN DIFF -----",
       diff.stdout,
       "----- END DIFF -----",
+      ...repair,
       "----- BEGIN CALLER PROMPT -----",
       request.prompt,
       "----- END CALLER PROMPT -----",
@@ -256,6 +277,9 @@ function validatePlanner(output, request, result) {
   }
   if (output.role !== "planner" || output.phase !== request.phase) {
     return withSession(unknownFailure("scope_mismatch"), result);
+  }
+  if (request.acceptance && !validChecklist(output, request.acceptance)) {
+    return withSession(unknownFailure("invalid_checklist"), result);
   }
   if (output.status === "ready") {
     if (!isNonblankString(output.prompt) || output.decision !== null) {
@@ -313,6 +337,9 @@ function validateReviewer(output, request, result) {
     return withSession(unknownFailure("invalid_structured_output"), result);
   }
 
+  if (request.acceptance && qualityScore(output, request.acceptance) === null) {
+    return withSession(unknownFailure("invalid_assessment"), result);
+  }
   const findings = output.findings;
   if (!Array.isArray(findings) || !findings.every(isFinding)) {
     return withSession(unknownFailure("invalid_structured_output"), result);

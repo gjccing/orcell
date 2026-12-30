@@ -7,7 +7,7 @@
   <input name="planPath"/>
   <input name="runId"><![CDATA[""]]></input>
 
-  <comment text="Codex runs every agent role. Planner and reviewer run locally; developer and repairs run in Codex Cloud.">
+  <comment text="Each phase owns three sessions. Local planner, Cloud developer for implementation and repairs, independent local reviewer.">
     <step id="settings">
       <![CDATA[
         export default function () {
@@ -77,17 +77,21 @@
         import { isPhaseComplete, reloadWorkflowContext } from "./lib/workflow-run.mjs";
 
         export default async function ({ handle }) {
-          for (const id of ["phase", "acceptance", "notifyOnStop"]) unschedule(id);
-          const loaded = await reloadWorkflowContext(handle, getSignal());
-          if (!loaded.ok) return loaded;
-
+          for (const id of ["phase", "publish", "acceptance", "notifyOnStop"]) unschedule(id);
+          const call = (id, fields) => wait(invoke(id, { request: { handle, ...fields } }));
           const stop = failure => wait(invoke("notifyOnStop", { handle, failure }));
+          const loaded = await reloadWorkflowContext(handle, getSignal());
+          if (!loaded.ok) return stop(loaded);
+
           const phases = loaded.context.plan.plan.phases;
           let state = loaded.context.state;
           for (const { phaseId } of phases) {
             if (isPhaseComplete(state, phaseId, phases)) continue;
             if (state.currentPhase !== phaseId) return stop({ ok: false, reason: "phase_mismatch" });
-            const published = await wait(invoke("phase", { handle, state }));
+            const reviewed = await wait(invoke("phase", { handle, state }));
+            if (!reviewed.ok) return stop(reviewed);
+            if (!reviewed.approved) return stop({ ok: false, reason: "review_required" });
+            const published = await call("publish", { candidateSha: reviewed.candidateSha });
             if (!published.ok) return stop(published);
             state = published.context.state;
           }
@@ -97,7 +101,7 @@
     </step>
 
     <scope id="phase">
-      <description>Develop once. Check each candidate, repair when necessary, then publish.</description>
+      <description>Return only a reviewed candidate to the outer loop. Stop on blockers or exhausted limits.</description>
       <input name="handle"/>
       <input name="state"/>
 
@@ -138,34 +142,28 @@
           import { invoke, unschedule, wait } from "orcell/runtime";
 
           export default async function ({ handle, state, start }) {
-            for (const id of ["develop", "checkCandidate", "checkFixLimit", "publish"]) unschedule(id);
+            for (const id of ["develop", "checkCandidate", "checkFixLimit"]) unschedule(id);
             const call = (id, fields = {}) => wait(invoke(id, { request: { handle, ...fields } }));
-
             if (start.reason) return { ok: false, reason: start.reason };
-            if (start.next === "publish") return call("publish", { candidateSha: state.candidateSha });
+            if (start.next === "publish") return { ok: true, approved: true, candidateSha: state.candidateSha };
 
-            if (start.next === "develop") {
-              const developed = await call("develop");
-              if (!developed.ok) return developed;
-              start = { next: "sync" };
-            }
-
-            // A resumed fix already has a failure recorded in its checkpoint.
-            let failure = start.next === "fix" ? { source: start.source, state } : null;
+            let from = start.next;
+            let repair = from === "fix" ? { source: start.source, state } : null;
             while (true) {
-              if (failure) {
-                const limit = await call("checkFixLimit", failure);
-                if (!limit.ok) return limit;
-                const fixed = await call("develop", { extras: { fix: true, source: failure.source } });
-                if (!fixed.ok) return fixed;
-                start = { next: "sync" };
+              if (from === "develop" || repair) {
+                if (repair) {
+                  const limit = await call("checkFixLimit", repair);
+                  if (!limit.ok) return limit;
+                }
+                const extras = repair ? { fix: true, source: repair.source } : {};
+                const developed = await call("develop", { extras });
+                if (!developed.ok) return developed;
+                from = "sync";
               }
-              const checked = await call("checkCandidate", {
-                from: start.next, candidateSha: state.candidateSha
-              });
-              if (checked.approved) return call("publish", { candidateSha: checked.candidateSha });
+              const checked = await call("checkCandidate", { from, candidateSha: state.candidateSha });
+              if (checked.approved) return { ok: true, ...checked };
               if (!checked.repair) return checked.failure;
-              failure = checked.repair;
+              repair = checked.repair;
             }
           }
         ]]>
@@ -297,18 +295,18 @@
               event.actionId?.startsWith("fix-") && event.outcome?.result === "completed"
             );
             if (fixes.length < handle.settings.maxFixRounds) return { ok: true };
-            return failure ?? { ok: false, reason: "fix_limit" };
+            return { ok: false, reason: "fix_limit", lastFailure: failure?.reason ?? null };
           }
         ]]>
       </step>
 
-      <step id="publish" src="./steps/workflow-stage.mjs">
-        <input name="stage"><![CDATA["publish"]]></input>
-        <input name="request"/>
-      </step>
-
       <output><![CDATA[nodes.runPhase]]></output>
     </scope>
+
+    <step id="publish" src="./steps/workflow-stage.mjs">
+      <input name="stage"><![CDATA["publish"]]></input>
+      <input name="request"/>
+    </step>
 
     <step id="acceptance" src="./steps/workflow-stage.mjs">
       <input name="stage"><![CDATA["acceptance"]]></input>
@@ -326,6 +324,15 @@
           export default function ({ failure }) {
             const quota = ["quota_pause", "long_wait", "unknown_recovery_time",
               "resume_wait", "quota_exhausted", "rate_limited"].includes(failure.reason);
+            if (failure.reason === "cloud_resume_model_or_environment_override") {
+              return { kind: "Controller Repair", message: "Cloud rejected the resume flags. Check the controller before retrying." };
+            }
+            if (["git_identity_conflict", "candidate_base_mismatch", "candidate_not_advanced", "workspace_changed",
+                "budget_exhausted", "retry_limit", "fix_limit", "unfinished_intent",
+                "uncertain_result", "permission_denied",
+                "environment_mismatch", "identity_mismatch"].includes(failure.detail ?? failure.reason)) {
+              return { kind: "Human Decision", message: failure.detail ?? failure.reason };
+            }
             if (!quota) return { kind: "Blocked", message: failure.reason ?? "operation_failed" };
             return {
               kind: "Quota Pause",
@@ -337,7 +344,7 @@
 
       <step id="notify" src="./steps/workflow-stage.mjs">
         <input name="stage"><![CDATA["notify"]]></input>
-        <input name="request"><![CDATA[({ handle: input.handle, ...nodes.formatNotice })]]></input>
+        <input name="request"><![CDATA[({ context: { settings: input.handle.settings, state: { currentPhase: input.failure.state?.currentPhase ?? input.failure.context?.state?.currentPhase ?? input.handle.phase } }, ...nodes.formatNotice })]]></input>
       </step>
 
       <output><![CDATA[input.failure]]></output>

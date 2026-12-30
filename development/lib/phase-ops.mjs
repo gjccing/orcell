@@ -1,3 +1,5 @@
+import { phaseMetrics, qualityScore } from "./phase-quality.mjs";
+import { writeDevelopmentLog } from "./run-log.mjs";
 import { reportConversation } from "./workflow-diagnostics.mjs";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdir, open, readFile, rename, storedContents, unlink } from "./run-files.mjs";
@@ -21,7 +23,7 @@ import {
   verifyResumeIdentity,
 } from "./invocation.mjs";
 import { isSafeIdentifier, loadPlan, formatPhaseContext, formatDecisionHistory } from "./plan.mjs";
-import { loadDecisionHistory } from "./planner-flow.mjs";
+import { loadDecisionHistory, recordOwnerDecision } from "./planner-flow.mjs";
 import { summarizeVerificationFailure } from "./verification-failure.mjs";
 import {
   implementerSchema,
@@ -30,7 +32,8 @@ import {
   prepareCloudImplementer,
   prepareImplementer,
   prepareReviewer,
-  reviewerSchema,
+  preparePlanner,
+  interpretPlannerResult,
 } from "./roles.mjs";
 import {
   loadRun,
@@ -40,6 +43,7 @@ import {
   updateRun,
 } from "./run-state.mjs";
 import { acquireWorkspaceLock, readWorkspaceLock } from "./workspace-lock.mjs";
+import { controllerRepairReason } from "./cloud-codex.mjs";
 import { resolveCursorCloudEnvironment } from "./cloud-cursor.mjs";
 import { reclassifyStoredFailure } from "./provider-failure.mjs";
 import { currentClock, waitForRecovery } from "./recovery.mjs";
@@ -300,6 +304,79 @@ async function executeImplement(request, state, signal) {
   });
 }
 
+// Consult the existing read-only planner. Never grant a verdict or reset the
+// repair counter. A completed consultation is bound to its triggering action.
+async function consultPlanner(request, state, signal, stage, sourceId, question) {
+  const original = lastCompletedForPrefix(state, "planner");
+  if (original?.phase !== state.currentPhase) return { ok: false, reason: "planner_unconfirmed", state };
+  const planner = await verifyCompletedAudit(request, original);
+  if (!planner.ok || !planner.record.sessionId) return { ok: false, reason: "planner_unconfirmed", state };
+  const prefix = `consult-${sourceId}`;
+  const prior = lastCompletedForPrefix(state, prefix);
+  let output;
+  if (prior?.phase === state.currentPhase) {
+    const audit = await verifyCompletedAudit(request, prior);
+    if (!audit.ok || audit.record.sessionId !== planner.record.sessionId) {
+      return { ok: false, reason: "consultation_unconfirmed", state };
+    }
+    output = audit.record.structuredOutput;
+  } else {
+    const context = await confirmedRoleContext(request, state);
+    if (!context.ok) return context;
+    const prepared = preparePlanner({
+      phase: state.currentPhase, cwd: request.cwd,
+      prompt: [context.prompt, "Phase clarification only. Resolve this issue from the existing contract and decisions. Do not change scope or approve code. Return a decision_request if owner input is needed.",
+        `Source: ${sourceId}`, question].join("\n"),
+    });
+    const consulted = await invokeRole({
+      ...request, provider: planner.record.provider, model: planner.record.model ?? undefined,
+      sessionId: planner.record.sessionId, cloud: false, executable: undefined,
+    }, state, signal, {
+      role: "planner", stage, actionPrefix: prefix,
+      prompt: prepared.prompt, schema: prepared.schema,
+      interpret: result => interpretPlannerResult(result, prepared),
+    });
+    if (!consulted.ok) return consulted;
+    output = consulted.output;
+    state = consulted.state;
+  }
+  if (output.status === "ready") return { ok: true, state, advice: output.prompt };
+  const decision = { ...output.decision, phase: state.currentPhase, decisionId: prefix };
+  const history = await loadDecisionHistory(request.state);
+  if (!history.ok) return { ...history, state };
+  const saved = history.entries.find(entry => entry.decisionId === prefix);
+  if (saved && (saved.phase !== state.currentPhase || saved.planHash !== request.plan.hash ||
+      saved.question !== decision.question)) return { ok: false, reason: "decision_mismatch", state };
+  const answer = saved ? { status: "answered", answer: saved.answer } : await request.askOwner(decision, signal);
+  if (answer.status !== "answered" || !decision.options.includes(answer.answer)) {
+    return { ok: false, reason: "pending_decision", state };
+  }
+  if (!saved) {
+    const recorded = await recordOwnerDecision(request, state.currentPhase, prefix, decision, answer);
+    if (!recorded.ok) return { ...recorded, state };
+  }
+  return { ok: true, state, advice: `Owner decision: ${decision.question} — ${answer.answer}` };
+}
+
+async function reviewQuality(request, state, output) {
+  const events = state.history.filter(event => event.phase === state.currentPhase &&
+    event.kind === "agent_invocation" && event.event === "outcome");
+  const records = [];
+  for (const event of events) {
+    const audit = await verifyCompletedAudit(request, event);
+    if (!audit.ok) return { ok: false, reason: "audit_unverified", state };
+    records.push(audit.record);
+  }
+  const acceptance = request.plan.plan.phases.find(p => p.phaseId === state.currentPhase).acceptance;
+  const quality = {
+    score: qualityScore(output, acceptance), scores: output.scores, assessment: output.assessment,
+    ...phaseMetrics(records),
+  };
+  writeDevelopmentLog({ type: "development.quality", phase: state.currentPhase,
+    runId: state.runId, candidateSha: output.candidateSha, verdict: output.verdict, ...quality });
+  return { ok: true, quality };
+}
+
 async function executeFix(request, state, signal) {
   const source = await resolveFixSource(request, state);
   if (!source.ok) {
@@ -309,7 +386,7 @@ async function executeFix(request, state, signal) {
   if (reused !== null) {
     return reused;
   }
-  const prompt = buildFixPrompt({
+  let prompt = buildFixPrompt({
     cloud: request.cloud === true,
     phase: state.currentPhase,
     branch: state.branch,
@@ -319,6 +396,20 @@ async function executeFix(request, state, signal) {
     summary: source.summary,
     findings: source.findings,
   });
+  const priorFix = lastCompletedForPrefix(state, "fix");
+  if (request.quality && priorFix?.phase === state.currentPhase) {
+    const prior = await loadCheckpointedEvidence(request, state, priorFix);
+    if (!prior.ok) return prior;
+    const kind = source.source === "review" ? "review-" : "verify-";
+    if (prior.record.sourceActionId?.startsWith(kind)) {
+      const advice = await consultPlanner(request, state, signal, "fix", source.actionId,
+        "A repair did not resolve the failure. Suggest a bounded correction. Evidence: " +
+        JSON.stringify(source.summary ?? source.findings));
+      if (!advice.ok) return advice;
+      state = advice.state;
+      prompt += "\nPlanner clarification: " + advice.advice;
+    }
+  }
   return invokeImplementer(request, state, signal, {
     stage: "fix",
     prompt,
@@ -486,9 +577,17 @@ async function executeReview(request, state, signal) {
   if (!evidence.ok) {
     return evidence;
   }
-  const reused = await restoreReviewOperation(request, state, signal, confirmed);
-  if (reused !== null) {
-    return reused;
+  const priorReview = lastCompletedForPrefix(state, "review");
+  let pendingQuestion;
+  if (request.quality && state.currentStage === "review" && priorReview?.phase === state.currentPhase) {
+    const prior = await verifyCompletedAudit(request, priorReview);
+    if (!prior.ok) return { ...prior, state };
+    const output = prior.record.structuredOutput;
+    if (output.candidateSha === confirmed.candidateSha) pendingQuestion = output.clarification;
+  }
+  if (!pendingQuestion) {
+    const reused = await restoreReviewOperation(request, state, signal, confirmed);
+    if (reused !== null) return reused;
   }
   const before = await assertReviewIdentity(request, confirmed, signal);
   if (!before.ok) {
@@ -497,8 +596,18 @@ async function executeReview(request, state, signal) {
 
   const roleContext = await confirmedRoleContext(request, state);
   if (!roleContext.ok) return roleContext;
+  const previousReview = priorReview;
+  let previousCandidateSha;
+  if (previousReview?.phase === state.currentPhase) {
+    const audit = await verifyCompletedAudit(request, previousReview);
+    if (!audit.ok) return { ...audit, state };
+    previousCandidateSha = audit.record.structuredOutput.candidateSha;
+    if (previousCandidateSha === confirmed.candidateSha) previousCandidateSha = undefined;
+  }
   const preparedRole = await prepareReviewer(
     {
+      previousCandidateSha,
+      acceptance: request.quality ? request.plan.plan.phases.find(p => p.phaseId === state.currentPhase).acceptance : undefined,
       phase: state.currentPhase,
       prompt: [roleContext.prompt, `Controller verification: ${state.testEvidence.passed} commands passed for this exact candidate; inspect test adequacy, not execution.`, request.prompt ?? "Review the supplied candidate."].join("\n"),
       cwd: request.cwd,
@@ -515,16 +624,25 @@ async function executeReview(request, state, signal) {
     };
   }
 
-  const invoked = await invokeRole(request, state, signal, {
-    role: "reviewer",
-    stage: "review",
-    prompt: preparedRole.prompt,
-    schema: reviewerSchema,
-    interpret: (result) => interpretReviewerResult(result, preparedRole),
-    actionPrefix: "review",
+  const review = (current, advice) => invokeRole(request, current, signal, {
+    role: "reviewer", stage: "review", actionPrefix: "review",
+    prompt: advice ? preparedRole.prompt + "\nPlanner clarification: " + advice +
+      "\nReturn a final verdict. If still uncertain, return BLOCKED with clarification null." : preparedRole.prompt,
+    schema: preparedRole.schema,
+    interpret: result => interpretReviewerResult(result, preparedRole),
   });
-  if (!invoked.ok) {
-    return invoked;
+  let invoked = pendingQuestion
+    ? { ok: true, state, actionId: priorReview.actionId, output: { clarification: pendingQuestion } }
+    : await review(state);
+  if (!invoked.ok) return invoked;
+  if (request.quality && invoked.output.clarification) {
+    const advice = await consultPlanner(request, invoked.state, signal, "review",
+      invoked.actionId, invoked.output.clarification);
+    if (!advice.ok) return advice;
+    const unchanged = await assertReviewIdentity(request, confirmed, signal);
+    if (!unchanged.ok) return unchanged;
+    invoked = await review(advice.state, advice.advice);
+    if (!invoked.ok) return invoked;
   }
 
   const after = await inspectGit(
@@ -560,6 +678,8 @@ async function executeReview(request, state, signal) {
     };
   }
 
+  const report = request.quality ? await reviewQuality(request, invoked.state, invoked.output) : { ok: true };
+  if (!report.ok) return report;
   const verdict = invoked.output.verdict;
   const updated = await updateRun({
     ...request.state,
@@ -576,6 +696,7 @@ async function executeReview(request, state, signal) {
   }
   return {
     ok: verdict === "PASS",
+    quality: report.quality,
     verdict,
     findings: invoked.output.findings,
     fixPrompt: invoked.output.fixPrompt,
@@ -793,9 +914,9 @@ async function invokeImplementer(request, state, signal, invocation) {
   };
 }
 
-async function invokeRole(request, state, signal, invocation) {
+async function invokeRole(request, state, signal, invocation, networkRetries = 0) {
   throwIfAborted(signal);
-  const policy = await assertRecoveryPolicy(request, state, signal);
+  const policy = await assertRecoveryPolicy(request, state, signal, networkRetries);
   if (!policy.ok) {
     return policy;
   }
@@ -923,6 +1044,14 @@ async function invokeRole(request, state, signal, invocation) {
   if (!adapterResult.ok || !interpreted.ok) {
     const failure = await failureFromAudit(request, completed.state);
     if (!adapterResult.ok) {
+      // A dropped stream alone does not establish that the remote turn ended.
+      if (failure.kind === "network_error" && request.provider === "codex") {
+        if (!verified.ok || !terminalFailure(verified.record) ||
+            (bound.sessionId && verified.record.sessionId !== bound.sessionId)) {
+          return { ok: false, reason: "uncertain_result", state: completed.state };
+        }
+        return invokeRole(request, completed.state, signal, invocation, networkRetries + 1);
+      }
       const recovered = await recoverFailedInvocation(
         request,
         completed.state,
@@ -960,7 +1089,16 @@ async function invokeRole(request, state, signal, invocation) {
   };
 }
 
-async function assertRecoveryPolicy(request, state, signal) {
+function terminalFailure(record) {
+  if (record.truncated) return false;
+  try {
+    return JSON.parse(record.stdout.trim().split(/\r?\n/).at(-1)).type === "turn.failed";
+  } catch {
+    return false;
+  }
+}
+
+async function assertRecoveryPolicy(request, state, signal, networkRetries) {
   const clock = request.clock ?? currentClock();
   if (state.resumeAt !== null && Date.parse(state.resumeAt) > clock.now()) {
     return {
@@ -994,6 +1132,9 @@ async function assertRecoveryPolicy(request, state, signal) {
       resumeAt: failure.retryAt,
       state,
     };
+  }
+  if (networkRetries > 0 && failure.kind === "network_error") {
+    return recoverFailedInvocation(request, state, signal, failure, networkRetries);
   }
   if (request.retry !== true && request.recovery !== true) {
     if (await canRetryUnconfirmedEnvironment(request, state, failure, signal)) {
@@ -1087,7 +1228,7 @@ async function confirmedRoleSession(request, state, role) {
       event.event !== "outcome" ||
       event.kind !== "agent_invocation" ||
       event.outcome?.result !== "completed" ||
-      (role === "implementer" && event.phase !== state.currentPhase)
+      event.phase !== state.currentPhase
     ) {
       continue;
     }
@@ -1185,7 +1326,7 @@ async function restoreAgentOperation(request, state, signal, spec) {
 
 async function restoreFixOperation(request, state, signal, source) {
   const completed = lastOutcomeForPrefix(state, "fix", "completed");
-  if (completed === null) {
+  if (completed === null || completed.phase !== state.currentPhase) {
     return null;
   }
   const bound = await loadCheckpointedEvidence(request, state, completed);
@@ -1208,7 +1349,7 @@ async function restoreFixOperation(request, state, signal, source) {
 
 async function restoreReviewOperation(request, state, signal, confirmed) {
   const completed = lastOutcomeForPrefix(state, "review", "completed");
-  if (completed === null) {
+  if (completed === null || completed.phase !== state.currentPhase) {
     return null;
   }
   const restored = await restoreReviewResult(request, state, completed, confirmed);
@@ -1436,6 +1577,8 @@ async function failureFromAudit(request, state) {
     directory: await runAuditDirectory(request.state),
   });
   if (verified.ok && verified.record.failure !== null) {
+    const reason = controllerRepairReason(verified.record);
+    if (reason) return { ...verified.record.failure, detail: reason };
     return reclassifyStoredFailure(
       verified.record.failure,
       verified.record.response,
@@ -1453,10 +1596,15 @@ async function failureFromAudit(request, state) {
 async function confirmedRoleContext(request, state) {
   const history = await loadDecisionHistory(request.state);
   if (!history.ok) return { ...history, state };
-  return {
-    ok: true,
-    prompt: [formatPhaseContext(request.plan, state.currentPhase), formatDecisionHistory(history)].join("\n"),
-  };
+  const context = [formatPhaseContext(request.plan, state.currentPhase), formatDecisionHistory(history)];
+  const planned = lastCompletedForPrefix(state, "planner");
+  if (request.quality && planned?.phase === state.currentPhase) {
+    const audit = await verifyCompletedAudit(request, planned);
+    if (!audit.ok) return { ...audit, state };
+    const checklist = audit.record.structuredOutput?.checklist;
+    if (checklist) context.push("Planner evidence targets in acceptance order: " + JSON.stringify(checklist));
+  }
+  return { ok: true, prompt: context.join("\n") };
 }
 
 async function resolveFixSource(request, state) {
@@ -1632,8 +1780,8 @@ async function assertReviewIdentity(request, confirmed, signal) {
   return { ok: true, inspection };
 }
 
-async function recoverFailedInvocation(request, state, signal, failure) {
-  if (request.retry !== true && request.recovery !== true) {
+async function recoverFailedInvocation(request, state, signal, failure, networkRetries = 0) {
+  if (!networkRetries && request.retry !== true && request.recovery !== true) {
     return {
       ok: false,
       reason: failure?.detail ?? failure?.kind ?? "unknown_failure",
@@ -1651,9 +1799,11 @@ async function recoverFailedInvocation(request, state, signal, failure) {
     state: request.state,
     signal,
     recovery: {
+      shortWaitMs: request.workflowQuota ? 0 : undefined,
+      now: (request.clock ?? currentClock()).now(),
       failure: failure ?? { kind: "unknown_failure", retryAt: null },
-      attempt: Math.max(0, state.attempts - 1),
-      maxAttempts: budget.maxAttempts ?? 0,
+      attempt: networkRetries ? networkRetries - 1 : Math.max(0, state.attempts - 1),
+      maxAttempts: networkRetries ? Math.max(0, (request.maxAttempts ?? 3) - 1) : budget.maxAttempts ?? 0,
       safeToRetry: kind !== "unknown_failure",
       previousInvocationComplete: true,
       budgetExhausted: budget.limit !== null && (budget.remaining ?? 0) <= 0,

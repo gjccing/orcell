@@ -26,8 +26,14 @@ const modelFlag = process.argv.indexOf("-m");
 appendFileSync(join(fixtureDirectory, "local-models.log"),
   (modelFlag === -1 ? "default" : process.argv[modelFlag + 1]) + "\n");
 const launches = launchCount(fixtureDirectory);
+if (mode === "quota-roles" && [1, 3].includes(launches)) {
+  writeEvent({ type: "thread.started", thread_id: "codex-fixture-session" });
+  writeEvent({ type: "turn.failed", error: { code: launches === 1 ? "usage_limit_exceeded" : "rate_limit_exceeded",
+    reset_at: launches === 1 ? "2026-12-29T04:59:59.999Z" : "2026-12-29T08:00:00.000Z" } });
+  process.exit(1);
+}
 if (mode === "quota-message") {
-  const retry = new Date(Date.now() + 2 * 60 * 60 * 1000);
+  const retry = new Date(Date.now() + 6 * 60 * 60 * 1000);
   const hour = retry.getHours() % 12 || 12;
   const clock = `${hour}:${String(retry.getMinutes()).padStart(2, "0")} ${retry.getHours() < 12 ? "AM" : "PM"}`;
   const message = `You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at ${clock}.`;
@@ -37,7 +43,7 @@ if (mode === "quota-message") {
   writeEvent({ type: "turn.failed", error: { message } });
   process.exit(1);
 } else if (stdin.includes("Role: planner")) {
-  if (mode === "decision" && launches === 1) {
+  if ((mode === "decision" && launches === 1) || (mode === "consult-owner" && launches === 3)) {
     writeJsonl({
       role: "planner",
       phase: readField(stdin, "Phase"),
@@ -65,7 +71,14 @@ if (mode === "quota-message") {
 } else if (stdin.includes("Role: reviewer")) {
   const reviews = reviewCount(fixtureDirectory);
   appendFileSync(join(fixtureDirectory, "review-launches.log"), `${process.pid}\n`);
-  if (mode === "review-fix" && reviews === 1) {
+  if (["clarify", "consult-owner"].includes(mode) && reviews === 1) {
+    writeJsonl({
+      role: "reviewer", phase: readField(stdin, "Phase"),
+      baseSha: readField(stdin, "Base SHA"), candidateSha: readField(stdin, "Candidate SHA"),
+      verdict: "BLOCKED", findings: [], fixPrompt: null, reason: "scope unclear",
+      clarification: "Does the fixture require a public API change?",
+    });
+  } else if (mode === "review-fix" && reviews === 1) {
     writeJsonl({
       role: "reviewer",
       phase: readField(stdin, "Phase"),
@@ -124,9 +137,24 @@ function reviewCount(directory) {
 }
 
 function writeJsonl(output) {
-  const session = stdin.includes("Role: reviewer")
-    ? "codex-reviewer-session"
-    : "codex-planner-session";
+  if (output.role === "planner" && stdin.includes("fill checklist A1")) {
+    output.checklist = output.status === "ready" ? { A1: "Check work.txt against fixture tests" } : null;
+  }
+  if (output.role === "reviewer" && stdin.includes("Assess every acceptance item")) {
+    output.assessment = { A1: {
+      status: output.verdict === "PASS" ? "met" : output.verdict === "BLOCKED" ? "unclear" : "unmet",
+      evidence: "work.txt:1",
+    } };
+    output.clarification ??= null;
+    output.scores = { scope: 35, correctness: 30, tests: 15, architecture: 15, maintainability: 5 };
+    if (mode === "clarify") output.scores = { scope: 10, correctness: 10, tests: 5, architecture: 5, maintainability: 2 };
+  }
+  const resumed = process.argv.includes("resume");
+  const session = resumed ? process.argv[process.argv.indexOf("resume") + 1]
+    : `codex-${output.role}-${output.phase}`;
+  appendFileSync(join(fixtureDirectory, "sessions.jsonl"), JSON.stringify({
+    role: output.role, phase: output.phase, session, resumed, stdin,
+  }) + "\n");
   writeEvent({ type: "thread.started", thread_id: session });
   writeEvent({ type: "turn.started" });
   writeEvent({

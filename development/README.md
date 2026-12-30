@@ -22,12 +22,16 @@ The original Phase 1 drafts explain design intent. For shipped signatures consul
 
 ## Current experiment workflow
 
-- Planner and reviewer use independent local Codex CLI sessions.
-- The developer uses Codex Cloud and reuses its session for repairs within the phase.
+- The outer loop assigns one phase at a time, publishes only its verified PASS commit and advances the checkpoint. Final acceptance stays with the owner.
+- The inner loop opens three independent sessions per phase. Planner and reviewer run locally. Planner resumes for decisions and reviewer resumes for each re-review with both the cumulative diff and the delta since the last reviewed commit.
+- Planner maps the phase acceptance criteria to evidence targets. Reviewer assesses each criterion in the same review turn. PASS requires evidence for every criterion. Only concrete findings or failed checks trigger repairs.
+- A scope question goes back to the phase planner once, then to the same reviewer. A second consecutive failure of the same kind (verification or review) brings the planner into the next repair. Existing budgets still apply. Unresolved decisions go to the owner.
+- The run JSONL records `development.quality` per final review verdict with the candidate SHA, evidence, scores, completed repairs and cumulative usage. Missing token or cost totals remain null. The score sums scope (35), correctness (30), tests (15), architecture (15) and maintainability (5). It never triggers a retry or overrides the verdict.
+- The same Codex Cloud developer implements and repairs. Each successful round commits and pushes a new tip on the phase candidate branch. A failed check or change request returns to that developer within the configured limits.
 - The cloud developer pushes a separate candidate branch only; the local controller
   synchronizes it, runs the checks, commits, performs independent review and pushes
   the formal experiment branch only after PASS.
-- Provider quota exhaustion waits or stops; there is no Cursor fallback.
+- All agent turns share the quota policy. For a confirmed usage or rate limit with less than five hours remaining, the controller saves the reset time, sleeps in `quotaWait` and retries the interrupted operation after identity checks. It preserves session bindings and attempt limits. A reset already due needs no sleep. Five hours or longer, or an unknown reset, pauses the workflow and triggers a notification. Resume using the same command. The self-hosting workflow never switches providers.
 - The controller renders only the active phase manifest entry plus shared notes and owner decisions. It supplies the full verified candidate diff, executes mandatory checks, selects bounded failure diagnostics, and builds repair prompts from persisted evidence. Agents do not repeat these operations. In the default self-hosting workflow, Git scope checks reject changes to the controller directory, root AGENTS.md and active plan before candidate execution or publication.
 - Discord handles decisions and final acceptance. No merge to main or publication.
 

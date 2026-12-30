@@ -1,3 +1,4 @@
+import { diagnose } from "./workflow-diagnostics.mjs";
 import { randomBytes } from "node:crypto";
 import { readdir } from "node:fs/promises";
 import { readFile, writeFile } from "./run-files.mjs";
@@ -173,6 +174,7 @@ export function workflowHandle(context) {
     cwd: context.cwd,
     planPath: context.planPath,
     runId: context.runId,
+    phase: context.state.currentPhase,
     stateRoot: context.stateRoot,
     settings,
   };
@@ -218,7 +220,7 @@ export function isPhaseComplete(state, phaseId, phases) {
 
 export async function runPlannerStage(context, signal) {
   signal = resolveSignal(signal);
-  const planned = await runPlannerFlow(plannerRequest(context), signal);
+  const planned = await runWithQuota(context, runPlannerFlow, plannerRequest(context), signal);
   return { ...planned, context: await refreshContext(context) };
 }
 
@@ -233,9 +235,8 @@ export async function runHumanStage(context, planned, signal) {
 
 export async function runDeveloperStage(context, prompt, extras = {}, signal) {
   signal = resolveSignal(signal);
-  const developed = extras.fix === true
-    ? await runFix(developerRequest(context, prompt, extras), signal)
-    : await runImplement(developerRequest(context, prompt, extras), signal);
+  const developed = await runWithQuota(context, extras.fix ? runFix : runImplement,
+    developerRequest(context, prompt, extras), signal);
   const recovered = await maybeFallback(context, developed, prompt, extras.fix === true ? "fix" : "implement", signal, extras);
   return { ...recovered, context: await refreshContext(context) };
 }
@@ -277,11 +278,7 @@ export async function runReviewStage(context, candidateSha, signal) {
   const scope = await checkProtectedScope(context, candidateSha, signal);
   if (!scope.ok) return { ...scope, context };
   const request = reviewerRequest(context, candidateSha);
-  let reviewed = await runReview(request, signal);
-  if (!reviewed.ok && (["quota_exhausted", "rate_limited"].includes(reviewed.failure?.kind) || reviewed.reason === "resume_wait")) {
-    const recovery = await handleQuota(context, reviewed, signal);
-    reviewed = recovery.retry ? await runReview({ ...request, retry: true }, signal) : recovery;
-  }
+  const reviewed = await runWithQuota(context, runReview, request, signal);
   return { ...reviewed, context: await refreshContext(context) };
 }
 
@@ -429,38 +426,25 @@ async function finishWorkflow(context, signal) {
 }
 
 async function maybeFallback(context, result, prompt, operation, signal, extras) {
-  if (result.ok) {
-    return result;
-  }
-  const failure = result.failure ?? { kind: result.reason, retryAt: result.resumeAt ?? null };
-  if (failure.kind === "quota_exhausted" || failure.kind === "rate_limited" || result.reason === "resume_wait") {
-    const recovered = await handleQuota(context, result, signal);
-    if (recovered.retry === true) {
-      return operation === "fix"
-        ? runFix({ ...developerRequest(context, prompt, extras), retry: true }, signal)
-        : runImplement({ ...developerRequest(context, prompt), retry: true }, signal);
+  if (!result.ok && ["long_wait", "unknown_recovery_time", "quota_pause"].includes(result.reason)) {
+    const policy = context.settings.providerSwitch;
+    if (policy === "fallback" && context.settings.fallbackProvider) {
+      return startFallbackSession(context, prompt, operation, signal, extras);
     }
-    if (recovered.ok !== true && ["long_wait", "unknown_recovery_time", "quota_pause"].includes(recovered.reason)) {
-      const policy = context.settings.providerSwitch;
-      if (policy === "fallback" && context.settings.fallbackProvider) {
+    if (policy === "ask-human") {
+      const decision = await askDecision(context, {
+        decisionId: `provider-${context.runId}-${Date.now()}`,
+        phase: context.state.currentPhase,
+        question: "The current provider is unavailable. Switch provider?",
+        options: ["wait", "fallback", "stop"],
+        recommendation: "wait",
+        evidence: result.reason,
+        independentWork: "No provider switch happens unless you choose fallback.",
+      }, signal);
+      if (decision.answer === "fallback") {
         return startFallbackSession(context, prompt, operation, signal, extras);
       }
-      if (policy === "ask-human") {
-        const decision = await askDecision(context, {
-          decisionId: `provider-${context.runId}-${Date.now()}`,
-          phase: context.state.currentPhase,
-          question: "The current provider is unavailable. Switch provider?",
-          options: ["wait", "fallback", "stop"],
-          recommendation: "wait",
-          evidence: recovered.reason ?? result.reason,
-          independentWork: "No provider switch happens unless you choose fallback.",
-        }, signal);
-        if (decision.answer === "fallback") {
-          return startFallbackSession(context, prompt, operation, signal, extras);
-        }
-      }
     }
-    return recovered.ok === false ? recovered : result;
   }
   return result;
 }
@@ -480,20 +464,8 @@ async function startFallbackSession(context, prompt, operation, signal, extras) 
     },
   };
   const evidence = await persistedFallbackPrompt(context, prompt);
-  if (operation === "fix") {
-    return runFix(
-      developerRequest(fallback, evidence, {
-        source: extras.source,
-        sessionId: undefined,
-        recovery: true,
-      }),
-      signal,
-    );
-  }
-  return runImplement(
-    developerRequest(fallback, evidence, { sessionId: undefined, recovery: true }),
-    signal,
-  );
+  return runWithQuota(fallback, operation === "fix" ? runFix : runImplement,
+    developerRequest(fallback, evidence, { source: extras.source, sessionId: undefined, recovery: true }), signal);
 }
 
 async function persistedFallbackPrompt(context, prompt) {
@@ -512,34 +484,60 @@ async function persistedFallbackPrompt(context, prompt) {
   ].join("\n");
 }
 
-async function handleQuota(context, result, signal) {
-  const retryAt = result.failure?.retryAt ?? result.resumeAt ?? result.state?.resumeAt ?? null;
+// Keep one wait policy for initial planning, decisions, repairs, consultations and review.
+// A retry re-enters the same operation so it rechecks Git, evidence and session identity.
+async function runWithQuota(context, operation, request, signal) {
   const clock = context.settings.clock ?? currentClock();
-  const decision = decideRecovery({
-    now: clock.now(),
-    failure: {
-      kind: result.failure?.kind ?? "quota_exhausted",
-      retryAt,
-    },
-    shortWaitMs: context.settings.shortWaitMs ?? FIVE_HOURS_MS,
-    attempt: result.state?.attempts ?? 0,
-    maxAttempts: context.settings.maxAttempts,
-    safeToRetry: ["quota_exhausted", "rate_limited"].includes(result.failure?.kind ?? result.state?.failureReason),
-    previousInvocationComplete: result.state?.pendingAction?.status === "outcome" && result.state.pendingAction.outcome?.result === "failed",
-  });
-  if (
-    (decision.action === "wait" || decision.action === "retry") &&
-    (decision.waitMs ?? 0) <= (context.settings.shortWaitMs ?? FIVE_HOURS_MS)
-  ) {
-    if ((decision.waitMs ?? 0) > 0) {
-      await waitForRecovery({ waitMs: decision.waitMs, clock: context.settings.clock ?? currentClock() }, signal);
+  const limit = Math.min(FIVE_HOURS_MS, context.settings.shortWaitMs ?? FIVE_HOURS_MS);
+  let retries = 0;
+  while (true) {
+    const result = await operation({ ...request, clock, workflowQuota: true, retry: retries > 0 }, signal);
+    if (result.ok || (result.reason !== "resume_wait" &&
+        !["quota_exhausted", "rate_limited"].includes(result.failure?.kind))) return result;
+    const state = result.state;
+    const action = state?.pendingAction;
+    if (action?.kind !== "agent_invocation" || action.status !== "outcome" ||
+        action.outcome?.result !== "failed") return result;
+    const file = await resolveSafeRunFile(stateRef(context), "state.json");
+    const audit = await verifyAuditReference({
+      path: action.logRef, hash: action.outcome.hash, invocationId: action.actionId,
+      directory: join(file.directory, "audit"),
+    });
+    if (!audit.ok) return { ok: false, reason: "audit_unverified", state };
+    const failure = audit.record.failure;
+    if (!["quota_exhausted", "rate_limited"].includes(failure?.kind)) return result;
+    // decideRecovery accepts an inclusive millisecond threshold.
+    const decision = decideRecovery({
+      now: clock.now(), failure, shortWaitMs: limit - 1,
+      attempt: retries, maxAttempts: context.settings.maxAttempts - 1,
+      safeToRetry: true, previousInvocationComplete: true,
+      budgetExhausted: state.budget?.remaining === 0 ||
+        (state.budget?.maxAttempts != null && state.attempts >= state.budget.maxAttempts),
+    });
+    if (decision.action !== "wait" && decision.action !== "retry") {
+      return pauseQuota(context, failure, decision);
+    }
+    if (decision.action === "wait") {
+      const waiting = await updateRun({
+        ...stateRef(context),
+        patch: { status: "paused", failureReason: failure.kind, resumeAt: decision.retryAt },
+      });
+      if (!waiting.ok) return waiting;
+      const waited = await diagnose("quotaWait", { state: waiting.state, retryAt: decision.retryAt },
+        () => waitForRecovery({ waitMs: Math.max(0, Date.parse(decision.retryAt) - clock.now()), clock }, signal));
+      if (!waited.ok) return waited;
     }
     const resumed = await updateRun({
       ...stateRef(context),
       patch: { status: "running", resumeAt: null, failureReason: null },
     });
-    return resumed.ok ? { ok: true, retry: true } : resumed;
+    if (!resumed.ok) return resumed;
+    retries++;
   }
+}
+
+async function pauseQuota(context, failure, decision) {
+  const retryAt = failure.retryAt ?? null;
   const paused = await updateRun({
     ...stateRef(context),
     patch: {
@@ -548,7 +546,7 @@ async function handleQuota(context, result, signal) {
       resumeAt: retryAt,
     },
   });
-  return paused.ok ? { ok: false, reason: decision.reason ?? "quota_pause", resumeAt: retryAt } : paused;
+  return paused.ok ? { ok: false, reason: decision.reason ?? "quota_pause", failure, state: paused.state, resumeAt: retryAt } : paused;
 }
 
 async function confirmCandidateTree(context, signal) {
@@ -693,7 +691,7 @@ async function resolveHumanDecision(context, planned, signal) {
   if (answered.status !== "answered") {
     return { ok: false, reason: "pending_decision", decision: answered };
   }
-  return runPlannerFlow({ ...plannerRequest(context), restart: true, deferHuman: false }, signal);
+  return runWithQuota(context, runPlannerFlow, { ...plannerRequest(context), restart: true, deferHuman: false }, signal);
 }
 
 async function askDecision(context, decision, signal) {
@@ -820,17 +818,21 @@ function plannerRequest(context) {
     remote: context.settings.remote,
     remoteBranch: context.settings.branch,
     deferHuman: true,
+    quality: true,
     clock: context.settings.clock,
   };
 }
 
 function developerRequest(context, prompt, extras = {}) {
   return {
+    quality: true,
+    askOwner: (decision, signal) => askDecision(context, decision, signal),
     cwd: context.cwd,
     planPath: context.planPath,
     stateRoot: context.stateRoot,
     runId: context.runId,
     lockOwnerToken: context.lockOwnerToken,
+    maxAttempts: context.settings.maxAttempts,
     provider: context.settings.developerProvider,
     model: context.settings.developerModel,
     budget: context.settings.budget,
@@ -868,11 +870,14 @@ function verifyRequest(context) {
 
 function reviewerRequest(context, candidateSha) {
   return {
+    quality: true,
+    askOwner: (decision, signal) => askDecision(context, decision, signal),
     cwd: context.cwd,
     planPath: context.planPath,
     stateRoot: context.stateRoot,
     runId: context.runId,
     lockOwnerToken: context.lockOwnerToken,
+    maxAttempts: context.settings.maxAttempts,
     provider: context.settings.reviewerProvider,
     model: context.settings.reviewerModel,
     budget: context.settings.budget,
@@ -1006,6 +1011,8 @@ async function advancePhase(context, phase, signal) {
   };
   if (next) {
     patch.currentPhase = next.phaseId;
+    patch.sessionId = null;
+    patch.agent = null;
   }
   const updated = await updateRun({
     ...stateRef(context),

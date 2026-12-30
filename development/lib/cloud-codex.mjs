@@ -165,3 +165,19 @@ function confirmedRetryAt(event) {
 function numberOrNull(value) {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
+
+// Keep arbitrary stderr in the audit log, out of status and Discord messages.
+export function cloudExitDetail(stderr) {
+  return stderr?.includes("Cloud resume uses the thread's saved environment and model")
+    ? "cloud_resume_model_or_environment_override"
+    : "nonzero_exit";
+}
+
+// Older adapters reported an empty turn even for a CLI argument rejection.
+// Only the original, verified stderr can disambiguate those records.
+export function controllerRepairReason(record) {
+  if (record?.provider !== "codex" || record.failure?.kind !== "unknown_failure") return null;
+  const reason = cloudExitDetail(record.stderr);
+  if (reason === "nonzero_exit" || record.stdout?.trim()) return null;
+  return [reason, "incomplete_turn"].includes(record.failure.detail) ? reason : null;
+}
