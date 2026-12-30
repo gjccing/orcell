@@ -1,5 +1,6 @@
 import { classifyProviderFailure } from "./provider-failure.mjs";
 import { isCodexSessionId } from "./request.mjs";
+import { runProcess } from "./process.mjs";
 
 let executableForTests = null;
 let helpTextForTests = null;
@@ -42,6 +43,25 @@ export async function confirmCodexCloudInterface(runHelp) {
     return { ok: false, reason: "cloud_interface_unconfirmed", confirmed };
   }
   return { ok: true, confirmed };
+}
+
+// Validate local CLI capabilities without creating a cloud thread or spending an agent invocation.
+export async function preflightCodexCloud({ cwd, environmentId, executable, environmentName }, signal) {
+  if (typeof environmentId !== "string" || environmentId.trim() === "" ||
+      environmentId.trim() === environmentName || environmentId.startsWith("-")) {
+    return { ok: false, reason: "environment_id_required" };
+  }
+  const confirmed = await confirmCodexCloudInterface(async () => {
+    const help = await runProcess({
+      executable: executable ?? codexCloudExecutable(),
+      args: ["exec", "--help"], cwd, prompt: null, signal, managed: true,
+    });
+    return help.ok && help.exitCode === 0 ? `${help.stdout ?? ""}\n${help.stderr ?? ""}` : "";
+  });
+  if (!confirmed.ok || !confirmed.confirmed.environmentId || !confirmed.confirmed.resume) {
+    return { ok: false, reason: "cloud_interface_unconfirmed" };
+  }
+  return { ok: true };
 }
 
 export function buildCodexCloudArgs(request) {

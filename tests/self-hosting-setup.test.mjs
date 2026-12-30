@@ -160,6 +160,7 @@ test("IDE links distinguish local threads from cloud agents and reject malformed
     "[Orcell/review] codex://threads/" + id,
     "[Orcell/implement] cursor://anysphere.cursor-deeplink/background-agent?bcId=bc-" + id,
     "[Orcell/implement] https://cursor.com/agents/bc-" + id,
+    "[Orcell/fix] codex resume --cloud " + id,
   ]);
 });
 
@@ -179,4 +180,41 @@ test("Cursor rejects a named environment with an unrelated primary repo before l
   const result = await invoke({ cwd: process.cwd(), apiKey: "fixture", prompt: "test", environmentName: "Orcell", repositoryUrl });
   assert.deepEqual(methods, ["GET"]);
   assert.equal(result.failure.detail, "cursor_repository_mismatch");
+});
+
+
+test("the default self-hosting workflow uses only Codex and explicitly disables fallback", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const xml = await readFile(new URL("../development/workflow.xml", import.meta.url), "utf8");
+  assert.deepEqual([...xml.matchAll(/<input name="provider"><!\[CDATA\["([^"]+)"\]\]><\/input>/g)].map(match => match[1]), ["codex", "codex", "codex"]);
+  assert.match(xml, /requireCodexCloud: true/);
+  assert.match(xml, /<input name="providerSwitch"><!\[CDATA\["wait"\]\]><\/input>/);
+  assert.match(xml, /<input name="fallbackProvider"><!\[CDATA\[null\]\]><\/input>/);
+  const env = await readFile(new URL("../.env.example", import.meta.url), "utf8");
+  assert.match(env, /^ORCELL_CODEX_ENVIRONMENT_ID=$/m);
+  assert.doesNotMatch(env, /^CURSOR_API_KEY=/m);
+});
+
+test("Codex Cloud preflight requires an ID and CLI capabilities without a paid invocation", async t => {
+  const { preflightCodexCloud, setCodexCloudHelpForTest } = await import("../development/lib/cloud-codex.mjs");
+  t.after(() => setCodexCloudHelpForTest(null));
+  const signal = new AbortController().signal;
+  const config = { cwd: process.cwd(), environmentName: "Orcell", executable: "/nonexistent-codex" };
+  for (const environmentId of ["", "Orcell", "--help"]) {
+    assert.deepEqual(await preflightCodexCloud({ ...config, environmentId }, signal), { ok: false, reason: "environment_id_required" });
+  }
+  setCodexCloudHelpForTest("codex exec --json resume");
+  assert.deepEqual(await preflightCodexCloud({ ...config, environmentId: "fixture-env" }, signal), { ok: false, reason: "cloud_interface_unconfirmed" });
+  setCodexCloudHelpForTest("codex exec --cloud --json --env ENV_ID resume");
+  assert.deepEqual(await preflightCodexCloud({ ...config, environmentId: "fixture-env" }, signal), { ok: true });
+});
+
+test("missing Cloud ID stops initialization before the run or planner is created", async () => {
+  const { initializeWorkflow } = await import("../development/lib/workflow-run.mjs");
+  const result = await initializeWorkflow({
+    cwd: process.cwd(),
+    planPath: "development/plans/self-hosting.md",
+    settings: { requireCodexCloud: true, codexEnvironmentId: "" },
+  });
+  assert.deepEqual(result, { ok: false, reason: "environment_id_required" });
 });

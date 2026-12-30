@@ -476,6 +476,26 @@ test("runs a full phase loop with fixture agents", async () => {
   });
 });
 
+test("all-Codex workflow uses local planner/reviewer and Cloud developer for a repair", async () => {
+  await withRepo(async repo => {
+    await withFixtures(async ({ fixtureDirectory, cloud }) => {
+      const result = await runWorkflow(repo, {
+        remote: repo.remote, developerProvider: "codex",
+        providerSwitch: "wait", settings: { fallbackProvider: null, fallbackModel: null },
+      });
+      assert.equal(result.ok, true, result.reason);
+      assert.equal(cloud.launches, 0);
+      assert.equal(await launchCount(join(fixtureDirectory, "cloud-launches.log")), 2);
+      const last = JSON.parse(await readFile(join(fixtureDirectory, "last-cloud.json"), "utf8"));
+      assert.ok(last.argv.includes("--cloud"));
+      assert.ok(last.argv.includes("resume"));
+      const models = (await readFile(join(fixtureDirectory, "local-models.log"), "utf8")).trim().split("\n");
+      assert.equal(models.length, 2);
+      assert.equal(git(repo.root, ["rev-parse", "HEAD"]), git(repo.remote, ["rev-parse", "main"]));
+    }, { remote: repo.remote, cloudMode: "fail-then-fix" });
+  });
+});
+
 test("each XML step selects its own model and repairs reuse the developer session", async () => {
   await withRepo(async repo => {
     await withFixtures(async ({ fixtureDirectory, cloud }) => {

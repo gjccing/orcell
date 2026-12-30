@@ -1,4 +1,4 @@
-# Implementer · Cursor
+# Implementer
 
 Work from one approved phase or repair prompt. Inspect branch, git status, relevant instructions, source and tests. Record the base SHA. Verify assumptions before editing. Preserve existing changes. Establish a baseline appropriate to the phase.
 

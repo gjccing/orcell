@@ -1,6 +1,6 @@
 # Development handoff
 
-Read [AGENTS.md](../AGENTS.md), [progress.json](progress.json), the assigned role and the active spec. Confirm the actual remote branch and commit before acting. No prior chat is required. This branch is reserved for the self-hosting experiment. The experiment plan is pending owner agreement. Do not run the prior development plan on this branch. Confirmed cloud interfaces and local credentials setup are in [cloud-agents.md](cloud-agents.md). Set `ORCELL_CODEX_ENVIRONMENT_ID` in the local environment if using Codex Cloud.
+Read [AGENTS.md](../AGENTS.md), [progress.json](progress.json), the assigned role and the active spec. Confirm the actual remote branch and commit before acting. No prior chat is required. This branch is reserved for the self-hosting experiment. The self-hosting plan is in plans/self-hosting.md. Do not run the prior development plan on this branch. Confirmed cloud interfaces and local credentials setup are in [cloud-agents.md](cloud-agents.md). Set `ORCELL_CODEX_ENVIRONMENT_ID` in the local project-root .env for the Codex-only workflow.
 
 ## Current baseline
 
@@ -20,17 +20,18 @@ Read [AGENTS.md](../AGENTS.md), [progress.json](progress.json), the assigned rol
 
 The original Phase 1 drafts explain design intent. For shipped signatures consult exports, code and contract tests. Raise conflicts explicitly. Current CLI commands are validate, build, exec and status. Use `.workflow/` today. The proposed `.orcell/`, project config, XML step imports, local agents and macros are future work. No alias or run command is scheduled.
 
-## Current manual workflow
+## Current experiment workflow
 
-This is the current Development Workflow coordination. It is not an Orcell Core limit.
+- Planner and reviewer use independent local Codex CLI sessions.
+- The developer uses Codex Cloud and reuses its session for repairs within the phase.
+- The cloud developer pushes a separate candidate branch only; the local controller
+  synchronizes it, runs the checks, commits, performs independent review and pushes
+  the formal experiment branch only after PASS.
+- Provider quota exhaustion waits or stops; there is no Cursor fallback.
+- Discord handles decisions and final acceptance. No merge to main or publication.
 
-- Development is single-threaded. The owner coordinates the workflow by hand.
-- Work directly on the assigned branch. Do not create an extra branch or pull request.
-- Do not call Codex or another agent for review.
-- Cursor implements and tests.
-- After verification passes, commit and push directly.
-- Independent static review is done by an external reviewer.
-- Wait for the owner to send the next prompt.
+See [cloud setup](cloud-agents.md) before starting. The controller's durable run
+state, not this handoff or progress.json, records experiment execution.
 
 ## Loop
 

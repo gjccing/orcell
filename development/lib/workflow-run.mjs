@@ -30,6 +30,7 @@ import {
 import { ORCELL_DEVELOPMENT_CHECKS } from "./verify.mjs";
 import { attachDevelopmentRunLog, writeDevelopmentLog } from "./run-log.mjs";
 import { acquireWorkspaceLock } from "./workspace-lock.mjs";
+import { preflightCodexCloud } from "./cloud-codex.mjs";
 
 const FIVE_HOURS_MS = 5 * 60 * 60 * 1000;
 
@@ -53,6 +54,15 @@ export async function initializeWorkflow(input, signal) {
     return plan;
   }
   const settings = normalizeSettings(input.settings ?? {});
+  if (settings.requireCodexCloud && !settings.fixture) {
+    const preflight = await preflightCodexCloud({
+      cwd,
+      environmentId: settings.codexEnvironmentId,
+      environmentName: settings.cursorEnvironmentName,
+      executable: settings.codexExecutable,
+    }, signal);
+    if (!preflight.ok) return preflight;
+  }
   const stateRoot = defaultDevelopmentStateRoot(cwd);
   const inspection = await inspectGit(
     { cwd, remote: settings.remote, remoteBranch: settings.branch },
@@ -902,7 +912,7 @@ function normalizeSettings(settings) {
   return {
     plannerProvider: settings.plannerProvider ?? "codex",
     plannerModel: settings.plannerModel,
-    developerProvider: settings.developerProvider ?? "cursor",
+    developerProvider: settings.developerProvider ?? "codex",
     developerModel: settings.developerModel,
     reviewerProvider: settings.reviewerProvider ?? "codex",
     reviewerModel: settings.reviewerModel,
@@ -917,6 +927,7 @@ function normalizeSettings(settings) {
     branch: settings.branch ?? "main",
     cursorEnvironmentName: settings.cursorEnvironmentName ?? "Orcell",
     codexEnvironmentId: settings.codexEnvironmentId ?? "",
+    requireCodexCloud: settings.requireCodexCloud === true,
     repositoryUrl: settings.repositoryUrl,
     candidateBranch: settings.candidateBranch,
     human: settings.human ?? "discord",

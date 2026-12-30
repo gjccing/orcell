@@ -2,7 +2,7 @@
 
 This note records the programmatic interfaces confirmed for Phase 10.5.9.6. It does not mark the phase PASS.
 
-## Cursor Cloud Agents
+## Cursor Cloud Agents (legacy, not used by the default workflow)
 
 Confirmed official interface: Cloud Agents API v1 at `https://api.cursor.com`.
 
@@ -37,27 +37,41 @@ Unconfirmed:
 
 The local `codex exec` command without `--cloud` is not the Cloud Agent. OpenAI Agents API sessions are a different product and are not used here.
 
-## User preparation
+## User preparation (Codex-only workflow)
 
-1. Create a Cursor API key with Cloud Agents access and set `CURSOR_API_KEY`.
-2. Confirm the Cursor named environment `Orcell` is visible to that key through `GET /v1/environments`.
-3. Sign in to Codex with ChatGPT if Codex Cloud is required, then record the Codex environment id in `development/workflow.xml`. Do not paste the name `Orcell` as the id.
-4. Create a Discord bot, invite it to the target server, and enable Message Content Intent. Save credentials outside the repository:
-   ```sh
-   mkdir -p "$HOME/.config/orcell"
-   chmod 700 "$HOME/.config/orcell"
-   cp .env.example "$HOME/.config/orcell/development.env"
-   chmod 600 "$HOME/.config/orcell/development.env"
-   # Fill the file using your editor; never commit it.
-   ```
-5. Run the development checks on the host with the checkout's `pnpm`. Verify reads the confirmed candidate branch and accepts the working tree when it matches that candidate, even if the formal branch checkout is dirty after sync.
-6. Start the controller from a clean formal branch, using the actual plan path:
-   ```sh
-   pnpm run build
-   node --env-file="$HOME/.config/orcell/development.env" bin/orcell.mjs exec development/workflow.xml ./development/plans/next.md
-   ```
-   Reply to Discord using the exact displayed decision ID, for example `accept-run-123: accept`. Restart with the same plan path (and run ID if multiple runs exist). Never delete a pending intent or stale workspace lock to force a retry.
+Planner and Reviewer use the local `codex exec` CLI. Developer and repair use
+`codex exec --cloud` in the same developer thread for that phase. All roles use
+ChatGPT sign-in; do not set a Cursor API key or an OpenAI API key for this workflow.
 
-Live behavior is still unverified. Remote launch receipts are recorded before polling for Cursor. If a remote outcome is uncertain, the workflow blocks instead of starting a duplicate cloud task. A forced interruption may require manual reconciliation. The Codex environment ID and confirmed CLI capability are required for live use; fixture-only local branch markers are not accepted as live evidence.
+1. Update the Codex CLI and sign in using `codex login`. Run
+   `codex login status` and `codex exec --help`; the latter must show
+   `--cloud`, `--env`, `--json` and `resume`.
+2. In [Codex Cloud settings](https://chatgpt.com/settings/codex-cloud), create or
+   publish an environment connected to `gjccing/orcell`. It must be able to
+   fetch the formal branch and push a separate candidate branch. Do not grant
+   authority to push main or the formal branch. Obtain the published environment
+   ID, not its display name. Set `ORCELL_CODEX_ENVIRONMENT_ID` in the local
+   project-root `.env`. The CLI capability and ID are checked before spending
+   a planner invocation; live environment access is not proven by these checks.
+3. Keep existing Discord credentials in the local `.env` and ensure Git ignores it.
+   No provider credentials need to be copied into the cloud environment.
+4. The local controller verifies the confirmed candidate using the host's
+   `pnpm`, then commits, reviews and pushes the formal branch. The developer
+   does not run tests. All roles wait or stop on quota exhaustion instead of
+   switching providers.
 
-This repository does not register accounts, create API keys, or pay for provider access.
+Once the environment is configured and the local branch is clean and current:
+```sh
+pnpm run build
+(set -a; . ./.env; set +a; orcell exec development/workflow.xml ./development/plans/self-hosting.md run-codex-selfhosting-1)
+```
+Keep the same explicit run ID when restarting. Use a new run ID when migrating
+from an earlier Cursor experiment unless its checkpoint has been explicitly
+reconciled. Keep all old logs and checkpoints. Do not delete pending intents.
+Reply to Discord using the exact displayed decision ID.
+
+Live Codex Cloud startup, repository permissions, candidate push and resume
+must still be verified with the owner's configured environment. Fixture-only
+branch markers are not accepted as live evidence. If remote outcome is
+uncertain, stop for reconciliation. This repository does not register accounts,
+create API keys, or pay for provider access.

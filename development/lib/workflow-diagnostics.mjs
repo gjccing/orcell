@@ -13,6 +13,8 @@ const hints = {
   plan_changed: "Restore the original plan for this run.",
   cursor_repository_mismatch: "Check the primary repository of the named Cursor environment.",
   environment_unconfirmed: "Check Cursor environment visibility and name.",
+  environment_id_required: "Set ORCELL_CODEX_ENVIRONMENT_ID to the published Codex Cloud environment ID.",
+  cloud_interface_unconfirmed: "Update Codex CLI; codex exec --help must advertise --cloud, --env, --json and resume.",
   budget_exhausted: "Review usage before authorizing more calls.",
   retry_limit: "Inspect the last action and attempt limit before retrying.",
   pending_decision: "Check Discord for the matching decision ID.",
@@ -106,6 +108,10 @@ export function reportConversation(role, provider, cloud, sessionId) {
       console.error(`[Orcell/${role}] ${deepLink}`);
       console.error(`[Orcell/${role}] ${web}`);
       writeDevelopmentLog({ type: "development.conversation", role, provider, sessionId, links: [deepLink, web] });
+    } else if (cloud && provider === "codex" && isUuid(sessionId)) {
+      const command = `codex resume --cloud ${sessionId}`;
+      console.error(`[Orcell/${role}] ${command}`);
+      writeDevelopmentLog({ type: "development.conversation", role, provider, cloud: true, sessionId, resumeCommand: command });
     } else if (!cloud && provider === "codex" && isUuid(sessionId)) {
       const link = `codex://threads/${sessionId}`;
       console.error(`[Orcell/${role}] ${link}`);

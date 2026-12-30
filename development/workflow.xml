@@ -7,7 +7,7 @@
   <input name="planPath"/>
   <input name="runId"><![CDATA[""]]></input>
 
-  <comment text="Shared run settings. Choose provider and model in planner, developer and review. Leave model undefined for the provider default.">
+  <comment text="Codex runs every agent role. Planner and reviewer run locally; developer and repairs run in Codex Cloud.">
     <step id="settings">
       <![CDATA[
         export default function () {
@@ -18,7 +18,7 @@
             shortWaitMs: 5 * 60 * 60 * 1000,
             remote: "origin",
             branch: "experiment/self-hosting",
-            cursorEnvironmentName: "Orcell",
+            requireCodexCloud: true,
             repositoryUrl: "https://github.com/gjccing/orcell",
             codexEnvironmentId: process.env.ORCELL_CODEX_ENVIRONMENT_ID ?? "",
             human: "discord",
@@ -209,11 +209,11 @@
         </step>
 
         <step id="developer" src="./steps/workflow-stage.mjs">
-          <input name="provider"><![CDATA["cursor"]]></input>
+          <input name="provider"><![CDATA["codex"]]></input>
           <input name="model"><![CDATA[undefined]]></input>
           <input name="providerSwitch"><![CDATA["wait"]]></input>
-          <input name="fallbackProvider"><![CDATA["codex"]]></input>
-          <input name="fallbackModel"><![CDATA["codex-mini"]]></input>
+          <input name="fallbackProvider"><![CDATA[null]]></input>
+          <input name="fallbackModel"><![CDATA[null]]></input>
           <input name="stage"><![CDATA["developer"]]></input>
           <input name="request"/>
         </step>
