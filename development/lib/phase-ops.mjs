@@ -742,8 +742,11 @@ async function invokeImplementer(request, state, signal, invocation) {
   let candidateBranch = null;
   let candidateSha = null;
   if (request.cloud === true) {
-    candidateBranch = invoked.candidateBranch;
-    if (typeof candidateBranch !== "string" || candidateBranch === state.branch) {
+    candidateBranch = invoked.output?.candidateBranch;
+    const reportedSha = typeof invoked.output?.candidateSha === "string"
+      ? invoked.output.candidateSha.toLowerCase()
+      : null;
+    if (typeof candidateBranch !== "string" || candidateBranch.trim() === "" || candidateBranch === state.branch) {
       return { ok: false, reason: "candidate_branch_unconfirmed", state: invoked.state };
     }
     const ref = `refs/heads/${candidateBranch}`;
@@ -754,7 +757,8 @@ async function invokeImplementer(request, state, signal, invocation) {
       cwd: request.cwd, prompt: null, signal });
     const match = resolved.stdout?.trim().split("\t");
     if (!resolved.ok || resolved.exitCode !== 0 || match?.length !== 2 ||
-        !/^[0-9a-f]{40}$/.test(match[0]) || match[1] !== ref) {
+        !/^[0-9a-f]{40}$/.test(match[0]) || match[1] !== ref ||
+        reportedSha === null || !/^[0-9a-f]{40}$/.test(reportedSha) || match[0] !== reportedSha) {
       return { ok: false, reason: "candidate_sha_unconfirmed", state: invoked.state };
     }
     candidateSha = match[0];

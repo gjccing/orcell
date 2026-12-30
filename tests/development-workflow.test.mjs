@@ -236,7 +236,7 @@ async function cursorFetch(url, init, extras, cloud, fixtureDirectory) {
     const body = JSON.parse(init.body);
     cloud.initialModel = body.model?.id;
     cloud.phase = readPhase(body.prompt?.text ?? "");
-    publishCursorCandidate(extras, fixtureDirectory, body.prompt?.text ?? "");
+    cloud.candidateSha = publishCursorCandidate(extras, fixtureDirectory, body.prompt?.text ?? "");
     cloud.current = ids;
     return jsonResponse(200, { agent: { id: ids.agent, latestRunId: ids.run }, run: { id: ids.run } });
   }
@@ -248,11 +248,13 @@ async function cursorFetch(url, init, extras, cloud, fixtureDirectory) {
     const body = JSON.parse(init.body);
     assert.equal(body.model, undefined);
     cloud.phase = readPhase(body.prompt?.text ?? "");
-    publishCursorCandidate(extras, fixtureDirectory, body.prompt?.text ?? "");
+    cloud.candidateSha = publishCursorCandidate(extras, fixtureDirectory, body.prompt?.text ?? "");
     cloud.current = ids;
     return jsonResponse(200, { id: ids.run });
   }
   if (init.method === "GET" && /\/runs\//.test(path)) {
+    const reportedBranch = extras.reportedBranch ?? extras.candidateBranch ?? "cursor/candidate-1";
+    const reportedSha = extras.reportedSha ?? cloud.candidateSha ?? null;
     return jsonResponse(200, {
       status: "FINISHED",
       result: JSON.stringify({
@@ -261,8 +263,10 @@ async function cursorFetch(url, init, extras, cloud, fixtureDirectory) {
         status: "completed",
         summary: "Implemented the assigned change.",
         reason: null,
+        candidateBranch: extras.omitReportedCandidate === true ? null : reportedBranch,
+        candidateSha: extras.omitReportedCandidate === true ? null : reportedSha,
       }),
-      git: { branches: [{ branch: extras.candidateBranch ?? "cursor/candidate-1" }] },
+      git: { branches: [{ branch: extras.cursorGitBranch ?? extras.candidateBranch ?? "cursor/candidate-1" }] },
     });
   }
   if (path.includes("/usage")) {
@@ -299,6 +303,7 @@ function publishCursorCandidate(extras, fixtureDirectory, prompt) {
   }
   git(work, ["commit", "-m", "cloud candidate"]);
   git(work, ["push", "-f", "origin", `HEAD:refs/heads/${branch}`]);
+  return git(work, ["rev-parse", "HEAD"]);
 }
 
 function readPhase(prompt) {
@@ -845,6 +850,75 @@ test("refuses a candidate ref that moved after the completed cloud invocation", 
       assert.equal(synced.reason, "git_identity_conflict");
       assert.equal(git(repo.root, ["status", "--porcelain"]), "");
     }, { remote: repo.remote });
+  });
+});
+
+test("confirms the implementer-reported candidate when Cursor git metadata names another branch", async () => {
+  await withRepo(async (repo) => {
+    await withFixtures(async () => {
+      process.env.ORCELL_WORKFLOW_REMOTE = repo.remote;
+      const initialized = await workflowApi.initializeWorkflow({
+        cwd: repo.root, planPath: repo.planPath, settings: settings(repo, { remote: repo.remote }),
+      });
+      const planned = await workflowApi.runPlannerStage(initialized.context);
+      const developed = await workflowApi.runDeveloperStage(planned.context, planned.prompt);
+      assert.equal(developed.ok, true, developed.reason);
+      assert.equal(developed.candidateBranch, "candidate/selfhost.1");
+      assert.equal(developed.candidateSha, git(repo.remote, ["rev-parse", "refs/heads/candidate/selfhost.1"]));
+    }, {
+      remote: repo.remote,
+      candidateBranch: "candidate/selfhost.1",
+      cursorGitBranch: "cursor/self-hosting-compiler-frontend-8dd8",
+    });
+  });
+});
+
+test("rejects a missing reported candidate branch, a SHA mismatch, and a Cursor-only branch", async () => {
+  await withRepo(async (repo) => {
+    await withFixtures(async () => {
+      process.env.ORCELL_WORKFLOW_REMOTE = repo.remote;
+      const initialized = await workflowApi.initializeWorkflow({
+        cwd: repo.root, planPath: repo.planPath, settings: settings(repo, { remote: repo.remote }),
+      });
+      const planned = await workflowApi.runPlannerStage(initialized.context);
+      const missing = await workflowApi.runDeveloperStage(planned.context, planned.prompt);
+      assert.equal(missing.ok, false);
+      assert.equal(missing.reason, "candidate_branch_unconfirmed");
+    }, { remote: repo.remote, omitReportedCandidate: true, cursorGitBranch: "cursor/candidate-1" });
+  });
+  await withRepo(async (repo) => {
+    await withFixtures(async () => {
+      process.env.ORCELL_WORKFLOW_REMOTE = repo.remote;
+      const initialized = await workflowApi.initializeWorkflow({
+        cwd: repo.root, planPath: repo.planPath, settings: settings(repo, { remote: repo.remote }),
+      });
+      const planned = await workflowApi.runPlannerStage(initialized.context);
+      const mismatched = await workflowApi.runDeveloperStage(planned.context, planned.prompt);
+      assert.equal(mismatched.ok, false);
+      assert.equal(mismatched.reason, "candidate_sha_unconfirmed");
+    }, {
+      remote: repo.remote,
+      candidateBranch: "candidate/selfhost.1",
+      reportedSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      cursorGitBranch: "cursor/candidate-1",
+    });
+  });
+  await withRepo(async (repo) => {
+    await withFixtures(async () => {
+      process.env.ORCELL_WORKFLOW_REMOTE = repo.remote;
+      const initialized = await workflowApi.initializeWorkflow({
+        cwd: repo.root, planPath: repo.planPath, settings: settings(repo, { remote: repo.remote }),
+      });
+      const planned = await workflowApi.runPlannerStage(initialized.context);
+      const absent = await workflowApi.runDeveloperStage(planned.context, planned.prompt);
+      assert.equal(absent.ok, false);
+      assert.equal(absent.reason, "candidate_sha_unconfirmed");
+    }, {
+      remote: repo.remote,
+      candidateBranch: "cursor/candidate-1",
+      reportedBranch: "candidate/missing",
+      cursorGitBranch: "cursor/candidate-1",
+    });
   });
 });
 

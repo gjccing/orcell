@@ -87,6 +87,8 @@ writeEvent({
       status: "completed",
       summary: "Implemented the assigned change.",
       reason: null,
+      candidateBranch: branch,
+      candidateSha: git(join(fixtureDirectory, "cloud-work"), ["rev-parse", "HEAD"]),
     }),
   },
 });
