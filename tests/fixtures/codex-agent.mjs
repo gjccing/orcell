@@ -103,6 +103,27 @@ if (mode === "hang") {
     error: { code: "usage_limit_exceeded" },
   });
   process.exit(1);
+} else if (mode === "quota-message") {
+  writeEvent({ type: "thread.started", thread_id: "codex-fixture-session" });
+  writeEvent({ type: "turn.started" });
+  writeEvent({
+    type: "error",
+    message: "You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at 3:25 PM.",
+  });
+  writeEvent({
+    type: "turn.failed",
+    error: {
+      message: "You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at 3:25 PM.",
+    },
+  });
+  process.exit(1);
+} else if (mode === "provider-message") {
+  writeEvent({ type: "thread.started", thread_id: "codex-fixture-session" });
+  writeEvent({
+    type: "turn.failed",
+    error: { message: "model overloaded, retry later" },
+  });
+  process.exit(1);
 } else if (mode === "session-then-fail") {
   writeEvent({ type: "thread.started", thread_id: "codex-fixture-session" });
   process.stdout.write("{not-json\n");

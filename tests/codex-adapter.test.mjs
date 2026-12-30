@@ -259,6 +259,20 @@ test("classifies quota, rate-limit, network and unknown failures", async () => {
     assert.equal(unknown.failure.kind, "unknown_failure");
     assert.equal(JSON.stringify(unknown).includes("secret-prompt-value"), false);
     assert.equal(JSON.stringify(unknown).includes("fixture-secret-stderr"), false);
+
+    process.env.ORCELL_CODEX_FIXTURE_MODE = "quota-message";
+    const usage = await runWorkflow(artifact.entryPath, agentInput());
+    assert.equal(usage.ok, false);
+    assert.equal(usage.failure.kind, "quota_exhausted");
+    assert.equal(usage.failure.detail, "usage_limit_exceeded");
+    assert.match(usage.failure.message, /hit your usage limit/);
+    assert.match(usage.failure.retryAt, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+
+    process.env.ORCELL_CODEX_FIXTURE_MODE = "provider-message";
+    const provider = await runWorkflow(artifact.entryPath, agentInput());
+    assert.equal(provider.ok, false);
+    assert.equal(provider.failure.kind, "provider_error");
+    assert.equal(provider.failure.message, "model overloaded, retry later");
   });
 });
 

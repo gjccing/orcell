@@ -8,6 +8,7 @@ import cursorAdapter from "../steps/cursor.mjs";
 import codexAdapter from "../steps/codex.mjs";
 import askHuman from "../steps/ask-human.mjs";
 import { verifyAuditReference } from "./audit.mjs";
+import { reclassifyStoredFailure } from "./provider-failure.mjs";
 import { inspectGit } from "./git-workspace.mjs";
 import {
   applyRecoveryDecision,
@@ -715,8 +716,10 @@ async function recoverFailedInvocation(request, state, signal, failure) {
   }
   return {
     ok: false,
-    reason: applied.reason ?? "blocked",
+    reason: applied.reason ?? auditFailure.kind ?? "blocked",
     action: applied.action,
+    failure: auditFailure,
+    resumeAt: applied.resumeAt ?? auditFailure.retryAt ?? null,
     state: applied.state ?? state,
   };
 }
@@ -734,7 +737,14 @@ async function failureFromAudit(request, state) {
     directory: await runAuditDirectory(request.state),
   });
   if (verified.ok && verified.record.failure !== null) {
-    return verified.record.failure;
+    return reclassifyStoredFailure(
+      verified.record.failure,
+      verified.record.response,
+      verified.record.endedAt,
+    );
+  }
+  if (verified.ok) {
+    return reclassifyStoredFailure(null, verified.record.response, verified.record.endedAt);
   }
   return { kind: "unknown_failure", retryAt: null };
 }

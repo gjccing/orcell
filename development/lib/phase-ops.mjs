@@ -39,6 +39,7 @@ import {
 } from "./run-state.mjs";
 import { acquireWorkspaceLock, readWorkspaceLock } from "./workspace-lock.mjs";
 import { resolveCursorCloudEnvironment } from "./cloud-cursor.mjs";
+import { reclassifyStoredFailure } from "./provider-failure.mjs";
 import { currentClock, waitForRecovery } from "./recovery.mjs";
 import { runVerification } from "./verify.mjs";
 import { runProcess } from "./process.mjs";
@@ -1457,10 +1458,14 @@ async function failureFromAudit(request, state) {
     directory: await runAuditDirectory(request.state),
   });
   if (verified.ok && verified.record.failure !== null) {
-    return verified.record.failure;
+    return reclassifyStoredFailure(
+      verified.record.failure,
+      verified.record.response,
+      verified.record.endedAt,
+    );
   }
   if (verified.ok && verified.record.structuredOutput === null) {
-    return { kind: "unknown_failure", retryAt: null };
+    return reclassifyStoredFailure(null, verified.record.response, verified.record.endedAt);
   }
   return { kind: "unknown_failure", retryAt: null };
 }
@@ -1687,8 +1692,10 @@ async function recoverFailedInvocation(request, state, signal, failure) {
   }
   return {
     ok: false,
-    reason: applied.reason ?? "blocked",
+    reason: applied.reason ?? failure?.kind ?? "blocked",
     action: applied.action,
+    failure,
+    resumeAt: applied.resumeAt ?? failure?.retryAt ?? null,
     state: applied.state ?? state,
   };
 }

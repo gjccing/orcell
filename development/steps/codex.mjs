@@ -9,7 +9,7 @@ import {
   finalizeAuditSession,
 } from "../lib/audit.mjs";
 import { collectBounded, runProcess, throwIfAborted, unknownFailure } from "../lib/process.mjs";
-import { parseUtcInstant, retryAtFromSeconds } from "../lib/recovery.mjs";
+import { classifyProviderEvents } from "../lib/provider-failure.mjs";
 import {
   isCodexSessionId,
   isPlainObject,
@@ -19,19 +19,6 @@ import {
 import { compileCallerSchema, validateAgainstSchema } from "../lib/schema.mjs";
 
 const DEFAULT_EXECUTABLE = "codex";
-
-const QUOTA_CODES = new Set([
-  "usage_limit_exceeded",
-  "session_budget_exceeded",
-  "insufficient_quota",
-  "credit_balance_exhausted",
-]);
-const RATE_LIMIT_CODES = new Set(["rate_limit_exceeded"]);
-const NETWORK_CODES = new Set([
-  "http_connection_failed",
-  "response_stream_connection_failed",
-  "response_stream_disconnected",
-]);
 
 let executableForTests = null;
 
@@ -167,7 +154,7 @@ export default async function codexAdapter(input) {
 function classifyProcessFailure(processResult, sessionId) {
   const events = parseJsonl(processResult.stdout ?? "");
   if (events !== null) {
-    const classified = classifyEvents(events);
+    const classified = classifyProviderEvents(events);
     if (classified !== null) {
       return { ok: false, failure: classified, sessionId };
     }
@@ -183,7 +170,7 @@ function parseCodexOutput(processResult, validate, requestedSessionId) {
   const sessionId = events === null ? readConfirmedSessionId(processResult.stdout) : readSessionId(events);
 
   if (processResult.exitCode !== 0) {
-    const classified = events === null ? null : classifyEvents(events);
+    const classified = events === null ? null : classifyProviderEvents(events);
     return {
       ...(classified === null
         ? unknownFailure("nonzero_exit", sessionId)
@@ -195,7 +182,7 @@ function parseCodexOutput(processResult, validate, requestedSessionId) {
     return unknownFailure("invalid_structured_output", sessionId);
   }
 
-  const classified = classifyEvents(events);
+  const classified = classifyProviderEvents(events);
   if (classified !== null) {
     return { ok: false, failure: classified, sessionId };
   }
@@ -313,82 +300,6 @@ function readCodexUsage(stdout) {
       return event.usage;
     }
   }
-  return null;
-}
-
-function classifyEvents(events) {
-  let selected = null;
-  for (const event of events) {
-    if (event.type !== "error" && event.type !== "turn.failed") {
-      continue;
-    }
-    const next = classifyFailure(readErrorCode(event), readRetryAt(event));
-    if (selected === null || failureRank(next.kind) > failureRank(selected.kind)) {
-      selected = next;
-    }
-  }
-  return selected;
-}
-
-function classifyFailure(code, retryAt) {
-  if (code !== null && QUOTA_CODES.has(code)) {
-    return { kind: "quota_exhausted", retryAt, detail: code };
-  }
-  if (code !== null && RATE_LIMIT_CODES.has(code)) {
-    return { kind: "rate_limited", retryAt, detail: code };
-  }
-  if (code !== null && NETWORK_CODES.has(code)) {
-    return { kind: "network_error", retryAt, detail: code };
-  }
-  return { kind: "unknown_failure", retryAt: null, detail: "turn_failed" };
-}
-
-function failureRank(kind) {
-  if (kind === "quota_exhausted") {
-    return 3;
-  }
-  if (kind === "rate_limited") {
-    return 2;
-  }
-  if (kind === "network_error") {
-    return 1;
-  }
-  return 0;
-}
-
-function readErrorCode(event) {
-  if (typeof event.code === "string" && event.code.trim() !== "") {
-    return event.code;
-  }
-  if (isPlainObject(event.error) && typeof event.error.code === "string") {
-    return event.error.code;
-  }
-  return null;
-}
-
-function readRetryAt(event) {
-  const error = isPlainObject(event.error) ? event.error : null;
-  const instants = [
-    event.retryAt,
-    event.reset_at,
-    error?.retryAt,
-    error?.reset_at,
-  ];
-  for (const value of instants) {
-    const parsed = parseUtcInstant(value);
-    if (parsed !== null) {
-      return parsed;
-    }
-  }
-
-  const seconds = [event.retry_after_seconds, error?.retry_after_seconds];
-  for (const value of seconds) {
-    const retryAt = retryAtFromSeconds(value);
-    if (retryAt !== null) {
-      return retryAt;
-    }
-  }
-
   return null;
 }
 

@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { loadPlan } from "../development/lib/plan.mjs";
 import { diagnose, reportConversation } from "../development/lib/workflow-diagnostics.mjs";
 import { redactLogValue } from "../development/lib/run-log.mjs";
+import { reclassifyStoredFailure } from "../development/lib/provider-failure.mjs";
 
 test("self-hosting plan loads in build order", async () => {
   const result = await loadPlan(fileURLToPath(new URL("../development/plans/self-hosting.md", import.meta.url)));
@@ -29,6 +30,55 @@ test("stage diagnostics locate failed checks without logging payloads or changin
   assert.deepEqual(events[1].diagnostics, ["example.ts(31,4)", "TS2322", "foo.mjs:24:5"]);
   assert.equal(events[1].phase, "selfhost.1");
   assert.equal(events[3].errorType, "Error");
+});
+
+test("stage diagnostics print a usage-limit cause and provider message", async t => {
+  const lines = [];
+  t.mock.method(console, "error", line => lines.push(line));
+  const result = {
+    ok: false,
+    reason: "unknown_recovery_time",
+    failure: {
+      kind: "quota_exhausted",
+      detail: "usage_limit_exceeded",
+      retryAt: "2026-12-30T07:25:00.000Z",
+      message: "You’ve hit your usage limit. Try again at 3:25 PM.",
+    },
+    state: { runId: "test-run", currentPhase: "selfhost.1", pendingAction: { actionId: "planner-1" } },
+  };
+  assert.equal(await diagnose("planner", {}, () => result), result);
+  const stopped = JSON.parse(lines[1].slice(lines[1].indexOf("{")));
+  assert.equal(stopped.stage, "planner");
+  assert.equal(stopped.status, "stopped");
+  assert.equal(stopped.reason, "quota_exhausted");
+  assert.equal(stopped.retryAt, "2026-12-30T07:25:00.000Z");
+  assert.match(stopped.message, /hit your usage limit/);
+  assert.match(stopped.message, /3:25 PM/);
+});
+
+test("a stored message-only usage limit reclassifies from the original failure time", () => {
+  const message = "You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at 3:25 PM.";
+  const classified = reclassifyStoredFailure(
+    { kind: "unknown_failure", retryAt: null, detail: "turn_failed" },
+    [
+      { type: "error", message },
+      { type: "turn.failed", error: { message } },
+    ],
+    "2026-12-30T06:31:28.604Z",
+  );
+  assert.equal(classified.kind, "quota_exhausted");
+  assert.equal(classified.detail, "usage_limit_exceeded");
+  assert.match(classified.message, /hit your usage limit/);
+  const retry = new Date(classified.retryAt);
+  assert.equal(retry.getHours(), 15);
+  assert.equal(retry.getMinutes(), 25);
+  assert.equal(retry.getTime() > Date.parse("2026-12-30T06:31:28.604Z"), true);
+  const later = reclassifyStoredFailure(
+    { kind: "unknown_failure", retryAt: null, detail: "turn_failed" },
+    [{ type: "turn.failed", error: { message } }],
+    "2026-12-30T06:31:28.604Z",
+  );
+  assert.equal(later.retryAt, classified.retryAt);
 });
 
 test("logging failures do not break the controller", async t => {

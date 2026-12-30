@@ -1,5 +1,6 @@
 import { isCursorCloudAgentId, isCursorSessionId as isUuid } from "./request.mjs";
-import { writeDevelopmentLog } from "./run-log.mjs";
+import { boundProviderMessage } from "./provider-failure.mjs";
+import { redactLogValue, writeDevelopmentLog } from "./run-log.mjs";
 
 // Keep diagnostic fields bounded. Provider output, prompts, settings and credentials
 // belong outside the shareable stage summary.
@@ -14,6 +15,9 @@ const hints = {
   budget_exhausted: "Review usage before authorizing more calls.",
   retry_limit: "Inspect the last action and attempt limit before retrying.",
   pending_decision: "Check Discord for the matching decision ID.",
+  quota_exhausted: "Wait until the provider usage limit resets, then restart the same command.",
+  rate_limited: "Wait until the provider rate limit resets, then restart the same command.",
+  provider_error: "Read the provider message and correct that failure before retrying.",
 };
 
 function code(value) {
@@ -32,12 +36,20 @@ function emit(stage, status, input, result, error, elapsedMs) {
   try {
     const state = result?.context?.state ?? result?.state ?? input?.state;
     const action = state?.pendingAction ?? state?.history?.findLast(item => item.actionId);
-    const reason = code(result?.reason) ?? code(result?.failure?.kind) ?? code(error?.code);
+    const failureKind = code(result?.failure?.kind);
+    const reason = (failureKind !== undefined && failureKind !== "unknown_failure" ? failureKind : undefined)
+      ?? code(result?.reason)
+      ?? (code(result?.failure?.detail) !== "turn_failed" ? code(result?.failure?.detail) : undefined)
+      ?? failureKind
+      ?? code(error?.code);
     const check = result?.results?.find(item => item.status !== "passed");
     const settings = input?.handle?.settings ?? input?.settings;
     const provider = { planner: settings?.plannerProvider, developer: settings?.developerProvider,
       fix: settings?.developerProvider, review: settings?.reviewerProvider }[stage];
     const detail = result?.failure?.detail ?? result?.detail;
+    const message = boundProviderMessage(redactLogValue(
+      result?.failure?.message ?? result?.message ?? null,
+    ));
     const frame = typeof error?.stack === "string"
       ? error.stack.split("\n").slice(1).find(line => /\.m?js:\d+:\d+/.test(line)) : undefined;
     const record = {
@@ -48,7 +60,8 @@ function emit(stage, status, input, result, error, elapsedMs) {
       candidate: code(state?.candidateSha), remaining: state?.budget?.remaining,
       reason, hint: Object.hasOwn(hints, reason) ? hints[reason] : undefined,
       configuredProvider: code(provider),
-      detail: /^(http_[0-9]{3}|cursor_repository_mismatch|missing_credentials|environment_unconfirmed|invalid_session|unknown_run_status|cloud_interface_unconfirmed|environment_id_required|evidence_missing)$/.test(detail) ? detail : undefined,
+      message: typeof message === "string" ? message : undefined,
+      detail: /^(http_[0-9]{3}|cursor_repository_mismatch|missing_credentials|environment_unconfirmed|invalid_session|unknown_run_status|cloud_interface_unconfirmed|environment_id_required|evidence_missing|usage_limit_exceeded|turn_failed|provider_message)$/.test(detail) ? detail : undefined,
       check: ["pnpm install --frozen-lockfile", "pnpm run typecheck", "pnpm run build", "pnpm test"].includes(check?.command) ? check.command : undefined,
       providerFailure: code(result?.failure?.kind), verdict: code(result?.verdict),
       retryAt: result?.resumeAt ?? result?.failure?.retryAt ?? undefined,

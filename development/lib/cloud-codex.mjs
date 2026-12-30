@@ -1,4 +1,4 @@
-import { unknownFailure } from "./process.mjs";
+import { classifyProviderFailure } from "./provider-failure.mjs";
 import { isCodexSessionId } from "./request.mjs";
 
 let executableForTests = null;
@@ -125,26 +125,11 @@ export function parseCodexCloudJsonl(stdout) {
 }
 
 function classifyCodexCloudFailure(event) {
-  const code = event?.code ?? event?.error?.code ?? event?.failure?.code;
-  if (
-    code === "usage_limit_exceeded" ||
-    code === "insufficient_quota" ||
-    code === "quota_exhausted"
-  ) {
-    return {
-      kind: "quota_exhausted",
-      detail: code,
-      retryAt: confirmedRetryAt(event),
-    };
-  }
-  if (code === "rate_limit_exceeded") {
-    return {
-      kind: "rate_limited",
-      detail: code,
-      retryAt: confirmedRetryAt(event),
-    };
-  }
-  return unknownFailure(typeof code === "string" ? code : "turn_failed").failure;
+  return classifyProviderFailure({
+    code: event?.code ?? event?.error?.code ?? event?.failure?.code ?? null,
+    retryAt: confirmedRetryAt(event),
+    message: event?.message ?? event?.error?.message ?? event?.failure?.message ?? null,
+  });
 }
 
 function confirmedRetryAt(event) {

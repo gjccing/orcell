@@ -1,5 +1,6 @@
 import { retryAtFromSeconds, parseUtcInstant } from "./recovery.mjs";
 import { unknownFailure } from "./process.mjs";
+import { classifyProviderFailure } from "./provider-failure.mjs";
 import {
   isCursorCloudAgentId,
   isCursorCloudRunId,
@@ -259,32 +260,23 @@ async function cursorRequest(request, method, path, body, signal) {
       parsed = { raw: text };
     }
   }
-  if (response.status === 429) {
-    return {
-      ok: false,
-      reason: "rate_limited",
-      failure: { kind: "rate_limited", detail: "rate_limited", retryAt },
-      status: 429,
-      body: parsed,
-    };
-  }
-  if (response.status === 402 || response.status === 403) {
-    const code = parsed?.error?.code ?? parsed?.code;
-    if (code === "quota_exhausted" || code === "usage_limit_exceeded") {
-      return {
-        ok: false,
-        reason: "quota_exhausted",
-        failure: { kind: "quota_exhausted", detail: code, retryAt },
-        status: response.status,
-        body: parsed,
-      };
+  const providerMessage = parsed?.error?.message ?? parsed?.message ?? parsed?.error ?? null;
+  if (response.status === 429 || response.status === 402 || response.status === 403 || !response.ok) {
+    const classified = classifyProviderFailure({
+      code: parsed?.error?.code ?? parsed?.code ?? (response.status === 429 ? "rate_limit_exceeded" : null),
+      retryAt,
+      message: typeof providerMessage === "string" ? providerMessage : null,
+    });
+    if (response.status === 429 && classified.kind !== "quota_exhausted") {
+      classified.kind = "rate_limited";
+      classified.detail = classified.detail === "turn_failed" ? "rate_limited" : classified.detail;
+    } else if (classified.kind === "unknown_failure" && response.status !== 429) {
+      classified.detail = `http_${response.status}`;
     }
-  }
-  if (!response.ok) {
     return {
       ok: false,
-      reason: "unknown_failure",
-      failure: unknownFailure(`http_${response.status}`).failure,
+      reason: classified.kind,
+      failure: classified,
       status: response.status,
       body: parsed,
     };

@@ -143,6 +143,10 @@ export function decideRecovery(request) {
     });
   }
 
+  if (typeof failure.kind === "string" && failure.kind !== "") {
+    return decision("blocked", { reason: failure.kind });
+  }
+
   return decision("blocked", { reason: "unknown_failure" });
 }
 
