@@ -12,7 +12,6 @@ const adapterUrl = pathToFileURL(adapterPath).href;
 const roleStepPath = join(process.cwd(), "tests/fixtures/role-step.mjs");
 const fixturePath = join(process.cwd(), "tests/fixtures/codex-agent.mjs");
 
-await chmod(fixturePath, 0o755);
 
 const DIFF_MARKER = "candidate-marker-10.5.7-boundary";
 

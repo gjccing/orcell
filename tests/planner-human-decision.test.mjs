@@ -31,7 +31,6 @@ const recoveryApi = await import(
 );
 
 await chmod(cursorFixture, 0o755);
-await chmod(codexFixture, 0o755);
 
 function git(cwd, args) {
   return execFileSync("git", ["-C", cwd, "-c", "commit.gpgsign=false", ...args], {

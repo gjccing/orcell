@@ -62,7 +62,6 @@ const processApi = await import(
 const verifyOk = join(process.cwd(), "tests/fixtures/verify-ok.mjs");
 
 await chmod(cursorFixture, 0o755);
-await chmod(codexFixture, 0o755);
 
 const SCHEMA = {
   type: "object",

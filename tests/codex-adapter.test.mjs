@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -15,8 +15,6 @@ const adapterPath = join(process.cwd(), "development/steps/codex.mjs");
 const adapterUrl = pathToFileURL(adapterPath).href;
 const fixturePath = join(process.cwd(), "tests/fixtures/codex-agent.mjs");
 const { collectBounded } = await import(adapterUrl);
-
-await chmod(fixturePath, 0o755);
 
 const ARBITRARY_SCHEMA = {
   type: "object",

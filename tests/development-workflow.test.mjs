@@ -40,7 +40,6 @@ const planApi = await import(
   pathToFileURL(join(process.cwd(), "development/lib/plan.mjs")).href
 );
 
-await chmod(localCodex, 0o755);
 await chmod(cloudCodex, 0o755);
 
 function git(cwd, args) {
