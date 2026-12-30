@@ -43,6 +43,13 @@ Planner and Reviewer use the local `codex exec` CLI. Developer and repair use
 `codex exec --cloud` in the same developer thread for that phase. All roles use
 ChatGPT sign-in; do not set a Cursor API key or an OpenAI API key for this workflow.
 
+The default role models in `development/workflow.xml` are `gpt-6-luna` for
+planning, `gpt-6.3-astra` for development and repairs, and `gpt-6.2-sol`
+for independent review. Model access depends on the account and CLI rollout.
+The Cloud adapter requests the configured model with `--model`; effective
+Cloud model selection still requires live verification. There is no automatic
+model or provider fallback.
+
 1. Update the Codex CLI and sign in using `codex login`. Run
    `codex login status` and `codex exec --help`; the latter must show
    `--cloud`, `--env`, `--json` and `resume`.

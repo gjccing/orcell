@@ -183,10 +183,20 @@ test("Cursor rejects a named environment with an unrelated primary repo before l
 });
 
 
-test("the default self-hosting workflow uses only Codex and explicitly disables fallback", async () => {
+test("the default self-hosting workflow pins Codex role models and explicitly disables fallback", async () => {
   const { readFile } = await import("node:fs/promises");
   const xml = await readFile(new URL("../development/workflow.xml", import.meta.url), "utf8");
   assert.deepEqual([...xml.matchAll(/<input name="provider"><!\[CDATA\["([^"]+)"\]\]><\/input>/g)].map(match => match[1]), ["codex", "codex", "codex"]);
+  for (const [step, model] of [
+    ["planner", "gpt-6-luna"],
+    ["developer", "gpt-6.3-astra"],
+    ["review", "gpt-6.2-sol"],
+  ]) {
+    const start = xml.indexOf(`<step id="${step}" src="./steps/workflow-stage.mjs">`);
+    assert.notEqual(start, -1);
+    const block = xml.slice(start, xml.indexOf("</step>", start));
+    assert.ok(block.includes(`<input name="model"><![CDATA["${model}"]]></input>`));
+  }
   assert.match(xml, /requireCodexCloud: true/);
   assert.match(xml, /<input name="providerSwitch"><!\[CDATA\["wait"\]\]><\/input>/);
   assert.match(xml, /<input name="fallbackProvider"><!\[CDATA\[null\]\]><\/input>/);

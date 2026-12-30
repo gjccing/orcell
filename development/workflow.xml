@@ -198,7 +198,7 @@
 
         <step id="planner" src="./steps/workflow-stage.mjs">
           <input name="provider"><![CDATA["codex"]]></input>
-          <input name="model"><![CDATA[undefined]]></input>
+          <input name="model"><![CDATA["gpt-6-luna"]]></input>
           <input name="stage"><![CDATA["planner"]]></input>
           <input name="request"/>
         </step>
@@ -210,7 +210,7 @@
 
         <step id="developer" src="./steps/workflow-stage.mjs">
           <input name="provider"><![CDATA["codex"]]></input>
-          <input name="model"><![CDATA[undefined]]></input>
+          <input name="model"><![CDATA["gpt-6.3-astra"]]></input>
           <input name="providerSwitch"><![CDATA["wait"]]></input>
           <input name="fallbackProvider"><![CDATA[null]]></input>
           <input name="fallbackModel"><![CDATA[null]]></input>
@@ -279,7 +279,7 @@
 
         <step id="review" src="./steps/workflow-stage.mjs">
           <input name="provider"><![CDATA["codex"]]></input>
-          <input name="model"><![CDATA[undefined]]></input>
+          <input name="model"><![CDATA["gpt-6.2-sol"]]></input>
           <input name="stage"><![CDATA["review"]]></input>
           <input name="request"/>
         </step>
