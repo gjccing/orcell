@@ -1,0 +1,72 @@
+import { mkdirSync, createWriteStream } from "node:fs";
+import { dirname } from "node:path";
+import { finished } from "node:stream/promises";
+
+const SECRET_KEY =
+  /^(api[_-]?key|authorization|password|secret|token|lockOwnerToken|accessToken|refreshToken|botToken)$/i;
+const SECRET_KEY_SUFFIX = /(?:^|[_-])(api[_-]?key|authorization|password|secret|token)$/i;
+
+export function redactLogValue(value, seen = new WeakSet()) {
+  if (typeof value === "string") {
+    return value
+      .replace(/Bearer\s+\S+/gi, "Bearer [redacted]")
+      .replace(/\b(api[_-]?key|token|secret)\s*[:=]\s*\S+/gi, "$1=[redacted]");
+  }
+  if (value === null || typeof value !== "object") {
+    return value;
+  }
+  if (seen.has(value)) {
+    return "[Circular]";
+  }
+  seen.add(value);
+  if (Array.isArray(value)) {
+    return value.map((item) => redactLogValue(item, seen));
+  }
+  const redacted = {};
+  for (const [key, child] of Object.entries(value)) {
+    redacted[key] = isSecretKey(key) ? "[redacted]" : redactLogValue(child, seen);
+  }
+  return redacted;
+}
+
+export function createRedactedLogSink(logPath) {
+  mkdirSync(dirname(logPath), { recursive: true });
+  const stream = createWriteStream(logPath, { flags: "a", mode: 0o600 });
+  const closed = finished(stream);
+  return {
+    write(event) {
+      stream.write(serialize(event) + "\n");
+    },
+    async flush() {
+      await new Promise((resolve, reject) => {
+        stream.write("", (error) => (error ? reject(error) : resolve()));
+      });
+    },
+    async close() {
+      stream.end();
+      await closed;
+    },
+  };
+}
+
+function isSecretKey(key) {
+  return SECRET_KEY.test(key) || SECRET_KEY_SUFFIX.test(key);
+}
+
+function serialize(event) {
+  try {
+    return JSON.stringify(redactLogValue(event));
+  } catch {
+    return JSON.stringify({
+      ...redactLogValue({
+        schemaVersion: event?.schemaVersion,
+        runId: event?.runId,
+        entryPath: event?.entryPath,
+        sequence: event?.sequence,
+        timestamp: event?.timestamp,
+        type: event?.type,
+      }),
+      valuesOmitted: true,
+    });
+  }
+}

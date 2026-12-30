@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { loadPlan } from "../development/lib/plan.mjs";
 import { diagnose, reportConversation } from "../development/lib/workflow-diagnostics.mjs";
+import { redactLogValue } from "../development/lib/run-log.mjs";
 
 test("self-hosting plan loads in build order", async () => {
   const result = await loadPlan(fileURLToPath(new URL("../development/plans/self-hosting.md", import.meta.url)));
@@ -58,9 +59,34 @@ test("a blocked launch reports the same failure to stderr and JSONL without prin
     assert.match(failed.text, /"stage":"initialize"/);
     assert.match(failed.text, /Docker/);
     assert.doesNotMatch(run.stdout + run.stderr + log, /PRIVATE_CURSOR|PRIVATE_DISCORD/);
+    const stopped = records.find(event => event.type === "workflow.completed");
+    assert.equal(stopped?.output?.ok, false);
+    assert.equal(stopped?.output?.reason, "verification_isolation_unavailable");
+    assert.equal(records.find(event => event.type === "workflow.input")?.input?.planPath != null, true);
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }
+});
+
+test("development log redaction keeps result fields and drops credential values", () => {
+  const redacted = redactLogValue({
+    ok: false,
+    reason: "candidate_sha_unconfirmed",
+    apiKey: "PRIVATE_CURSOR",
+    settings: { token: "PRIVATE_DISCORD", branch: "experiment/self-hosting" },
+    lockOwnerToken: "PRIVATE_LOCK",
+    note: "Authorization: Bearer PRIVATE_BEARER",
+    usage: { totalTokens: 12 },
+  });
+  assert.deepEqual(redacted, {
+    ok: false,
+    reason: "candidate_sha_unconfirmed",
+    apiKey: "[redacted]",
+    settings: { token: "[redacted]", branch: "experiment/self-hosting" },
+    lockOwnerToken: "[redacted]",
+    note: "Authorization: Bearer [redacted]",
+    usage: { totalTokens: 12 },
+  });
 });
 
 test("IDE links distinguish local threads from cloud agents and reject malformed IDs", t => {

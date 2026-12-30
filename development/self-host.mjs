@@ -1,6 +1,8 @@
+import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { resolve } from "node:path";
 import { buildWorkflow, startWorkflow, CancellationError } from "orcell";
+import { createRedactedLogSink } from "./lib/run-log.mjs";
 
 const xml = fileURLToPath(new URL("./workflow.xml", import.meta.url));
 const planPath = fileURLToPath(new URL("./plans/self-hosting.md", import.meta.url));
@@ -10,12 +12,16 @@ try {
   if (process.argv.length > 3) throw new Error("Expected at most one run ID");
   const artifact = await buildWorkflow(xml, resolve(".workflow"));
   stage = "run";
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const logPath = resolve(".workflow", `${stamp}-${randomUUID()}.jsonl`);
   const handle = startWorkflow(artifact.entryPath, { planPath, runId }, {
     captureConsole: true,
-    includeValues: false,
+    includeValues: true,
+    logPath: false,
+    eventSink: createRedactedLogSink(logPath),
     onLogError(error) { console.error("Log write failed:", error.code ?? error.name); },
   });
-  console.error("Log:", handle.logPath);
+  console.error("Log:", logPath);
   const cancel = signal => handle.abort(signal);
   process.once("SIGINT", cancel);
   process.once("SIGTERM", cancel);
@@ -23,7 +29,7 @@ try {
     const result = await handle.result;
     // A blocked controller is a valid workflow return value, but not a successful run.
     if (result?.ok !== true) process.exitCode = 1;
-    console.error(result?.ok === true ? "Completed" : "Stopped", "— log:", handle.logPath);
+    console.error(result?.ok === true ? "Completed" : "Stopped", "— log:", logPath);
   } finally {
     process.off("SIGINT", cancel);
     process.off("SIGTERM", cancel);
