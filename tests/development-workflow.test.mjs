@@ -1,16 +1,19 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { execFileSync, spawnSync } from "node:child_process";
+import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import * as runFiles from "../development/lib/run-files.mjs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { pathToFileURL, fileURLToPath } from "node:url";
 import { buildWorkflow, runWorkflow as executeWorkflow, validateWorkflow } from "orcell";
 
 const localCodex = join(process.cwd(), "tests/fixtures/workflow-local-codex.mjs");
 const cloudCodex = join(process.cwd(), "tests/fixtures/workflow-codex-cloud.mjs");
 const verifyWork = join(process.cwd(), "tests/fixtures/verify-work.mjs");
 const workflowXml = join(process.cwd(), "development/workflow.xml");
+const orcellCli = fileURLToPath(new URL("../bin/orcell.mjs", import.meta.url));
+const execPreload = fileURLToPath(new URL("./fixtures/workflow-exec-preload.mjs", import.meta.url));
 
 const workflowApi = await import(
   pathToFileURL(join(process.cwd(), "development/lib/workflow-run.mjs")).href
@@ -362,10 +365,7 @@ function settings(repo, extras = {}) {
   };
 }
 
-async function runWorkflow(repo, extras = {}) {
-  process.env.ORCELL_WORKFLOW_REMOTE = repo.remote;
-  const artifactDirectory = await mkdtemp(join(tmpdir(), "orcell-dev-artifact-"));
-  const fixtureXml = join(dirname(workflowXml), `.fixture-${process.pid}-${Date.now()}.xml`);
+async function fixtureXmlSource(repo, extras = {}) {
   const configuration = settings(repo, extras);
   delete configuration.clock;
   const original = await readFile(workflowXml, "utf8");
@@ -397,14 +397,49 @@ async function runWorkflow(repo, extras = {}) {
     }
     xml = xml.slice(0, start) + block + xml.slice(end);
   }
+  return xml;
+}
+
+async function runWorkflow(repo, extras = {}) {
+  process.env.ORCELL_WORKFLOW_REMOTE = repo.remote;
+  const artifactDirectory = await mkdtemp(join(tmpdir(), "orcell-dev-artifact-"));
+  const fixtureXml = join(dirname(workflowXml), `.fixture-${process.pid}-${Date.now()}.xml`);
+  await writeFile(fixtureXml, await fixtureXmlSource(repo, extras), { flag: "wx" });
   try {
-    await writeFile(fixtureXml, xml, { flag: "wx" });
     const artifact = await buildWorkflow(fixtureXml, artifactDirectory);
     return await executeWorkflow(artifact.entryPath, { planPath: repo.planPath, runId: extras.runId ?? "" });
   } finally {
     await rm(fixtureXml, { force: true });
     await rm(artifactDirectory, { recursive: true, force: true });
   }
+}
+
+// Runs the same command an operator uses, inside the fixture repository.
+async function installExecFixture(repo) {
+  const directory = join(repo.root, "development");
+  await mkdir(join(directory, "plans"), { recursive: true });
+  await writeFile(join(repo.root, ".git", "info", "exclude"), "development/\n");
+  for (const name of ["lib", "steps"]) {
+    await symlink(join(dirname(workflowXml), name), join(directory, name));
+  }
+  await writeFile(join(directory, "workflow.xml"), await fixtureXmlSource(repo));
+  await writeFile(join(directory, "plans", "self-hosting.md"), await readFile(repo.planPath));
+}
+
+function execWorkflow(repo, env = {}) {
+  const result = spawnSync(process.execPath, [
+    "--import", execPreload, orcellCli, "exec", "development/workflow.xml", "./development/plans/self-hosting.md",
+  ], {
+    cwd: repo.root,
+    encoding: "utf8",
+    timeout: 120000,
+    env: { ...process.env, ORCELL_WORKFLOW_REMOTE: repo.remote, ...env },
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+  const logPath = result.stderr.match(/^Log: (.+)$/m)?.[1];
+  assert.ok(logPath, result.stderr);
+  return { ...result, logPath, output: JSON.parse(result.stdout) };
 }
 
 async function launchCount(file) {
@@ -436,6 +471,7 @@ test("runs a full phase loop with fixture agents", async () => {
       assert.equal(result.ok, true, result.reason);
       assert.equal(result.status, "completed");
       assert.equal(git(repo.root, ["rev-parse", "HEAD"]), git(repo.remote, ["rev-parse", "main"]));
+      await assertOnlyRunLogAndState(repo, await onlyFixtureRun(repo));
     }, { remote: repo.remote });
   });
 });
@@ -465,6 +501,7 @@ test("repairs a test failure on the original developer session", async () => {
       assert.equal(cloud.sessions[0], cloud.sessions[1]);
       const last = await readFile(join(repo.root, "work.txt"), "utf8");
       assert.equal(last, "pass\n");
+      await assertOnlyRunLogAndState(repo, await onlyFixtureRun(repo));
     }, { remote: repo.remote, failThenFix: true });
   });
 });
@@ -476,6 +513,7 @@ test("repairs a review failure on the original developer session", async () => {
       assert.equal(result.ok, true, result.reason);
       assert.equal(cloud.launches >= 2, true);
       assert.equal(await launchCount(join(fixtureDirectory, "review-launches.log")) >= 2, true);
+      await assertOnlyRunLogAndState(repo, await onlyFixtureRun(repo));
     }, { remote: repo.remote, localMode: "review-fix" });
   });
 });
@@ -553,8 +591,9 @@ test("retries implement after the Cursor environment becomes visible", async () 
       assert.equal(run.state.status, "blocked");
       assert.equal(run.state.pendingAction.actionId, "implement-1");
       assert.equal(run.state.sessionId, null);
-      const firstAudit = await readFile(join(run.directory, "audit", "implement-1", "record.json"), "utf8");
+      const firstAudit = await runFiles.readFile(join(run.directory, "audit", "implement-1", "record.json"), "utf8");
       assert.match(firstAudit, /environment_unconfirmed/);
+      await assert.rejects(readFile(join(run.directory, "audit", "implement-1", "record.json")));
 
       const stillMissing = await runWorkflow(repo, { remote: repo.remote });
       assert.equal(stillMissing.ok, false);
@@ -565,10 +604,10 @@ test("retries implement after the Cursor environment becomes visible", async () 
       const resumed = await runWorkflow(repo, { remote: repo.remote });
       assert.equal(resumed.ok, true, resumed.reason);
       assert.equal(cloud.launches, 1);
-      await assert.rejects(readFile(join(run.directory, "audit", "planner-2", "record.json")));
-      const kept = await readFile(join(run.directory, "audit", "implement-1", "record.json"), "utf8");
+      await assert.rejects(runFiles.readFile(join(run.directory, "audit", "planner-2", "record.json")));
+      const kept = await runFiles.readFile(join(run.directory, "audit", "implement-1", "record.json"), "utf8");
       assert.equal(kept, firstAudit);
-      const retryAudit = JSON.parse(await readFile(join(run.directory, "audit", "implement-2", "record.json"), "utf8"));
+      const retryAudit = JSON.parse(await runFiles.readFile(join(run.directory, "audit", "implement-2", "record.json"), "utf8"));
       assert.equal(retryAudit.failure, null);
     }, { remote: repo.remote });
   });
@@ -582,7 +621,7 @@ test("resumes an unconfirmed environment failure after the recovery fix is commi
       assert.equal(failed.ok, false);
       assert.equal(failed.reason, "environment_unconfirmed");
       const run = await onlyFixtureRun(repo);
-      const firstAudit = await readFile(join(run.directory, "audit", "implement-1", "record.json"), "utf8");
+      const firstAudit = await runFiles.readFile(join(run.directory, "audit", "implement-1", "record.json"), "utf8");
       const originalHead = git(repo.root, ["rev-parse", "HEAD"]);
 
       await writeFile(join(repo.root, "recovery-fix.txt"), "recovery fix\n");
@@ -605,15 +644,126 @@ test("resumes an unconfirmed environment failure after the recovery fix is commi
       const resumed = await runWorkflow(repo, { remote: repo.remote });
       assert.equal(resumed.ok, true, resumed.reason);
       assert.equal(cloud.launches, 1);
-      await assert.rejects(readFile(join(run.directory, "audit", "planner-2", "record.json")));
-      const kept = await readFile(join(run.directory, "audit", "implement-1", "record.json"), "utf8");
+      await assert.rejects(runFiles.readFile(join(run.directory, "audit", "planner-2", "record.json")));
+      const kept = await runFiles.readFile(join(run.directory, "audit", "implement-1", "record.json"), "utf8");
       assert.equal(kept, firstAudit);
-      const retryAudit = JSON.parse(await readFile(join(run.directory, "audit", "implement-2", "record.json"), "utf8"));
+      const retryAudit = JSON.parse(await runFiles.readFile(join(run.directory, "audit", "implement-2", "record.json"), "utf8"));
       assert.equal(retryAudit.failure, null);
       assert.equal(git(repo.root, ["merge-base", "--is-ancestor", movedHead, "HEAD"]), "");
     }, { remote: repo.remote });
   });
 });
+
+test("orcell exec leaves one JSONL and state.json after a full run", async () => {
+  await withRepo(async (repo) => {
+    await withFixtures(async () => {
+      await installExecFixture(repo);
+      const completed = execWorkflow(repo, { ORCELL_WORKFLOW_LEAK: "1" });
+      assert.equal(completed.output.status, "completed", completed.stderr);
+      const run = await onlyFixtureRun(repo);
+      const { logPath, records, text } = await assertOnlyRunLogAndState(repo, run);
+      assert.equal(await realpath(logPath), await realpath(completed.logPath));
+
+      const stored = new Map(records.filter((entry) => entry.runFile).map((entry) => [entry.runFile, entry]));
+      assert.match(stored.get("audit/planner-1/prompt.txt").text, /Role: planner/);
+      assert.equal(typeof stored.get("audit/planner-1/schema.json").content, "object");
+      assert.match(stored.get("audit/planner-1/stdout.log").text, /thread.started/);
+      assert.equal(typeof stored.get("audit/planner-1/stderr.log").text, "string");
+      assert.equal(stored.get("environment-planner-1.json").content.runId, run.runId);
+      assert.equal(stored.get("audit/planner-1/record.json").content.complete, true);
+      for (const name of ["planner-result.json", "implement-implement-1.json", "outcome-verify-1.json",
+        "outcome-git_commit-1.json", "intent-git_push-1.json", `accept-${run.runId}.json`]) {
+        assert.ok(stored.has(name), name);
+      }
+      assert.ok(records.some((entry) => entry.type === "development.stage" && entry.stage === "initialize" && entry.status === "started"));
+      assert.doesNotMatch(text, /fixture-cursor-key|fixture-discord-token/);
+      assert.match(text, /\[redacted\]/);
+
+      const status = spawnSync(process.execPath, [orcellCli, "status", logPath], {
+        cwd: repo.root, encoding: "utf8", timeout: 10000,
+      });
+      assert.equal(status.status, 0, status.stderr);
+      assert.equal(JSON.parse(status.stdout).status, "completed");
+    }, { remote: repo.remote });
+  });
+});
+
+test("orcell exec reports a usage limit and resumes from the earlier JSONL", async () => {
+  await withRepo(async (repo) => {
+    await withFixtures(async () => {
+      await installExecFixture(repo);
+      const failed = execWorkflow(repo, { ORCELL_WORKFLOW_LOCAL_MODE: "quota-message" });
+      assert.equal(failed.output.ok, false);
+      assert.equal(failed.output.reason, "long_wait");
+      const printed = failed.stderr.split("\n")
+        .filter((line) => line.startsWith("[orcell-development] "))
+        .map((line) => JSON.parse(line.slice("[orcell-development] ".length)));
+      const run = await onlyFixtureRun(repo);
+      const { records } = await assertOnlyRunLogAndState(repo, run);
+      for (const events of [printed, records.filter((entry) => entry.type === "development.stage")]) {
+        const stopped = events.find((entry) => entry.stage === "planner" && entry.status === "stopped");
+        assert.equal(stopped.reason, "quota_exhausted");
+        assert.match(stopped.message, /You’ve hit your usage limit/);
+        assert.equal(Date.parse(stopped.retryAt) > Date.now(), true);
+      }
+      const audit = records.findLast((entry) => entry.runFile === "audit/planner-1/record.json");
+      assert.equal(audit.content.failure.kind, "quota_exhausted");
+
+      const resumed = execWorkflow(repo, { ORCELL_WORKFLOW_CLOCK_OFFSET_MS: String(3 * 60 * 60 * 1000) });
+      assert.equal(resumed.output.status, "completed", resumed.stderr);
+      assert.notEqual(resumed.logPath, failed.logPath);
+      const after = await onlyFixtureRun(repo);
+      assert.equal(after.runId, run.runId);
+      assert.deepEqual(await readdir(after.directory), ["state.json"]);
+      const later = await readRunLog(resumed.logPath);
+      assert.ok(later.some((entry) => entry.runFile === "audit/planner-2/record.json" && entry.runId === run.runId));
+    }, { remote: repo.remote });
+  });
+});
+
+test("a run saved as separate files by an older version still resumes", async () => {
+  await withRepo(async (repo) => {
+    await withFixtures(async ({ cloud }) => {
+      cloud.environmentVisible = false;
+      const failed = await runWorkflow(repo, { remote: repo.remote });
+      assert.equal(failed.reason, "environment_unconfirmed");
+      const run = await onlyFixtureRun(repo);
+      const { logPath, records } = await assertOnlyRunLogAndState(repo, run);
+      const names = [...new Set(records.filter((entry) => entry.runFile).map((entry) => entry.runFile))];
+      const saved = await Promise.all(names.map(async (name) =>
+        [join(run.directory, name), await runFiles.readFile(join(run.directory, name), "utf8")]));
+      for (const [path, text] of saved) {
+        await mkdir(dirname(path), { recursive: true });
+        await writeFile(path, text);
+      }
+      await rm(logPath);
+      cloud.environmentVisible = true;
+      const resumed = await runWorkflow(repo, { remote: repo.remote });
+      assert.equal(resumed.ok, true, resumed.reason);
+      await assert.rejects(readFile(join(run.directory, "audit", "implement-2", "record.json")));
+    }, { remote: repo.remote });
+  });
+});
+
+async function readRunLog(path) {
+  return (await readFile(path, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+}
+
+async function assertOnlyRunLogAndState(repo, run) {
+  const root = join(repo.root, ".workflow");
+  const entries = await readdir(root, { recursive: true, withFileTypes: true });
+  const files = entries
+    .filter((entry) => !entry.isDirectory())
+    .map((entry) => join(entry.parentPath, entry.name).slice(root.length + 1))
+    // `orcell exec` keeps its compiled workflow in an artifact directory.
+    .filter((name) => !name.startsWith("artifact-"))
+    .sort();
+  const logs = files.filter((name) => /^[^/]+\.jsonl$/.test(name));
+  assert.equal(logs.length, 1, files.join(", "));
+  assert.deepEqual(files, [logs[0], `development/fixture-plan/${run.runId}/state.json`].sort());
+  const logPath = join(root, logs[0]);
+  return { logPath, records: await readRunLog(logPath), text: await readFile(logPath, "utf8") };
+}
 
 async function onlyFixtureRun(repo) {
   const planDir = join(repo.stateRoot, "fixture-plan");
@@ -687,6 +837,7 @@ test("accepts a Discord human answer from the configured user", async () => {
       assert.equal(result.ok, true, result.reason);
       const models = await readFile(join(fixtureDirectory, "local-models.log"), "utf8");
       assert.deepEqual(models.trim().split("\n"), ["fixture-planner", "fixture-planner", "default"]);
+      await assertOnlyRunLogAndState(repo, await onlyFixtureRun(repo));
     }, {
       remote: repo.remote,
       localMode: "decision",

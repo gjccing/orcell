@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
+import { readFile, storedContents, writeFile } from "./run-files.mjs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runProcess, throwIfAborted } from "./process.mjs";
@@ -117,7 +118,7 @@ async function synchronizeHeld(request, loaded, inspection, signal) {
     return { ok: false, reason: "git_identity_conflict", state: loaded.state };
   }
   const evidence = await resolveSafeRunFile(request.state, `${actionId}.json`);
-  const contents = JSON.stringify({ actionId, phase: loaded.state.currentPhase, sha: fetchedSha, branch: request.candidateBranch });
+  const contents = storedContents(evidence.path, JSON.stringify({ actionId, phase: loaded.state.currentPhase, sha: fetchedSha, branch: request.candidateBranch }));
   await writeFile(evidence.path, contents, { flag: "wx", mode: 0o600 });
   const outcome = await saveOutcome({
     ...request.state,

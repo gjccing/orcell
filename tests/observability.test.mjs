@@ -265,6 +265,12 @@ test("projects live and replayed nodes including unexecuted nodes, bounded histo
   assert.equal((await replayRunEvents(logPath)).status, "unknown");
   await writeFile(logPath, [events[0], events[2]].map(JSON.stringify).join("\n"));
   await assert.rejects(replayRunEvents(logPath), /sequence/);
+  await writeFile(logPath, [
+    JSON.stringify(events[0]),
+    JSON.stringify({ type: "development.stage", stage: "planner", reason: "quota_exhausted" }),
+    ...events.slice(1).map((event) => JSON.stringify(event)),
+  ].join("\n") + "\n");
+  assert.equal((await replayRunEvents(logPath)).status, "completed");
 });
 
 test("awaits isolated subscribers and reports sink failures without replacing success", async (t) => {

@@ -1,4 +1,4 @@
-import { writeFile } from "node:fs/promises";
+import { writeFile } from "../lib/run-files.mjs";
 import { join } from "node:path";
 import { getSignal } from "orcell/runtime";
 import {

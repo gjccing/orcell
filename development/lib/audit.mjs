@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { lstat, mkdir, open, readFile, realpath, rename } from "node:fs/promises";
+import { lstat, mkdir, open, readFile, realpath, rename, storedContents } from "./run-files.mjs";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 
 const HASH_PATTERN = /^[0-9a-f]{64}$/;
@@ -406,7 +406,7 @@ async function writeRecord(session, extras) {
       session.truncated !== true &&
       session.writeFailed !== true,
   };
-  const serialized = `${JSON.stringify(record, null, 2)}\n`;
+  const serialized = storedContents(session.recordPath, `${JSON.stringify(record, null, 2)}\n`);
   await atomicWrite(session.recordPath, serialized);
   return {
     ok: true,

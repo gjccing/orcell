@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { open, readFile, realpath } from "node:fs/promises";
+import { open, readFile, realpath, storedContents } from "./run-files.mjs";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { verifyAuditReference } from "./audit.mjs";
@@ -816,7 +816,8 @@ async function persistInvocationPrompt(request) {
   }
 }
 
-async function writeExclusiveOrMatch(path, contents) {
+async function writeExclusiveOrMatch(path, raw) {
+  const contents = storedContents(path, raw);
   try {
     const handle = await open(path, "wx", 0o600);
     try {

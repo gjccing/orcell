@@ -88,6 +88,13 @@ export type RunMonitor = {
   autoPath: boolean;
 };
 
+// Lets development steps append to the log of the run that hosts them.
+const ACTIVE_LOGS = Symbol.for("orcell.activeRunLogs");
+function activeRunLogs(): Set<string> {
+  const host = globalThis as { [ACTIVE_LOGS]?: Set<string> };
+  return (host[ACTIVE_LOGS] ??= new Set());
+}
+
 export function createTrace(entryPath: string, options: ObservationOptions, monitor?: RunMonitor) {
   const { onEvent, logPath, includeValues, onLogError, eventSink } = options;
   if (!monitor && !onEvent && !eventSink && logPath === undefined) return undefined;
@@ -118,6 +125,7 @@ export function createTrace(entryPath: string, options: ObservationOptions, moni
     try {
       if (monitor?.autoPath) mkdirSync(dirname(logPath), { recursive: true });
       stream = createWriteStream(logPath, { flags: "a", mode: 0o600 });
+      if (monitor?.autoPath) activeRunLogs().add(logPath);
       flushed = finished(stream).catch(report);
     } catch (error) {
       report(error);
@@ -293,6 +301,7 @@ export function createTrace(entryPath: string, options: ObservationOptions, moni
       };
     },
     finish(outcome: Exclude<TaskOutcome, { status: "cancelled" }>) {
+      if (logPath !== undefined && monitor?.autoPath) activeRunLogs().delete(logPath);
       recording?.close();
       const status = root?.getStatus() === "cancelled" ? "cancelled" : outcome.status;
       emit({ type: `workflow.${status}`, durationMs: performance.now() - start },

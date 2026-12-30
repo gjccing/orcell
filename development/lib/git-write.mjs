@@ -1,4 +1,4 @@
-import { mkdir, open } from "node:fs/promises";
+import { mkdir, open } from "./run-files.mjs";
 import { dirname } from "node:path";
 import {
   authorizeGitWrite,

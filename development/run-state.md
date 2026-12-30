@@ -18,6 +18,8 @@ Each run then lives at:
 
 `.workflow/` is ignored by Git. Different plan IDs and run IDs use different directories. The caller may supply `stateRoot`, which is canonicalized. Under that root, the plan directory, run directory and `state.json` must not escape through a symlink or alias another run. A dangling symlink is not treated as a missing ordinary record.
 
+Under the default root, `state.json` is the only file in the run directory. Prompts, schemas, agent output, audit records, environment checks, verification output, decisions and other evidence are `development.*` records in the `.workflow/*.jsonl` log that `orcell exec` prints, with credentials redacted. A `logRef` in `state.json` names the `runFile` field of such a record. Each restart opens a new log and reads earlier records from the previous ones, so keep every log of an unfinished run. Files written by older runs are still read. A custom `stateRoot` outside `.workflow/development/` keeps separate files.
+
 ## Authoritative checkpoint
 
 `state.json` is the single authoritative record. It stores the current run fields and the history events together. One atomic write commits both. A failed write leaves the previous record unchanged. Atomic write is not cross-process lock protection.

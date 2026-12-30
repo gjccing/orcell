@@ -12,7 +12,7 @@ import {
   symlink,
   unlink,
   writeFile,
-} from "node:fs/promises";
+} from "./fixtures/run-files.mjs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";

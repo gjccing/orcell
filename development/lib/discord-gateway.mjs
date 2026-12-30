@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { mkdir, open, readFile, rename, unlink } from "node:fs/promises";
+import { mkdir, open, readFile, rename, unlink } from "./run-files.mjs";
 import { dirname } from "node:path";
 
 const DISCORD_API = "https://discord.com/api/v10";

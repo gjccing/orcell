@@ -1,6 +1,6 @@
 import { reportConversation } from "./workflow-diagnostics.mjs";
 import { randomBytes } from "node:crypto";
-import { mkdir, open, readFile, rename, unlink } from "node:fs/promises";
+import { mkdir, open, readFile, rename, unlink, storedContents } from "./run-files.mjs";
 import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { getSignal } from "orcell/runtime";
@@ -1565,7 +1565,8 @@ async function readJsonRecord(path) {
   }
 }
 
-async function writeExclusiveOrMatch(path, contents) {
+async function writeExclusiveOrMatch(path, raw) {
+  const contents = storedContents(path, raw);
   try {
     const handle = await open(path, "wx", 0o600);
     try {

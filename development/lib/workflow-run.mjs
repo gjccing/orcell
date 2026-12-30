@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
-import { readdir, readFile } from "node:fs/promises";
+import { readdir } from "node:fs/promises";
+import { readFile, writeFile } from "./run-files.mjs";
 import { isAbsolute, join, resolve } from "node:path";
 import { getSignal } from "orcell/runtime";
 import askHuman from "../steps/ask-human.mjs";
@@ -27,7 +28,7 @@ import {
   updateRun,
 } from "./run-state.mjs";
 import { ORCELL_DEVELOPMENT_CHECKS } from "./verify.mjs";
-import { writeDevelopmentLog } from "./run-log.mjs";
+import { attachDevelopmentRunLog, writeDevelopmentLog } from "./run-log.mjs";
 import { acquireWorkspaceLock } from "./workspace-lock.mjs";
 
 const FIVE_HOURS_MS = 5 * 60 * 60 * 1000;
@@ -94,6 +95,7 @@ export async function initializeWorkflow(input, signal) {
   } else if (!loaded.ok) {
     return loaded;
   }
+  attachDevelopmentRunLog(cwd, runId);
   if (loaded.state.planHash !== plan.hash) {
     return { ok: false, reason: "plan_changed", state: loaded.state };
   }
@@ -180,6 +182,7 @@ export async function reloadWorkflowContext(handle, signal) {
     runId: handle.runId, planHash: plan.hash,
   });
   if (!loaded.ok) return loaded;
+  attachDevelopmentRunLog(handle.cwd, handle.runId);
   const inspection = await inspectGit({
     cwd: handle.cwd, remote: handle.settings.remote, remoteBranch: handle.settings.branch,
   }, signal);
@@ -688,7 +691,6 @@ async function persistPendingDecision(statePath, decision) {
     if (!(error && typeof error === "object" && error.code === "ENOENT")) {
       throw error;
     }
-    const { writeFile } = await import("node:fs/promises");
     const now = new Date().toISOString();
     await writeFile(
       statePath,

@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdir, open } from "node:fs/promises";
+import { mkdir, open } from "./run-files.mjs";
 import { join } from "node:path";
 import { fingerprintWorkspace, inspectGit } from "./git-workspace.mjs";
 import {

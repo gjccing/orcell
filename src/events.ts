@@ -298,6 +298,9 @@ export async function replayRunEvents(
       if (trailing) return;
       throw new Error(`Invalid JSON at line ${line}`, { cause: error });
     }
+    if (event && typeof event.type === "string" && event.type.startsWith("development.")) {
+      return;
+    }
     if (!event || typeof event.runId !== "string" || typeof event.type !== "string") {
       throw new Error(`Invalid event at line ${line}`);
     }

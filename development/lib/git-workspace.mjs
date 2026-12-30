@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { lstat, readFile, realpath } from "node:fs/promises";
+import * as runFiles from "./run-files.mjs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { runProcess, throwIfAborted } from "./process.mjs";
 
@@ -525,16 +526,16 @@ export async function readGitEvidence(path) {
     return { ok: false, reason: "missing_intent_evidence" };
   }
   try {
-    const stats = await lstat(path);
+    const stats = await runFiles.lstat(path);
     if (!stats.isFile() || stats.isSymbolicLink()) {
       return { ok: false, reason: "unsafe_evidence_path" };
     }
-    const real = await realpath(path);
-    const parentReal = await realpath(dirname(path));
+    const real = await runFiles.realpath(path);
+    const parentReal = await runFiles.realpath(dirname(path));
     if (real !== join(parentReal, basename(path))) {
       return { ok: false, reason: "unsafe_evidence_path" };
     }
-    const value = JSON.parse(await readFile(path, "utf8"));
+    const value = JSON.parse(await runFiles.readFile(path, "utf8"));
     const checked = verifySealedEvidence(value);
     if (!checked.ok) {
       return checked;

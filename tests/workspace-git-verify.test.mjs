@@ -13,6 +13,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { rm as removeRunFile } from "./fixtures/run-files.mjs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -1452,7 +1453,7 @@ test("does not recover a commit as success when verification evidence is missing
       }
 
       const loaded = await stateApi.loadRun(state);
-      await rm(loaded.state.testEvidence.logRef);
+      await removeRunFile(loaded.state.testEvidence.logRef);
       const reconciled = await writeApi.reconcilePendingGitWrite(
         writeRequest(repo, lock, { state }),
         signal,

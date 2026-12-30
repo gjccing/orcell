@@ -1,6 +1,6 @@
 import { reportConversation } from "./workflow-diagnostics.mjs";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdir, open, readFile, rename, unlink } from "node:fs/promises";
+import { mkdir, open, readFile, rename, storedContents, unlink } from "./run-files.mjs";
 import { dirname, isAbsolute, join } from "node:path";
 import { getSignal } from "orcell/runtime";
 import cursorAdapter from "../steps/cursor.mjs";
@@ -2091,7 +2091,7 @@ async function persistOperationEvidence(request, actionId, evidence, suffix = "i
 async function persistNamedEvidence(state, fileName, evidence) {
   try {
     const file = await resolveSafeRunFile(state, fileName);
-    const body = `${JSON.stringify(evidence, null, 2)}\n`;
+    const body = storedContents(file.path, `${JSON.stringify(evidence, null, 2)}\n`);
     await writeAtomic(file.path, body);
     return {
       ok: true,

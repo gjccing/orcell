@@ -1,5 +1,6 @@
 import { isCursorCloudAgentId, isCursorSessionId as isUuid } from "./request.mjs";
 import { boundProviderMessage } from "./provider-failure.mjs";
+import { describeRunFile } from "./run-files.mjs";
 import { redactLogValue, writeDevelopmentLog } from "./run-log.mjs";
 
 // Keep diagnostic fields bounded. Provider output, prompts, settings and credentials
@@ -66,7 +67,7 @@ function emit(stage, status, input, result, error, elapsedMs) {
       providerFailure: code(result?.failure?.kind), verdict: code(result?.verdict),
       retryAt: result?.resumeAt ?? result?.failure?.retryAt ?? undefined,
       diagnostics: check ? checkDiagnostics(result?.summary?.excerpt) : undefined,
-      exitCode: check?.exitCode, stderrRef: check?.stderrRef, stdoutRef: check?.stdoutRef,
+      exitCode: check?.exitCode, stderrRef: describeRunFile(check?.stderrRef), stdoutRef: describeRunFile(check?.stdoutRef),
       errorType: code(error?.name), location: frame?.match(/[\w.-]+\.m?js:\d+:\d+/)?.[0],
     };
     console.error("[orcell-development] " + JSON.stringify(record));

@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { mkdir, open, readFile, rename, unlink } from "node:fs/promises";
+import { mkdir, open, readFile, rename, unlink } from "../lib/run-files.mjs";
 import { dirname, isAbsolute } from "node:path";
 import { createInterface } from "node:readline";
 import { getSignal } from "orcell/runtime";

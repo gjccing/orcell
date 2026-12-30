@@ -26,7 +26,17 @@ const modelFlag = process.argv.indexOf("-m");
 appendFileSync(join(fixtureDirectory, "local-models.log"),
   (modelFlag === -1 ? "default" : process.argv[modelFlag + 1]) + "\n");
 const launches = launchCount(fixtureDirectory);
-if (stdin.includes("Role: planner")) {
+if (mode === "quota-message") {
+  const retry = new Date(Date.now() + 2 * 60 * 60 * 1000);
+  const hour = retry.getHours() % 12 || 12;
+  const clock = `${hour}:${String(retry.getMinutes()).padStart(2, "0")} ${retry.getHours() < 12 ? "AM" : "PM"}`;
+  const message = `You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at ${clock}.`;
+  writeEvent({ type: "thread.started", thread_id: "codex-fixture-session" });
+  writeEvent({ type: "turn.started" });
+  writeEvent({ type: "error", message });
+  writeEvent({ type: "turn.failed", error: { message } });
+  process.exit(1);
+} else if (stdin.includes("Role: planner")) {
   if (mode === "decision" && launches === 1) {
     writeJsonl({
       role: "planner",
@@ -46,7 +56,9 @@ if (stdin.includes("Role: planner")) {
       role: "planner",
       phase: readField(stdin, "Phase"),
       status: "ready",
-      prompt: "Implement the assigned phase.",
+      prompt: process.env.ORCELL_WORKFLOW_LEAK
+        ? `Implement the assigned phase. Leaked ${process.env.CURSOR_API_KEY} and ${process.env.DISCORD_BOT_TOKEN}.`
+        : "Implement the assigned phase.",
       decision: null,
     });
   }
