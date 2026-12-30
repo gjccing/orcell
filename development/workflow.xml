@@ -15,7 +15,7 @@
             plannerProvider: "codex",
             plannerModel: undefined,
             developerProvider: "cursor",
-            developerModel: undefined,
+            developerModel: undefined, // Use the Cursor environment default model.
             reviewerProvider: "codex",
             reviewerModel: undefined,
             fallbackProvider: "codex",
@@ -26,9 +26,9 @@
             maxAttempts: 3,
             shortWaitMs: 5 * 60 * 60 * 1000,
             remote: "origin",
-            branch: "main",
+            branch: "experiment/self-hosting",
             cursorEnvironmentName: "Orcell",
-            codexEnvironmentId: "",
+            codexEnvironmentId: process.env.ORCELL_CODEX_ENVIRONMENT_ID ?? "",
             human: "discord",
             notifyDiscord: true,
             fixture: false
