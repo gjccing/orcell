@@ -6,8 +6,10 @@ import {
   mkdir,
   mkdtemp,
   readFile,
+  realpath,
   rename,
   rm,
+  symlink,
   unlink,
   writeFile,
 } from "node:fs/promises";
@@ -1029,6 +1031,70 @@ test("persists audit prompt before launch and verifies audit references", async 
     });
     assert.equal(badId.reason, "audit_identity_mismatch");
   });
+});
+
+test("accepts an audit path through a symlinked temp root and rejects an escaped path", async () => {
+  const realRoot = await mkdtemp(join(tmpdir(), "orcell-audit-real-"));
+  const aliasParent = await mkdtemp(join(tmpdir(), "orcell-audit-alias-"));
+  const aliasRoot = join(aliasParent, "audit-root");
+  const outside = await mkdtemp(join(tmpdir(), "orcell-audit-outside-"));
+  try {
+    await symlink(realRoot, aliasRoot);
+    const complete = await writeCompleteAudit(aliasRoot, {
+      invocationId: "symlink-root",
+      provider: "cursor",
+      workspace: process.cwd(),
+      sessionId: null,
+    });
+    const verified = await auditApi.verifyAuditReference({
+      path: complete.path,
+      hash: complete.hash,
+      invocationId: "symlink-root",
+      directory: aliasRoot,
+    });
+    assert.equal(verified.ok, true, verified.reason);
+    assert.equal(verified.path, await realpath(complete.path));
+
+    const escaped = await writeCompleteAudit(outside, {
+      invocationId: "symlink-escape",
+      provider: "cursor",
+      workspace: process.cwd(),
+      sessionId: null,
+    });
+    const rejected = await auditApi.verifyAuditReference({
+      path: escaped.path,
+      hash: escaped.hash,
+      invocationId: "symlink-escape",
+      directory: aliasRoot,
+    });
+    assert.equal(rejected.ok, false);
+    assert.equal(rejected.reason, "invalid_audit_ref");
+
+    await symlink(outside, join(realRoot, "escape-dir"));
+    const escapedThroughRoot = await auditApi.verifyAuditReference({
+      path: join(aliasRoot, "escape-dir", "symlink-escape", "record.json"),
+      hash: escaped.hash,
+      invocationId: "symlink-escape",
+      directory: aliasRoot,
+    });
+    assert.equal(escapedThroughRoot.ok, false);
+    assert.equal(escapedThroughRoot.reason, "invalid_audit_ref");
+
+    const linkPath = join(aliasRoot, "symlink-root", "alias-record.json");
+    await symlink(complete.path, linkPath);
+    const linked = await auditApi.verifyAuditReference({
+      path: linkPath,
+      hash: complete.hash,
+      invocationId: "symlink-root",
+      directory: aliasRoot,
+    });
+    assert.equal(linked.ok, false);
+    assert.equal(linked.reason, "invalid_audit_ref");
+  } finally {
+    await rm(aliasParent, { recursive: true, force: true });
+    await rm(realRoot, { recursive: true, force: true });
+    await rm(outside, { recursive: true, force: true });
+  }
 });
 
 test("rejects illegal recovery waits and rechecks restart identity", async () => {

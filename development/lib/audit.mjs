@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { lstat, mkdir, open, readFile, realpath, rename } from "node:fs/promises";
-import { dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 
 const HASH_PATTERN = /^[0-9a-f]{64}$/;
 
@@ -155,11 +155,25 @@ export async function verifyAuditReference(request) {
     }
     return { ok: false, reason: "audit_unreadable" };
   }
-  if (real !== resolve(path)) {
+  try {
+    const inspected = await lstat(path);
+    if (inspected.isSymbolicLink()) {
+      return { ok: false, reason: "invalid_audit_ref" };
+    }
+    const parentReal = await realpath(dirname(path));
+    if (real !== join(parentReal, basename(path))) {
+      return { ok: false, reason: "invalid_audit_ref" };
+    }
+  } catch {
     return { ok: false, reason: "invalid_audit_ref" };
   }
   if (typeof request.directory === "string") {
-    const root = resolve(request.directory);
+    let root;
+    try {
+      root = await realpath(request.directory);
+    } catch {
+      return { ok: false, reason: "invalid_audit_ref" };
+    }
     if (real !== root && !real.startsWith(`${root}${sep}`)) {
       return { ok: false, reason: "invalid_audit_ref" };
     }
@@ -432,8 +446,9 @@ async function prepareAuditDirectory(directory) {
 async function assertInside(root, target) {
   const inspected = await lstat(target);
   if (inspected.isSymbolicLink()) {
+    const realRoot = await realpath(root);
     const real = await realpath(target);
-    if (real !== root && !real.startsWith(`${root}${sep}`)) {
+    if (real !== realRoot && !real.startsWith(`${realRoot}${sep}`)) {
       throw new Error("Audit directory escaped the requested path");
     }
   }

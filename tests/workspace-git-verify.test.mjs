@@ -5,6 +5,7 @@ import {
   mkdir,
   mkdtemp,
   readFile,
+  realpath,
   rename,
   rm,
   stat,
@@ -782,6 +783,38 @@ test("stages rename, delete and special filenames with literal paths", async () 
       assert.equal(staged.inspection.staged.includes("gone.txt"), true);
     });
   });
+});
+
+test("reads git evidence through a symlinked temp root and rejects an escaped path", async () => {
+  const realRoot = await mkdtemp(join(tmpdir(), "orcell-evidence-real-"));
+  const aliasParent = await mkdtemp(join(tmpdir(), "orcell-evidence-alias-"));
+  const aliasRoot = join(aliasParent, "evidence-root");
+  const outside = await mkdtemp(join(tmpdir(), "orcell-evidence-outside-"));
+  try {
+    await symlink(realRoot, aliasRoot);
+    const evidence = gitApi.sealGitEvidence({
+      kind: "verification",
+      passed: true,
+    });
+    const aliasPath = join(aliasRoot, "evidence.json");
+    await writeFile(join(realRoot, "evidence.json"), `${JSON.stringify(evidence, null, 2)}\n`);
+    const loaded = await gitApi.readGitEvidence(aliasPath);
+    assert.equal(loaded.ok, true, loaded.reason);
+    assert.equal(loaded.path, await realpath(aliasPath));
+    assert.equal(loaded.evidence.hash, evidence.hash);
+
+    const outsidePath = join(outside, "evidence.json");
+    await writeFile(outsidePath, `${JSON.stringify(evidence, null, 2)}\n`);
+    const escapedLink = join(aliasRoot, "escaped.json");
+    await symlink(outsidePath, escapedLink);
+    const escaped = await gitApi.readGitEvidence(escapedLink);
+    assert.equal(escaped.ok, false);
+    assert.equal(escaped.reason, "unsafe_evidence_path");
+  } finally {
+    await rm(aliasParent, { recursive: true, force: true });
+    await rm(realRoot, { recursive: true, force: true });
+    await rm(outside, { recursive: true, force: true });
+  }
 });
 
 test("commits, pushes and reconciles an interrupted write", async () => {

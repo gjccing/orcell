@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { lstat, readFile, realpath } from "node:fs/promises";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { runProcess, throwIfAborted } from "./process.mjs";
 
 const EVIDENCE_SCHEMA_VERSION = 1;
@@ -530,7 +530,8 @@ export async function readGitEvidence(path) {
       return { ok: false, reason: "unsafe_evidence_path" };
     }
     const real = await realpath(path);
-    if (real !== resolve(path)) {
+    const parentReal = await realpath(dirname(path));
+    if (real !== join(parentReal, basename(path))) {
       return { ok: false, reason: "unsafe_evidence_path" };
     }
     const value = JSON.parse(await readFile(path, "utf8"));
