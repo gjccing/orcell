@@ -1,0 +1,17 @@
+<workflow>
+  <input name="xml"/>
+  <input name="sourcePath"/>
+
+  <step id="parse" src="./parse.mjs">
+    <input name="xml">input.xml</input>
+  </step>
+  <step id="validate" src="./validate.mjs">
+    <input name="parsed">nodes.parse</input>
+  </step>
+  <step id="transform" src="./transform.mjs">
+    <input name="validated">nodes.validate</input>
+    <input name="sourcePath">input.sourcePath</input>
+  </step>
+
+  <output>nodes.transform</output>
+</workflow>

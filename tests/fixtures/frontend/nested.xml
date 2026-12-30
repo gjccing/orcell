@@ -1,0 +1,10 @@
+<workflow>
+  <comment text="parked" disabled="true"><step id="hidden" src="./missing.mjs"/></comment>
+  <scope id="outer">
+    <scope>
+      <step>throw <![CDATA[new Error(]]><!-- join -->"never execute"); export default () => 1</step>
+      <step src="./unavailable.mjs"/>
+      <output>1</output>
+    </scope>
+  </scope>
+</workflow>

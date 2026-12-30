@@ -51,7 +51,7 @@ export function transformWorkflow(
   };
 }
 
-function transformWorkflowNode(
+export function transformWorkflowNode(
   element: XmlElement,
   sourcePath: string,
 ): WorkflowNode {
