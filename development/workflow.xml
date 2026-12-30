@@ -1,6 +1,6 @@
 <workflow>
   <description>
-    Development Workflow Integration. The plan path is the main input.
+    Run each phase in order, then ask for final acceptance.
     Running the same command again resumes an unfinished run.
   </description>
 
@@ -46,164 +46,313 @@
     </step>
   </comment>
 
-  <comment text="The XML owns the sequence. Each stage reloads its checkpoint. A single lease protects the run until it stops.">
-    <step id="dispatch">
-      <input name="initialized"><![CDATA[nodes.initialize]]></input>
+  <step id="withWorkspaceLock">
+    <input name="initialized"><![CDATA[nodes.initialize]]></input>
+    <![CDATA[
+      import { getSignal, invoke, unschedule, wait } from "orcell/runtime";
+      import { openWorkflowLease, workflowHandle } from "./lib/workflow-run.mjs";
+
+      export default async function ({ initialized }) {
+        unschedule("runPlan");
+        if (!initialized.ok) return initialized;
+        const { context } = initialized;
+        if (context.completed) return { ok: true, status: "completed", reused: true, context };
+
+        const handle = workflowHandle(context);
+        const lease = await openWorkflowLease(handle, getSignal());
+        if (!lease.ok) return lease;
+        try {
+          handle.lockOwnerToken = lease.lock.ownerToken;
+          return await wait(invoke("runPlan", { handle }));
+        } finally {
+          const released = await lease.release();
+          if (!released.ok) throw new Error("Workspace lease could not be released: " + released.reason);
+        }
+      }
+    ]]>
+  </step>
+
+  <scope id="runPlan">
+    <description>Skip published phases. Ask for acceptance only after every phase succeeds.</description>
+    <input name="handle"/>
+
+    <step id="runPhases">
+      <input name="handle"><![CDATA[input.handle]]></input>
       <![CDATA[
         import { getSignal, invoke, unschedule, wait } from "orcell/runtime";
-        import { isPhaseComplete, openWorkflowLease, reloadWorkflowContext, workflowHandle } from "./lib/workflow-run.mjs";
+        import { isPhaseComplete, reloadWorkflowContext } from "./lib/workflow-run.mjs";
 
-        export default async function ({ initialized }) {
-          for (const id of ["planner", "human", "developer", "sync", "verify", "commit", "review", "publish", "fix", "notify", "acceptance"]) {
-            unschedule(id);
+        export default async function ({ handle }) {
+          for (const id of ["phase", "acceptance", "notifyOnStop"]) unschedule(id);
+          const loaded = await reloadWorkflowContext(handle, getSignal());
+          if (!loaded.ok) return loaded;
+
+          const stop = failure => wait(invoke("notifyOnStop", { handle, failure }));
+          const phases = loaded.context.plan.plan.phases;
+          let state = loaded.context.state;
+          for (const { phaseId } of phases) {
+            if (isPhaseComplete(state, phaseId, phases)) continue;
+            if (state.currentPhase !== phaseId) return stop({ ok: false, reason: "phase_mismatch" });
+            const published = await wait(invoke("phase", { handle, state }));
+            if (!published.ok) return stop(published);
+            state = published.context.state;
           }
-          if (!initialized.ok) return initialized;
-          let context = initialized.context;
-          if (context.completed) return { ok: true, status: "completed", reused: true, context };
-          const handle = workflowHandle(context);
-          const lease = await openWorkflowLease(handle, getSignal());
-          if (!lease.ok) return lease;
-          handle.lockOwnerToken = lease.lock.ownerToken;
-          try {
-            const call = async (id, request = {}) => {
-              const result = await wait(invoke(id, { request: { handle, ...request } }));
-              if (result.context) context = result.context;
-              return result;
-            };
-            const stop = async (result) => {
-              const quota = ["quota_pause", "long_wait", "unknown_recovery_time", "resume_wait", "quota_exhausted", "rate_limited"].includes(result.reason);
-              await call("notify", { kind: quota ? "Quota Pause" : "Blocked", message: quota ? `Quota recovery: ${result.resumeAt ?? "unknown"}. Restart the same command after recovery. (${result.reason})` : result.reason ?? "operation_failed" });
-              return result;
-            };
-            const refreshed = await reloadWorkflowContext(handle, getSignal());
-            if (!refreshed.ok) return refreshed;
-            context = refreshed.context;
-            const phases = context.plan.plan.phases;
-            for (const phase of phases) {
-              if (isPhaseComplete(context.state, phase.phaseId, phases)) continue;
-              if (context.state.currentPhase !== phase.phaseId) return stop({ ok: false, reason: "phase_mismatch" });
-              while (true) {
-                const state = context.state;
-                const stage = state.currentStage;
-                const fixes = state.history.filter(event => event.phase === phase.phaseId &&
-                  event.event === "outcome" && event.actionId?.startsWith("fix-") &&
-                  event.outcome?.result === "completed").length;
-                if (stage === "reviewed" && state.reviewVerdict === "PASS") {
-                  const result = await call("publish", { candidateSha: state.candidateSha });
-                  if (!result.ok) return stop(result);
-                  break;
-                }
-                if (stage === "reviewed" && state.reviewVerdict !== "CHANGES_REQUESTED") {
-                  return stop({ ok: false, reason: "review_blocked" });
-                }
-                if (stage === "implemented" || stage === "fixed") {
-                  const result = await call("sync");
-                  if (!result.ok) return stop(result);
-                  continue;
-                }
-                if (stage === "synchronized" || stage === "verify" || stage === "verified") {
-                  const result = state.testEvidence && stage === "verified"
-                    ? { ok: true } : await call("verify");
-                  if (!result.ok) {
-                    if (result.reason !== "check_failed" || fixes >= handle.settings.maxFixRounds) return stop(result);
-                    const fixed = await call("fix", { extras: { fix: true, source: "verification" } });
-                    if (!fixed.ok) return stop(fixed);
-                    continue;
-                  }
-                  const committed = await call("commit");
-                  if (!committed.ok) return stop(committed);
-                  const review = await call("review", { candidateSha: committed.candidateSha });
-                  if (!review.ok && review.verdict !== "CHANGES_REQUESTED") return stop(review);
-                  continue;
-                }
-                if (stage === "review") {
-                  const result = await call("review", { candidateSha: state.candidateSha });
-                  if (!result.ok && result.verdict !== "CHANGES_REQUESTED") return stop(result);
-                  continue;
-                }
-                if (stage === "reviewed" || stage === "fix") {
-                  if (fixes >= handle.settings.maxFixRounds) return stop({ ok: false, reason: "fix_limit" });
-                  const source = state.reviewVerdict === "CHANGES_REQUESTED" ? "review" : "verification";
-                  const fixed = await call("fix", { extras: { fix: true, source } });
-                  if (!fixed.ok) return stop(fixed);
-                  continue;
-                }
-                if (stage !== null && !["planning", "plan", "decision", "planned", "implement"].includes(stage)) {
-                  return stop({ ok: false, reason: "unknown_stage" });
-                }
-                let planned = await call("planner");
-                if (planned.reason === "pending_decision" || planned.state?.pendingDecision) {
-                  planned = await call("human", { planned });
-                }
-                if (!planned.ok) return stop(planned);
-                const developed = await call("developer", { prompt: planned.prompt });
-                if (!developed.ok) return stop(developed);
-              }
-            }
-            return await call("acceptance");
-          } finally {
-            const released = await lease.release();
-            if (!released.ok) throw new Error("Workspace lease could not be released: " + released.reason);
-          }
+          return wait(invoke("acceptance", { request: { handle } }));
         }
       ]]>
     </step>
-  </comment>
 
-  <step id="planner" src="./steps/workflow-stage.mjs">
-    <input name="stage"><![CDATA["planner"]]></input>
-    <input name="request"/>
-  </step>
+    <scope id="phase">
+      <description>Develop once. Check each candidate, repair when necessary, then publish.</description>
+      <input name="handle"/>
+      <input name="state"/>
 
-  <step id="human" src="./steps/workflow-stage.mjs">
-    <input name="stage"><![CDATA["human"]]></input>
-    <input name="request"/>
-  </step>
+      <step id="resumeAt">
+        <input name="state"><![CDATA[input.state]]></input>
+        <![CDATA[
+          export default function ({ state }) {
+            switch (state.currentStage) {
+              case null:
+              case "planning": case "plan": case "decision": case "planned": case "implement":
+                return { next: "develop" };
+              case "implemented": case "fixed":
+                return { next: "sync" };
+              case "synchronized": case "verify":
+                return { next: "verify" };
+              case "verified":
+                return { next: state.testEvidence ? "commit" : "verify" };
+              case "review":
+                return { next: "review" };
+              case "reviewed":
+                if (state.reviewVerdict === "PASS") return { next: "publish" };
+                if (state.reviewVerdict !== "CHANGES_REQUESTED") return { reason: "review_blocked" };
+                return { next: "fix", source: "review" };
+              case "fix":
+                return { next: "fix", source: state.reviewVerdict === "CHANGES_REQUESTED" ? "review" : "verification" };
+              default:
+                return { reason: "unknown_stage" };
+            }
+          }
+        ]]>
+      </step>
 
-  <step id="developer" src="./steps/workflow-stage.mjs">
-    <input name="stage"><![CDATA["developer"]]></input>
-    <input name="request"/>
-  </step>
+      <step id="runPhase">
+        <input name="handle"><![CDATA[input.handle]]></input>
+        <input name="state"><![CDATA[input.state]]></input>
+        <input name="start"><![CDATA[nodes.resumeAt]]></input>
+        <![CDATA[
+          import { invoke, unschedule, wait } from "orcell/runtime";
 
-  <step id="sync" src="./steps/workflow-stage.mjs">
-    <input name="stage"><![CDATA["sync"]]></input>
-    <input name="request"/>
-  </step>
+          export default async function ({ handle, state, start }) {
+            for (const id of ["develop", "checkCandidate", "repair", "publish"]) unschedule(id);
+            const call = (id, fields = {}) => wait(invoke(id, { request: { handle, ...fields } }));
 
-  <step id="verify" src="./steps/workflow-stage.mjs">
-    <input name="stage"><![CDATA["verify"]]></input>
-    <input name="request"/>
-  </step>
+            if (start.reason) return { ok: false, reason: start.reason };
+            if (start.next === "publish") return call("publish", { candidateSha: state.candidateSha });
 
-  <step id="commit" src="./steps/workflow-stage.mjs">
-    <input name="stage"><![CDATA["commit"]]></input>
-    <input name="request"/>
-  </step>
+            if (start.next === "develop") {
+              const developed = await call("develop");
+              if (!developed.ok) return developed;
+              start = { next: "sync" };
+            }
 
-  <step id="review" src="./steps/workflow-stage.mjs">
-    <input name="stage"><![CDATA["review"]]></input>
-    <input name="request"/>
-  </step>
+            // A resumed fix already has a failure recorded in its checkpoint.
+            let failure = start.next === "fix" ? { source: start.source, state } : null;
+            while (true) {
+              if (failure) {
+                const fixed = await call("repair", failure);
+                if (!fixed.ok) return fixed;
+                start = { next: "sync" };
+              }
+              const checked = await call("checkCandidate", {
+                from: start.next, candidateSha: state.candidateSha
+              });
+              if (checked.approved) return call("publish", { candidateSha: checked.candidateSha });
+              if (!checked.repair) return checked.failure;
+              failure = checked.repair;
+            }
+          }
+        ]]>
+      </step>
 
-  <step id="publish" src="./steps/workflow-stage.mjs">
-    <input name="stage"><![CDATA["publish"]]></input>
-    <input name="request"/>
-  </step>
+      <scope id="develop">
+        <description>Plan locally, ask for human decisions when required, then develop in the cloud.</description>
+        <input name="request"/>
+        <step id="planThenDevelop">
+          <input name="request"><![CDATA[input.request]]></input>
+          <![CDATA[
+            import { invoke, unschedule, wait } from "orcell/runtime";
 
-  <step id="fix" src="./steps/workflow-stage.mjs">
-    <input name="stage"><![CDATA["developer"]]></input>
-    <input name="request"/>
-  </step>
+            export default async function ({ request: { handle } }) {
+              for (const id of ["planner", "human", "developer"]) unschedule(id);
+              const call = (id, request = {}) => wait(invoke(id, { request: { handle, ...request } }));
+              let planned = await call("planner");
+              if (planned.reason === "pending_decision" || planned.state?.pendingDecision) {
+                planned = await call("human", { planned });
+              }
+              if (!planned.ok) return planned;
+              return await call("developer", { prompt: planned.prompt });
+            }
+          ]]>
+        </step>
 
-  <step id="notify" src="./steps/workflow-stage.mjs">
-    <input name="stage"><![CDATA["notify"]]></input>
-    <input name="request"/>
-  </step>
+        <step id="planner" src="./steps/workflow-stage.mjs">
+          <input name="stage"><![CDATA["planner"]]></input>
+          <input name="request"/>
+        </step>
 
-  <step id="acceptance" src="./steps/workflow-stage.mjs">
-    <input name="stage"><![CDATA["acceptance"]]></input>
-    <input name="request"/>
-  </step>
+        <step id="human" src="./steps/workflow-stage.mjs">
+          <input name="stage"><![CDATA["human"]]></input>
+          <input name="request"/>
+        </step>
 
-  <output><![CDATA[nodes.dispatch]]></output>
+        <step id="developer" src="./steps/workflow-stage.mjs">
+          <input name="stage"><![CDATA["developer"]]></input>
+          <input name="request"/>
+        </step>
+
+        <output><![CDATA[nodes.planThenDevelop]]></output>
+      </scope>
+
+      <scope id="checkCandidate">
+        <description>Start at the saved step on resume. Every repair starts again at sync.</description>
+        <input name="request"/>
+
+        <step id="checkUntilReview">
+          <input name="request"><![CDATA[input.request]]></input>
+          <![CDATA[
+            import { invoke, unschedule, wait } from "orcell/runtime";
+
+            export default async function ({ request: { handle, from, candidateSha } }) {
+              for (const id of ["sync", "verify", "commit", "review"]) unschedule(id);
+              const call = (id, fields = {}) => wait(invoke(id, { request: { handle, ...fields } }));
+
+              if (from === "sync") {
+                const synced = await call("sync");
+                if (!synced.ok) return { failure: synced };
+                from = "verify";
+              }
+              if (from === "verify") {
+                const verified = await call("verify");
+                if (verified.reason === "check_failed" && !verified.ok) {
+                  return { repair: { source: "verification", state: verified.context.state, failure: verified } };
+                }
+                if (!verified.ok) return { failure: verified };
+                from = "commit";
+              }
+              if (from === "commit") {
+                const committed = await call("commit");
+                if (!committed.ok) return { failure: committed };
+                candidateSha = committed.candidateSha;
+              }
+              const reviewed = await call("review", { candidateSha });
+              if (reviewed.verdict === "CHANGES_REQUESTED") {
+                return { repair: { source: "review", state: reviewed.context.state } };
+              }
+              if (!reviewed.ok) return { failure: reviewed };
+              return { approved: true, candidateSha };
+            }
+          ]]>
+        </step>
+
+        <step id="sync" src="./steps/workflow-stage.mjs">
+          <input name="stage"><![CDATA["sync"]]></input>
+          <input name="request"/>
+        </step>
+
+        <step id="verify" src="./steps/workflow-stage.mjs">
+          <input name="stage"><![CDATA["verify"]]></input>
+          <input name="request"/>
+        </step>
+
+        <step id="commit" src="./steps/workflow-stage.mjs">
+          <input name="stage"><![CDATA["commit"]]></input>
+          <input name="request"/>
+        </step>
+
+        <step id="review" src="./steps/workflow-stage.mjs">
+          <input name="stage"><![CDATA["review"]]></input>
+          <input name="request"/>
+        </step>
+
+        <output><![CDATA[nodes.checkUntilReview]]></output>
+      </scope>
+
+      <scope id="repair">
+        <description>Use the developer session for both failed checks and requested review changes.</description>
+        <input name="request"/>
+
+        <step id="checkFixLimit">
+          <input name="request"><![CDATA[input.request]]></input>
+          <![CDATA[
+            import { unschedule } from "orcell/runtime";
+
+            export default function ({ request: { handle, state, failure } }) {
+              const fixes = state.history.filter(event =>
+                event.phase === state.currentPhase && event.event === "outcome" &&
+                event.actionId?.startsWith("fix-") && event.outcome?.result === "completed"
+              );
+              if (fixes.length < handle.settings.maxFixRounds) return { ok: true };
+              unschedule("fix");
+              return failure ?? { ok: false, reason: "fix_limit" };
+            }
+          ]]>
+        </step>
+
+        <step id="fix" src="./steps/workflow-stage.mjs">
+          <input name="stage"><![CDATA["developer"]]></input>
+          <input name="request"><![CDATA[({
+            handle: input.request.handle,
+            extras: { fix: true, source: input.request.source }
+          })]]></input>
+        </step>
+
+        <output><![CDATA[nodes.checkFixLimit.ok ? nodes.fix : nodes.checkFixLimit]]></output>
+      </scope>
+
+      <step id="publish" src="./steps/workflow-stage.mjs">
+        <input name="stage"><![CDATA["publish"]]></input>
+        <input name="request"/>
+      </step>
+
+      <output><![CDATA[nodes.runPhase]]></output>
+    </scope>
+
+    <step id="acceptance" src="./steps/workflow-stage.mjs">
+      <input name="stage"><![CDATA["acceptance"]]></input>
+      <input name="request"/>
+    </step>
+
+    <scope id="notifyOnStop">
+      <description>Notify once for a blocked phase or quota pause. Preserve the original failure.</description>
+      <input name="handle"/>
+      <input name="failure"/>
+
+      <step id="formatNotice">
+        <input name="failure"><![CDATA[input.failure]]></input>
+        <![CDATA[
+          export default function ({ failure }) {
+            const quota = ["quota_pause", "long_wait", "unknown_recovery_time",
+              "resume_wait", "quota_exhausted", "rate_limited"].includes(failure.reason);
+            if (!quota) return { kind: "Blocked", message: failure.reason ?? "operation_failed" };
+            return {
+              kind: "Quota Pause",
+              message: `Quota recovery: ${failure.resumeAt ?? "unknown"}. Restart the same command after recovery. (${failure.reason})`
+            };
+          }
+        ]]>
+      </step>
+
+      <step id="notify" src="./steps/workflow-stage.mjs">
+        <input name="stage"><![CDATA["notify"]]></input>
+        <input name="request"><![CDATA[({ handle: input.handle, ...nodes.formatNotice })]]></input>
+      </step>
+
+      <output><![CDATA[input.failure]]></output>
+    </scope>
+
+    <output><![CDATA[nodes.runPhases]]></output>
+  </scope>
+
+  <output><![CDATA[nodes.withWorkspaceLock]]></output>
 </workflow>
