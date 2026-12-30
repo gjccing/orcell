@@ -1,8 +1,7 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { copyFile, lstat, mkdir, mkdtemp, open, realpath, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { mkdir, open } from "node:fs/promises";
+import { join } from "node:path";
 import { fingerprintWorkspace, inspectGit } from "./git-workspace.mjs";
 import {
   OUTPUT_LIMIT_BYTES,
@@ -10,7 +9,6 @@ import {
   hasRunningManagedChildren,
   processGroupState,
   registerManagedChild,
-  runProcess,
   throwIfAborted,
   unregisterManagedChild,
 } from "./process.mjs";
@@ -24,13 +22,8 @@ export const ORCELL_DEVELOPMENT_CHECKS = [
 
 export async function runVerification(request, signal) {
   const results = [];
-  let sandbox = null;
   try {
-    if (request.isolated === true) {
-      sandbox = await createVerificationSandbox(request.cwd, signal);
-      if (!sandbox.ok) return { ...sandbox, results };
-    }
-    return await runVerificationInner(request, signal, results, sandbox);
+    return await runVerificationInner(request, signal, results);
   } catch (error) {
     if (signal.aborted) {
       return {
@@ -41,12 +34,10 @@ export async function runVerification(request, signal) {
       };
     }
     throw error;
-  } finally {
-    if (sandbox?.ok) await sandbox.close();
   }
 }
 
-async function runVerificationInner(request, signal, results, sandbox) {
+async function runVerificationInner(request, signal, results) {
   throwIfAborted(signal);
   if (await hasRunningManagedChildren()) {
     return {
@@ -67,7 +58,6 @@ async function runVerificationInner(request, signal, results, sandbox) {
   const inspection = bindGit
     ? await inspectGit({ cwd: request.cwd }, signal)
     : null;
-  if (sandbox && before?.fingerprint !== sandbox.fingerprint) return { ok: false, reason: "content_changed", results };
   const logId = `${Date.now()}-${randomBytes(8).toString("hex")}`;
   const logDirectory = join(request.logDirectory, logId);
   await mkdir(request.logDirectory, { recursive: true });
@@ -79,8 +69,8 @@ async function runVerificationInner(request, signal, results, sandbox) {
     const stdoutRef = join(logDirectory, `${index + 1}.stdout.log`);
     const stderrRef = join(logDirectory, `${index + 1}.stderr.log`);
     const ran = await runLoggedCommand({
-      command: sandbox ? sandbox.command(command, index) : command,
-      cwd: sandbox ? sandbox.directory : request.cwd,
+      command,
+      cwd: request.cwd,
       stdoutRef,
       stderrRef,
       signal,
@@ -161,97 +151,10 @@ export async function captureVerificationEvidence(request, signal) {
   return runVerification(request, signal);
 }
 
-
-// Run cloud-authored code outside the controller checkout and credential-bearing
-// home directory. Docker is an explicit prerequisite; never fall back to native.
-export const VERIFICATION_IMAGE = "node:24-bookworm";
-
 export function verificationEnvironment(env = process.env) {
   return Object.fromEntries(["PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "TMP", "TEMP",
-    "SystemRoot", "SYSTEMROOT", "COMSPEC", "LANG", "LC_ALL", "DOCKER_HOST", "DOCKER_CONTEXT",
-    "DOCKER_CONFIG", "XDG_RUNTIME_DIR"].filter(key => typeof env[key] === "string").map(key => [key, env[key]]));
-}
-
-export async function checkVerificationSandbox(cwd, signal) {
-  try {
-    const result = await runProcess({
-      executable: "docker", args: ["image", "inspect", VERIFICATION_IMAGE],
-      cwd, prompt: null, signal, env: verificationEnvironment(),
-    });
-    return result.ok && result.exitCode === 0;
-  } catch (error) {
-    if (signal.aborted) throw error;
-    return false;
-  }
-}
-
-async function createVerificationSandbox(cwd, signal) {
-  if (!await checkVerificationSandbox(cwd, signal)) {
-    return { ok: false, reason: "verification_isolation_unavailable" };
-  }
-  const root = await realpath(cwd);
-  const before = await fingerprintWorkspace(root, signal);
-  const directory = await mkdtemp(join(tmpdir(), "orcell-verification-"));
-  const names = [];
-  let ready = false;
-  try {
-    const listed = await runProcess({
-      executable: "git", args: ["-C", root, "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-      cwd: root, prompt: null, signal, env: verificationEnvironment(),
-    });
-    if (!listed.ok || listed.exitCode !== 0 || listed.truncated) return { ok: false, reason: "verification_snapshot_failed" };
-    for (const name of new Set(listed.stdout.split("\0").filter(Boolean))) {
-      const source = resolve(root, name);
-      const path = relative(root, source);
-      if (isAbsolute(path) || path === ".." || path.startsWith(".." + sep) ||
-          path.split(sep).some(part => part === ".git" || part === ".workflow" ||
-            (part.startsWith(".env") && part !== ".env.example"))) {
-        return { ok: false, reason: "verification_snapshot_protected_path" };
-      }
-      let stat;
-      try { stat = await lstat(source); } catch (error) {
-        if (error.code === "ENOENT") continue;
-        throw error;
-      }
-      // No symlinks, submodules, device files or symlinked parent directories.
-      if (!stat.isFile() || await realpath(source) !== source) return { ok: false, reason: "verification_snapshot_unsupported_file" };
-      const destination = join(directory, path);
-      await mkdir(dirname(destination), { recursive: true });
-      await copyFile(source, destination);
-    }
-    if ((await fingerprintWorkspace(root, signal)).fingerprint !== before.fingerprint) return { ok: false, reason: "content_changed" };
-    ready = true;
-    return {
-      ok: true, directory, fingerprint: before.fingerprint,
-      command(command, index) {
-        const name = "orcell-verify-" + randomBytes(12).toString("hex");
-        names.push(name);
-        const args = ["run", "--rm", "--name", name, "--pull=never",
-          "--cap-drop=ALL", "--security-opt=no-new-privileges",
-          "--mount", `type=bind,source=${directory},target=/workspace`,
-          "--workdir", "/workspace", "--env", "HOME=/workspace/.orcell-verification-home", "--env", "COREPACK_HOME=/workspace/.orcell-verification-home/corepack"];
-        if (typeof process.getuid === "function") args.push("--user", `${process.getuid()}:${process.getgid()}`);
-        if (index > 0) args.push("--network", "none");
-        args.push(VERIFICATION_IMAGE);
-        if (command.executable === "pnpm") args.push("corepack");
-        args.push(command.executable, ...(command.args ?? []));
-        return { executable: "docker", args };
-      },
-      async close() {
-        try {
-          for (const name of names) {
-            // An aborted Docker CLI can leave a daemon-owned container.
-            await runProcess({ executable: "docker", args: ["rm", "-f", name],
-              cwd: directory, prompt: null, signal: AbortSignal.timeout(30_000), env: verificationEnvironment() });
-          }
-        } finally {
-          await rm(directory, { recursive: true, force: true });
-        }
-      },
-    };
-  } finally {
-    if (!ready) await rm(directory, { recursive: true, force: true });
-  }
+    "SystemRoot", "SYSTEMROOT", "COMSPEC", "LANG", "LC_ALL", "XDG_RUNTIME_DIR"]
+    .filter(key => typeof env[key] === "string").map(key => [key, env[key]]));
 }
 
 function formatCommand(command) {

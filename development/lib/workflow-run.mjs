@@ -5,7 +5,7 @@ import { getSignal } from "orcell/runtime";
 import askHuman from "../steps/ask-human.mjs";
 import discordStep from "../steps/discord.mjs";
 import { verifyAuditReference } from "./audit.mjs";
-import { synchronizeCandidate } from "./candidate-sync.mjs";
+import { synchronizeCandidate, workingTreeMatchesCandidate } from "./candidate-sync.mjs";
 import { inspectGit } from "./git-workspace.mjs";
 import { recheckRestart } from "./invocation.mjs";
 import {
@@ -26,7 +26,8 @@ import {
   resolveSafeRunFile,
   updateRun,
 } from "./run-state.mjs";
-import { ORCELL_DEVELOPMENT_CHECKS, checkVerificationSandbox } from "./verify.mjs";
+import { ORCELL_DEVELOPMENT_CHECKS } from "./verify.mjs";
+import { writeDevelopmentLog } from "./run-log.mjs";
 import { acquireWorkspaceLock } from "./workspace-lock.mjs";
 
 const FIVE_HOURS_MS = 5 * 60 * 60 * 1000;
@@ -51,9 +52,6 @@ export async function initializeWorkflow(input, signal) {
     return plan;
   }
   const settings = normalizeSettings(input.settings ?? {});
-  if (!settings.fixture && !await checkVerificationSandbox(cwd, signal)) {
-    return { ok: false, reason: "verification_isolation_unavailable" };
-  }
   const stateRoot = defaultDevelopmentStateRoot(cwd);
   const inspection = await inspectGit(
     { cwd, remote: settings.remote, remoteBranch: settings.branch },
@@ -237,7 +235,27 @@ export async function runSyncStage(context, developed, signal) {
 
 export async function runVerifyStage(context, signal) {
   signal = resolveSignal(signal);
+  const confirmed = await confirmCandidateTree(context, signal);
+  if (!confirmed.ok) {
+    writeDevelopmentLog({
+      type: "development.verify",
+      ok: false,
+      reason: confirmed.reason,
+      candidateBranch: confirmed.candidateBranch ?? null,
+      candidateSha: confirmed.candidateSha ?? null,
+    });
+    return { ...confirmed, context: await refreshContext(context) };
+  }
   const verified = await runVerify(verifyRequest(context), signal);
+  writeDevelopmentLog({
+    type: "development.verify",
+    ok: verified.ok === true,
+    reason: verified.reason ?? null,
+    candidateBranch: confirmed.candidateBranch,
+    candidateSha: confirmed.candidateSha,
+    summary: verified.summary ?? null,
+    results: verified.results ?? null,
+  });
   return { ...verified, context: await refreshContext(context) };
 }
 
@@ -510,6 +528,55 @@ async function handleQuota(context, result, signal) {
   return paused.ok ? { ok: false, reason: decision.reason ?? "quota_pause", resumeAt: retryAt } : paused;
 }
 
+async function confirmCandidateTree(context, signal) {
+  const candidate = await readCloudCandidate(stateRef(context), context.state);
+  if (!candidate.ok) return candidate;
+  const fetched = await synchronizeCandidateFetch(context, candidate, signal);
+  if (!fetched.ok) return fetched;
+  const matches = await workingTreeMatchesCandidate(context.cwd, candidate.candidateSha, signal);
+  if (!matches) {
+    return {
+      ok: false,
+      reason: "candidate_mismatch",
+      candidateBranch: candidate.candidateBranch,
+      candidateSha: candidate.candidateSha,
+    };
+  }
+  return { ok: true, candidateBranch: candidate.candidateBranch, candidateSha: candidate.candidateSha };
+}
+
+async function synchronizeCandidateFetch(context, candidate, signal) {
+  const { runProcess } = await import("./process.mjs");
+  const fetched = await runProcess({
+    executable: "git",
+    args: ["-C", context.cwd, "fetch", "--no-tags", context.settings.remote ?? "origin",
+      `refs/heads/${candidate.candidateBranch}`],
+    cwd: context.cwd,
+    prompt: null,
+    signal,
+  });
+  if (!fetched.ok || fetched.exitCode !== 0) {
+    return { ok: false, reason: "candidate_fetch_failed", candidateBranch: candidate.candidateBranch };
+  }
+  const resolved = await runProcess({
+    executable: "git",
+    args: ["-C", context.cwd, "rev-parse", "--verify", "FETCH_HEAD^{commit}"],
+    cwd: context.cwd,
+    prompt: null,
+    signal,
+  });
+  const fetchedSha = resolved.stdout?.trim().toLowerCase();
+  if (!resolved.ok || resolved.exitCode !== 0 || fetchedSha !== candidate.candidateSha) {
+    return {
+      ok: false,
+      reason: "git_identity_conflict",
+      candidateBranch: candidate.candidateBranch,
+      candidateSha: candidate.candidateSha,
+    };
+  }
+  return { ok: true };
+}
+
 async function syncFromDeveloper(context, developed, signal) {
   const candidate = await readCloudCandidate(stateRef(context), context.state);
   if (!candidate.ok) return candidate;
@@ -760,7 +827,7 @@ function verifyRequest(context) {
     runId: context.runId,
     lockOwnerToken: context.lockOwnerToken,
     commands: context.settings.commands ?? ORCELL_DEVELOPMENT_CHECKS,
-    isolated: context.settings.fixture !== true,
+    isolated: false,
     remote: context.settings.remote,
     remoteBranch: context.settings.branch,
   };

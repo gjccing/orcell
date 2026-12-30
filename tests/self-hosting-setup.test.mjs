@@ -53,19 +53,26 @@ test("a blocked launch reports the same failure to stderr and JSONL without prin
     assert.ok(path, run.stderr);
     const log = await readFile(path, "utf8");
     const records = log.trim().split("\n").map(line => JSON.parse(line));
-    const failed = records.find(event => event.type === "stderr" && event.text.includes("verification_isolation_unavailable"));
+    const failed = records.find(event => event.type === "development.stage" && event.stage === "initialize" && (event.status === "stopped" || event.status === "threw"));
     assert.ok(failed, run.stderr);
-    assert.ok(run.stderr.includes(failed.text));
-    assert.match(failed.text, /"stage":"initialize"/);
-    assert.match(failed.text, /Docker/);
+    assert.ok(typeof failed.reason === "string" || typeof failed.errorType === "string");
+    assert.doesNotMatch(JSON.stringify(failed), /Docker|node:24-bookworm/);
     assert.doesNotMatch(run.stdout + run.stderr + log, /PRIVATE_CURSOR|PRIVATE_DISCORD/);
-    const stopped = records.find(event => event.type === "workflow.completed");
-    assert.equal(stopped?.output?.ok, false);
-    assert.equal(stopped?.output?.reason, "verification_isolation_unavailable");
+    const stopped = records.find(event => event.type === "workflow.completed" || event.type === "workflow.failed");
+    assert.ok(stopped, run.stderr);
+    const result = records.find(event => event.type === "development.result");
+    assert.equal(result?.output?.ok, false);
+    assert.equal(typeof result?.output?.reason, "string");
     assert.equal(records.find(event => event.type === "workflow.input")?.input?.planPath != null, true);
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }
+});
+
+test("development verification no longer requires a Docker image", async () => {
+  const verify = await import("../development/lib/verify.mjs");
+  assert.equal("checkVerificationSandbox" in verify, false);
+  assert.equal("VERIFICATION_IMAGE" in verify, false);
 });
 
 test("development log redaction keeps result fields and drops credential values", () => {

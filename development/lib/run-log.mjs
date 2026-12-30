@@ -1,4 +1,4 @@
-import { mkdirSync, createWriteStream } from "node:fs";
+import { appendFileSync, mkdirSync, createWriteStream } from "node:fs";
 import { dirname } from "node:path";
 import { finished } from "node:stream/promises";
 
@@ -27,6 +27,25 @@ export function redactLogValue(value, seen = new WeakSet()) {
     redacted[key] = isSecretKey(key) ? "[redacted]" : redactLogValue(child, seen);
   }
   return redacted;
+}
+
+let developmentLogPath = null;
+
+export function bindDevelopmentLog(logPath) {
+  developmentLogPath = logPath;
+}
+
+export function writeDevelopmentLog(record) {
+  try {
+    if (developmentLogPath == null) return;
+    appendFileSync(developmentLogPath, serialize(redactLogValue({
+      schemaVersion: 2,
+      timestamp: new Date().toISOString(),
+      ...record,
+    })) + "\n");
+  } catch {
+    // Logging must not replace the workflow result.
+  }
 }
 
 export function createRedactedLogSink(logPath) {

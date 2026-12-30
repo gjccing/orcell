@@ -50,7 +50,7 @@ The local `codex exec` command without `--cloud` is not the Cloud Agent. OpenAI 
    chmod 600 "$HOME/.config/orcell/development.env"
    # Fill the file using your editor; never commit it.
    ```
-5. Install a local Docker engine and prepare the verification image: `docker pull node:24-bookworm`. The production workflow blocks if that image is unavailable. Tests run in a disposable copy of the candidate, without the repository's Git directory, runtime state, host home directory, or provider credentials mounted. The install step needs package network access; later checks use an isolated network.
+5. Run the development checks on the host with the checkout's `pnpm`. Verify reads the confirmed candidate branch and accepts the working tree when it matches that candidate, even if the formal branch checkout is dirty after sync.
 6. Start the controller from a clean formal branch, using the actual plan path:
    ```sh
    pnpm run build

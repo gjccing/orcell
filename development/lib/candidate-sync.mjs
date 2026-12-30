@@ -182,6 +182,10 @@ async function applyCandidateTree(cwd, candidateSha, signal, fromSha = "HEAD") {
   return { ok: true };
 }
 
+export async function workingTreeMatchesCandidate(cwd, candidateSha, signal) {
+  return workingTreeMatches(cwd, candidateSha, signal);
+}
+
 async function workingTreeMatches(cwd, candidateSha, signal) {
   // Compare the entire non-ignored working tree, including added/deleted files
   // and mode changes, without altering the real Git index.

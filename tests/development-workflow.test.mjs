@@ -922,6 +922,41 @@ test("rejects a missing reported candidate branch, a SHA mismatch, and a Cursor-
   });
 });
 
+test("verify accepts a dirty checkout when it matches the candidate branch", async () => {
+  await withRepo(async (repo) => {
+    await withFixtures(async () => {
+      process.env.ORCELL_WORKFLOW_REMOTE = repo.remote;
+      const initialized = await workflowApi.initializeWorkflow({
+        cwd: repo.root, planPath: repo.planPath, settings: settings(repo, { remote: repo.remote }),
+      });
+      const planned = await workflowApi.runPlannerStage(initialized.context);
+      const developed = await workflowApi.runDeveloperStage(planned.context, planned.prompt);
+      assert.equal(developed.ok, true, developed.reason);
+      const synced = await workflowApi.runSyncStage(developed.context, developed);
+      assert.equal(synced.ok, true, synced.reason);
+      assert.notEqual(git(repo.root, ["status", "--porcelain"]), "");
+      const verified = await workflowApi.runVerifyStage(synced.context);
+      assert.equal(verified.ok, true, verified.reason);
+      await writeFile(join(repo.root, "unrelated.txt"), "keep my local changes\n");
+      const mismatched = await workflowApi.runVerifyStage(verified.context);
+      assert.equal(mismatched.ok, false);
+      assert.equal(mismatched.reason, "candidate_mismatch");
+    }, { remote: repo.remote });
+  });
+});
+
+test("development verification runs on the host without Docker", async () => {
+  const { runVerification } = await import("../development/lib/verify.mjs");
+  await withRepo(async (repo) => {
+    const verified = await runVerification({
+      cwd: repo.root,
+      logDirectory: join(repo.root, ".workflow", "host-verify"),
+      commands: [{ executable: "pnpm", args: ["--version"] }],
+    }, new AbortController().signal);
+    assert.equal(verified.ok, true, verified.reason);
+  });
+});
+
 test("never overwrites independent local work during candidate synchronization", async () => {
   await withRepo(async repo => {
     await withFixtures(async () => {

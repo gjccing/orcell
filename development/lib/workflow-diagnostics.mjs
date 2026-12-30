@@ -1,9 +1,9 @@
 import { isCursorCloudAgentId, isCursorSessionId as isUuid } from "./request.mjs";
+import { writeDevelopmentLog } from "./run-log.mjs";
 
 // Keep diagnostic fields bounded. Provider output, prompts, settings and credentials
 // belong outside the shareable stage summary.
 const hints = {
-  verification_isolation_unavailable: "Check Docker and the local node:24-bookworm image.",
   remote_unavailable: "Check origin access and the remote branch.",
   branch_mismatch: "Check the current Git branch against workflow settings.",
   initial_baseline_mismatch: "Compare git status and HEAD with the remote branch.",
@@ -57,6 +57,14 @@ function emit(stage, status, input, result, error, elapsedMs) {
       errorType: code(error?.name), location: frame?.match(/[\w.-]+\.m?js:\d+:\d+/)?.[0],
     };
     console.error("[orcell-development] " + JSON.stringify(record));
+    writeDevelopmentLog({
+      type: "development.stage",
+      ...record,
+      ok: result?.ok,
+      summary: result?.summary ?? undefined,
+      candidateBranch: result?.candidateBranch ?? undefined,
+      candidateSha: result?.candidateSha ?? state?.candidateSha ?? undefined,
+    });
   } catch {
     // A diagnostic must never replace the operation's result or exception.
   }
@@ -79,10 +87,15 @@ export async function diagnose(stage, input, operation) {
 export function reportConversation(role, provider, cloud, sessionId) {
   try {
     if (cloud && provider === "cursor" && isCursorCloudAgentId(sessionId)) {
-      console.error(`[Orcell/${role}] cursor://anysphere.cursor-deeplink/background-agent?bcId=${sessionId}`);
-      console.error(`[Orcell/${role}] https://cursor.com/agents/${sessionId}`);
+      const deepLink = `cursor://anysphere.cursor-deeplink/background-agent?bcId=${sessionId}`;
+      const web = `https://cursor.com/agents/${sessionId}`;
+      console.error(`[Orcell/${role}] ${deepLink}`);
+      console.error(`[Orcell/${role}] ${web}`);
+      writeDevelopmentLog({ type: "development.conversation", role, provider, sessionId, links: [deepLink, web] });
     } else if (!cloud && provider === "codex" && isUuid(sessionId)) {
-      console.error(`[Orcell/${role}] codex://threads/${sessionId}`);
+      const link = `codex://threads/${sessionId}`;
+      console.error(`[Orcell/${role}] ${link}`);
+      writeDevelopmentLog({ type: "development.conversation", role, provider, sessionId, links: [link] });
     }
   } catch {
     // The invocation has already been checkpointed. Logging must not trigger a retry.

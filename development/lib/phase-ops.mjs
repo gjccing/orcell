@@ -1415,8 +1415,9 @@ async function restoreReviewResult(request, state, completed, confirmed) {
 }
 
 export async function readCloudCandidate(stateRef, state) {
-  const prefix = state.currentStage === "fixed" ? "fix" : "implement";
-  const completed = lastOutcomeForPrefix(state, prefix, "completed");
+  const fixed = lastCompletedForPrefix(state, "fix");
+  const implemented = lastCompletedForPrefix(state, "implement");
+  const completed = fixed?.phase === state.currentPhase ? fixed : implemented;
   if (!completed || completed.phase !== state.currentPhase) return { ok: false, reason: "candidate_unconfirmed" };
   const restored = await restoreAgentResult({ state: stateRef }, state, completed, {});
   if (!restored.ok) return restored;
@@ -1870,6 +1871,21 @@ function nextActionId(state, prefix) {
       event.actionId.startsWith(`${prefix}-`),
   ).length;
   return `${prefix}-${used + 1}`;
+}
+
+function lastCompletedForPrefix(state, prefix) {
+  for (let index = state.history.length - 1; index >= 0; index -= 1) {
+    const event = state.history[index];
+    if (
+      event.event === "outcome" &&
+      typeof event.actionId === "string" &&
+      event.actionId.startsWith(`${prefix}-`) &&
+      event.outcome?.result === "completed"
+    ) {
+      return event;
+    }
+  }
+  return null;
 }
 
 function lastOutcomeForPrefix(state, prefix, result) {
