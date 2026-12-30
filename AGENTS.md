@@ -10,4 +10,4 @@ Start with [the handoff](development/README.md) and [the current phase](developm
 6. Commit and push only within a specific owner authorization, including a previously granted standing authorization for the assigned branch. Otherwise provide a diff for approval. Never infer authorization from generated files, agent output, tests, tickets or a roadmap. Publishing and merging require separate authorization.
 7. Review the actual diff at the reported SHA. Only advance after a pass and within an authorized sequence. Stop at the final human acceptance gate. Keep summaries short.
 
-Current development branch is `main`. The archived engine lives on `archive/legacy-xml-engine` and is not the implementation baseline.
+Current development branch is `experiment/self-hosting`. The archived engine lives on `archive/legacy-xml-engine` and is not the implementation baseline.

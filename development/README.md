@@ -1,10 +1,10 @@
 # Development handoff
 
-Read [AGENTS.md](../AGENTS.md), [progress.json](progress.json), the assigned role and the active spec. Confirm the actual remote branch and commit before acting. No prior chat is required. For this handoff the next task is Phase 10.5.9.6 Development Workflow Integration. Run `orcell exec development/workflow.xml ./development/plans/next.md`. Confirmed cloud interfaces are in [cloud-agents.md](cloud-agents.md). This phase is not marked PASS.
+Read [AGENTS.md](../AGENTS.md), [progress.json](progress.json), the assigned role and the active spec. Confirm the actual remote branch and commit before acting. No prior chat is required. This branch is reserved for the self-hosting experiment. The experiment plan is pending owner agreement. Do not run the prior development plan on this branch. Confirmed cloud interfaces and local credentials setup are in [cloud-agents.md](cloud-agents.md). Set `ORCELL_CODEX_ENVIRONMENT_ID` in the local environment if using Codex Cloud.
 
 ## Current baseline
 
-`gjccing/orcell` on `main`. The last verified code baseline is [324ab77](https://github.com/gjccing/orcell/commit/324ab776ad921359cb243c0d4a3d4a78f7345d60), 712 passing runtime tests plus type checks. That count is historical. Always report the actual head and actual checks. Use the branch tip including documentation changes. Never check out the baseline to discard later work.
+`gjccing/orcell` on `experiment/self-hosting`. The last verified code baseline is [324ab77](https://github.com/gjccing/orcell/commit/324ab776ad921359cb243c0d4a3d4a78f7345d60), 712 passing runtime tests plus type checks. That count is historical. Always report the actual head and actual checks. Use the branch tip including documentation changes. Never check out the baseline to discard later work.
 
 | Need | Read first |
 | --- | --- |
