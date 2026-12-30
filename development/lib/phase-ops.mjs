@@ -38,6 +38,7 @@ import {
   updateRun,
 } from "./run-state.mjs";
 import { acquireWorkspaceLock, readWorkspaceLock } from "./workspace-lock.mjs";
+import { resolveCursorCloudEnvironment } from "./cloud-cursor.mjs";
 import { currentClock, waitForRecovery } from "./recovery.mjs";
 import { runVerification } from "./verify.mjs";
 import { runProcess } from "./process.mjs";
@@ -1012,6 +1013,9 @@ async function assertRecoveryPolicy(request, state, signal) {
     };
   }
   if (request.retry !== true && request.recovery !== true) {
+    if (await canRetryUnconfirmedEnvironment(request, state, failure, signal)) {
+      return { ok: true, state };
+    }
     return {
       ok: false,
       reason: failure.detail ?? failure.kind ?? "unknown_failure",
@@ -1727,6 +1731,51 @@ function needsRecovery(state, request) {
     state.resumeAt !== null ||
     (state.status === "blocked" && lastAgentInvocationFailed(state))
   );
+}
+
+async function canRetryUnconfirmedEnvironment(request, state, failure, signal) {
+  const actionId = state.pendingAction?.actionId;
+  if (
+    failure?.detail !== "environment_unconfirmed" ||
+    request.cloud !== true ||
+    request.provider !== "cursor" ||
+    state.sessionId !== null ||
+    typeof actionId !== "string" ||
+    !(actionId.startsWith("implement-") || actionId.startsWith("fix-")) ||
+    typeof request.environmentName !== "string" ||
+    request.environmentName.trim() === ""
+  ) {
+    return false;
+  }
+  const inspection = await inspectGit(
+    {
+      cwd: request.cwd,
+      remote: request.remote,
+      remoteBranch: request.remoteBranch,
+    },
+    signal,
+  );
+  if (inspection.clean !== true || inspection.branch !== state.branch) {
+    return false;
+  }
+  const verified = await verifyAuditReference({
+    path: state.pendingAction.logRef,
+    hash: state.pendingAction.outcome?.hash,
+    invocationId: actionId,
+    directory: await runAuditDirectory(request.state),
+  });
+  if (!verified.ok || verified.record.sessionId !== null) {
+    return false;
+  }
+  const resolved = await resolveCursorCloudEnvironment(
+    {
+      apiKey: request.apiKey,
+      baseUrl: request.baseUrl,
+      environmentName: request.environmentName,
+    },
+    signal,
+  );
+  return resolved.ok === true;
 }
 
 function lastAgentInvocationFailed(state) {

@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -32,6 +32,9 @@ const askHuman = await import(
 );
 const stateApi = await import(
   pathToFileURL(join(process.cwd(), "development/lib/run-state.mjs")).href
+);
+const planApi = await import(
+  pathToFileURL(join(process.cwd(), "development/lib/plan.mjs")).href
 );
 
 await chmod(localCodex, 0o755);
@@ -216,8 +219,11 @@ async function withFixtures(run, extras = {}) {
 async function cursorFetch(url, init, extras, cloud, fixtureDirectory) {
   const path = new URL(url).pathname + new URL(url).search;
   if (path.startsWith("/v1/environments")) {
+    const visible = cloud.environmentVisible !== false;
     return jsonResponse(200, {
-      items: [{ id: "env-orcell", name: "Orcell", repos: [{ url: "https://github.com/gjccing/orcell.git" }] }],
+      items: visible
+        ? [{ id: "env-orcell", name: "Orcell", repos: [{ url: "https://github.com/gjccing/orcell.git" }] }]
+        : [],
     });
   }
   if (init.method === "POST" && path === "/v1/agents") {
@@ -529,6 +535,100 @@ test("pauses and notifies on long quota exhaustion", async () => {
     });
   });
 });
+
+test("retries implement after the Cursor environment becomes visible", async () => {
+  await withRepo(async (repo) => {
+    await withFixtures(async ({ cloud }) => {
+      cloud.environmentVisible = false;
+      const failed = await runWorkflow(repo, { remote: repo.remote });
+      assert.equal(failed.ok, false);
+      assert.equal(failed.reason, "environment_unconfirmed");
+      assert.equal(cloud.launches, 0);
+      const run = await onlyFixtureRun(repo);
+      assert.equal(run.state.status, "blocked");
+      assert.equal(run.state.pendingAction.actionId, "implement-1");
+      assert.equal(run.state.sessionId, null);
+      const firstAudit = await readFile(join(run.directory, "audit", "implement-1", "record.json"), "utf8");
+      assert.match(firstAudit, /environment_unconfirmed/);
+
+      const stillMissing = await runWorkflow(repo, { remote: repo.remote });
+      assert.equal(stillMissing.ok, false);
+      assert.equal(stillMissing.reason, "environment_unconfirmed");
+      assert.equal(cloud.launches, 0);
+
+      cloud.environmentVisible = true;
+      const resumed = await runWorkflow(repo, { remote: repo.remote });
+      assert.equal(resumed.ok, true, resumed.reason);
+      assert.equal(cloud.launches, 1);
+      await assert.rejects(readFile(join(run.directory, "audit", "planner-2", "record.json")));
+      const kept = await readFile(join(run.directory, "audit", "implement-1", "record.json"), "utf8");
+      assert.equal(kept, firstAudit);
+      const retryAudit = JSON.parse(await readFile(join(run.directory, "audit", "implement-2", "record.json"), "utf8"));
+      assert.equal(retryAudit.failure, null);
+    }, { remote: repo.remote });
+  });
+});
+
+test("resumes an unconfirmed environment failure after the recovery fix is committed", async () => {
+  await withRepo(async (repo) => {
+    await withFixtures(async ({ cloud }) => {
+      cloud.environmentVisible = false;
+      const failed = await runWorkflow(repo, { remote: repo.remote });
+      assert.equal(failed.ok, false);
+      assert.equal(failed.reason, "environment_unconfirmed");
+      const run = await onlyFixtureRun(repo);
+      const firstAudit = await readFile(join(run.directory, "audit", "implement-1", "record.json"), "utf8");
+      const originalHead = git(repo.root, ["rev-parse", "HEAD"]);
+
+      await writeFile(join(repo.root, "recovery-fix.txt"), "recovery fix\n");
+      git(repo.root, ["add", "--", "recovery-fix.txt"]);
+      git(repo.root, ["commit", "-m", "recovery fix"]);
+      git(repo.root, ["push", "origin", "main"]);
+      const movedHead = git(repo.root, ["rev-parse", "HEAD"]);
+      assert.notEqual(movedHead, originalHead);
+
+      cloud.environmentVisible = true;
+      await writeFile(join(repo.root, "dirty.txt"), "dirty\n");
+      const dirty = await runWorkflow(repo, { remote: repo.remote });
+      assert.equal(dirty.ok, false);
+      assert.equal(cloud.launches, 0);
+      await rm(join(repo.root, "dirty.txt"));
+      const blocked = await onlyFixtureRun(repo);
+      assert.equal(blocked.state.pendingAction.actionId, "implement-1");
+      assert.equal(blocked.state.sessionId, null);
+
+      const resumed = await runWorkflow(repo, { remote: repo.remote });
+      assert.equal(resumed.ok, true, resumed.reason);
+      assert.equal(cloud.launches, 1);
+      await assert.rejects(readFile(join(run.directory, "audit", "planner-2", "record.json")));
+      const kept = await readFile(join(run.directory, "audit", "implement-1", "record.json"), "utf8");
+      assert.equal(kept, firstAudit);
+      const retryAudit = JSON.parse(await readFile(join(run.directory, "audit", "implement-2", "record.json"), "utf8"));
+      assert.equal(retryAudit.failure, null);
+      assert.equal(git(repo.root, ["merge-base", "--is-ancestor", movedHead, "HEAD"]), "");
+    }, { remote: repo.remote });
+  });
+});
+
+async function onlyFixtureRun(repo) {
+  const planDir = join(repo.stateRoot, "fixture-plan");
+  const runs = (await readdir(planDir)).filter((name) => name.startsWith("run-"));
+  assert.equal(runs.length, 1);
+  const plan = await planApi.loadPlan(repo.planPath);
+  const loaded = await stateApi.loadRun({
+    stateRoot: repo.stateRoot,
+    planId: "fixture-plan",
+    runId: runs[0],
+    planHash: plan.hash,
+  });
+  assert.equal(loaded.ok, true, loaded.reason);
+  return {
+    runId: runs[0],
+    planHash: plan.hash,
+    directory: join(planDir, runs[0]),
+    state: loaded.state,
+  };
+}
 
 test("resumes after interruption without repeating a completed implement", async () => {
   await withRepo(async (repo) => {

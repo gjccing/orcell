@@ -1,5 +1,8 @@
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { open, readFile, realpath } from "node:fs/promises";
+import { join } from "node:path";
+import { promisify } from "node:util";
 import { verifyAuditReference } from "./audit.mjs";
 import { fingerprintRecoveryWorkspace, inspectGit } from "./git-workspace.mjs";
 import { isSafeIdentifier } from "./plan.mjs";
@@ -19,6 +22,7 @@ import { currentClock, decideRecovery } from "./recovery.mjs";
 
 const PROVIDERS = new Set(["cursor", "codex"]);
 const INVOCATION_KIND = "agent_invocation";
+const execFileAsync = promisify(execFile);
 
 export function hashPrompt(prompt) {
   return createHash("sha256").update(prompt).digest("hex");
@@ -593,9 +597,7 @@ async function assertRecoveryEvidence(
     evidence.planHash !== identity.state.planHash ||
     evidence.workspace !== identity.inspection.canonicalRoot ||
     evidence.branch !== identity.inspection.branch ||
-    evidence.headSha !== identity.inspection.headSha ||
-    evidence.remoteQuery !== identity.inspection.remoteQuery ||
-    evidence.remoteSha !== identity.inspection.remoteSha
+    evidence.remoteQuery !== identity.inspection.remoteQuery
   ) {
     return {
       ok: false,
@@ -615,13 +617,25 @@ async function assertRecoveryEvidence(
     },
     signal,
   );
-  if (fingerprint.fingerprint !== evidence.fingerprint) {
-    return {
-      ok: false,
-      reason: "blocked",
-      detail: "workspace_changed",
-      state: identity.state,
-    };
+  const headMoved = evidence.headSha !== identity.inspection.headSha;
+  const remoteMoved = evidence.remoteSha !== identity.inspection.remoteSha;
+  const workspaceMoved = fingerprint.fingerprint !== evidence.fingerprint;
+  if (headMoved || remoteMoved || workspaceMoved) {
+    const allowed = await allowsUnconfirmedEnvironmentResume(
+      request,
+      identity,
+      evidence,
+      actionId,
+      signal,
+    );
+    if (!allowed) {
+      return {
+        ok: false,
+        reason: "blocked",
+        detail: headMoved || remoteMoved ? "environment_mismatch" : "workspace_changed",
+        state: identity.state,
+      };
+    }
   }
   if (evidence.sessionId !== null) {
     const resume = verifyResumeIdentity({
@@ -637,6 +651,71 @@ async function assertRecoveryEvidence(
     }
   }
   return { ok: true, fingerprint: fingerprint.fingerprint };
+}
+
+async function allowsUnconfirmedEnvironmentResume(
+  request,
+  identity,
+  evidence,
+  actionId,
+  signal,
+) {
+  if (
+    identity.state.sessionId !== null ||
+    evidence.sessionId !== null ||
+    identity.inspection.clean !== true ||
+    !(actionId.startsWith("implement-") || actionId.startsWith("fix-")) ||
+    identity.state.pendingAction?.actionId !== actionId ||
+    identity.state.pendingAction?.outcome?.result === "completed"
+  ) {
+    return false;
+  }
+  if (
+    evidence.remoteSha !== identity.inspection.remoteSha &&
+    identity.inspection.remoteSha !== identity.inspection.headSha
+  ) {
+    return false;
+  }
+  if (evidence.headSha !== identity.inspection.headSha) {
+    const descended = await headDescendsFrom(
+      identity.inspection.canonicalRoot,
+      evidence.headSha,
+      identity.inspection.headSha,
+      signal,
+    );
+    if (!descended) {
+      return false;
+    }
+  }
+  const verified = await verifyAuditReference({
+    path: identity.state.pendingAction.logRef,
+    hash: identity.state.pendingAction.outcome?.hash,
+    invocationId: actionId,
+    directory: await auditDirectoryFor(request.state),
+  });
+  return (
+    verified.ok === true &&
+    verified.record.sessionId === null &&
+    verified.record.failure?.detail === "environment_unconfirmed"
+  );
+}
+
+async function auditDirectoryFor(state) {
+  const file = await resolveSafeRunFile(state, "state.json");
+  return join(file.directory, "audit");
+}
+
+async function headDescendsFrom(cwd, ancestor, head, signal) {
+  try {
+    await execFileAsync(
+      "git",
+      ["-C", cwd, "merge-base", "--is-ancestor", ancestor, head],
+      { signal },
+    );
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 async function loadEnvironmentEvidence(state, actionId) {

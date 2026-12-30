@@ -914,7 +914,7 @@ async function recoverBeforeContinue(request, state, signal) {
   ) {
     return { ok: true, state };
   }
-  return recheckRestart(
+  const checked = await recheckRestart(
     {
       cwd: request.cwd,
       remote: request.remote,
@@ -925,6 +925,73 @@ async function recoverBeforeContinue(request, state, signal) {
     },
     signal,
   );
+  if (!checked.ok) {
+    return checked;
+  }
+  return adoptUnconfirmedEnvironmentResume(request, checked.state, signal);
+}
+
+async function adoptUnconfirmedEnvironmentResume(request, state, signal) {
+  const pending = state.pendingAction;
+  if (
+    state.sessionId !== null ||
+    pending?.kind !== "agent_invocation" ||
+    pending.status !== "outcome" ||
+    pending.outcome?.result === "completed" ||
+    typeof pending.actionId !== "string" ||
+    !(pending.actionId.startsWith("implement-") || pending.actionId.startsWith("fix-"))
+  ) {
+    return { ok: true, state };
+  }
+  const verified = await verifyAuditReference({
+    path: pending.logRef,
+    hash: pending.outcome?.hash,
+    invocationId: pending.actionId,
+    directory: await runAuditDirectory(request.state),
+  });
+  if (
+    !verified.ok ||
+    verified.record.sessionId !== null ||
+    verified.record.failure?.detail !== "environment_unconfirmed"
+  ) {
+    return { ok: true, state };
+  }
+  const saved = await loadPlannerResult(request.state);
+  const phase = currentPhase(request.plan.plan, state.currentPhase);
+  if (
+    !saved.ok ||
+    saved.result.status !== "ready" ||
+    saved.result.planHash !== request.plan.hash ||
+    phase === null ||
+    saved.result.phase !== phase.phaseId ||
+    state.pendingDecision !== null
+  ) {
+    return {
+      ok: false,
+      reason: "blocked",
+      detail: "planner_result_invalid",
+      state,
+    };
+  }
+  const inspection = await inspectGit(
+    {
+      cwd: request.cwd,
+      remote: request.remote,
+      remoteBranch: request.remoteBranch,
+    },
+    signal,
+  );
+  if (
+    inspection.clean === true &&
+    inspection.remoteSha === inspection.headSha &&
+    state.baseSha !== inspection.headSha
+  ) {
+    return updateRun({
+      ...request.state,
+      patch: { baseSha: inspection.headSha },
+    });
+  }
+  return { ok: true, state };
 }
 
 async function confirmedSession(request, state) {

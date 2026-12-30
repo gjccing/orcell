@@ -4,6 +4,7 @@ import { isAbsolute, join, resolve } from "node:path";
 import { getSignal } from "orcell/runtime";
 import askHuman from "../steps/ask-human.mjs";
 import discordStep from "../steps/discord.mjs";
+import { verifyAuditReference } from "./audit.mjs";
 import { synchronizeCandidate } from "./candidate-sync.mjs";
 import { inspectGit } from "./git-workspace.mjs";
 import { recheckRestart } from "./invocation.mjs";
@@ -129,6 +130,16 @@ export async function initializeWorkflow(input, signal) {
       state: loaded.state,
     };
   }
+  const adopted = await adoptUnconfirmedEnvironmentBase(
+    stateRef,
+    loaded.state,
+    inspection,
+    plan,
+  );
+  if (!adopted.ok) {
+    return adopted;
+  }
+  loaded = adopted;
   return {
     ok: true,
     resumed: resumed.runId !== null,
@@ -280,6 +291,65 @@ export async function notifyStage(context, kind, message) {
 export async function acceptanceStage(context, signal) {
   signal = resolveSignal(signal);
   return finishWorkflow(context, signal);
+}
+
+async function adoptUnconfirmedEnvironmentBase(stateRef, state, inspection, plan) {
+  const pending = state.pendingAction;
+  if (
+    state.sessionId !== null ||
+    state.baseSha === null ||
+    inspection.clean !== true ||
+    inspection.remoteSha !== inspection.headSha ||
+    state.baseSha === inspection.headSha ||
+    pending?.kind !== "agent_invocation" ||
+    pending.status !== "outcome" ||
+    pending.outcome?.result === "completed" ||
+    typeof pending.actionId !== "string" ||
+    !(pending.actionId.startsWith("implement-") || pending.actionId.startsWith("fix-"))
+  ) {
+    return { ok: true, state };
+  }
+  const stateFile = await resolveSafeRunFile(stateRef, "state.json");
+  const verified = await verifyAuditReference({
+    path: pending.logRef,
+    hash: pending.outcome?.hash,
+    invocationId: pending.actionId,
+    directory: join(stateFile.directory, "audit"),
+  });
+  if (
+    !verified.ok ||
+    verified.record.sessionId !== null ||
+    verified.record.failure?.detail !== "environment_unconfirmed"
+  ) {
+    return { ok: true, state };
+  }
+  const saved = await readPlannerResult(stateRef);
+  if (
+    !saved.ok ||
+    saved.result.status !== "ready" ||
+    saved.result.planHash !== plan.hash ||
+    saved.result.phase !== state.currentPhase ||
+    state.pendingDecision !== null
+  ) {
+    return { ok: false, reason: "blocked", detail: "planner_result_invalid", state };
+  }
+  return updateRun({
+    ...stateRef,
+    patch: { baseSha: inspection.headSha },
+  });
+}
+
+async function readPlannerResult(stateRef) {
+  try {
+    const file = await resolveSafeRunFile(stateRef, "planner-result.json");
+    const result = JSON.parse(await readFile(file.path, "utf8"));
+    if (result === null || typeof result !== "object") {
+      return { ok: false };
+    }
+    return { ok: true, result };
+  } catch {
+    return { ok: false };
+  }
 }
 
 async function refreshContext(context) {
