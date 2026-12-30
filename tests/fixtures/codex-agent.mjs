@@ -92,7 +92,7 @@ if (mode === "hang") {
     type: "turn.failed",
     error: {
       code: "usage_limit_exceeded",
-      reset_at: process.env.ORCELL_CODEX_FIXTURE_RETRY_AT ?? "2026-12-30T00:00:00Z",
+      reset_at: process.env.ORCELL_CODEX_FIXTURE_RETRY_AT ?? new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
     },
   });
   process.exit(1);

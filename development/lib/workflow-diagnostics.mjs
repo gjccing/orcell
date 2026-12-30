@@ -1,0 +1,74 @@
+// Keep diagnostic fields bounded. Provider output, prompts, settings and credentials
+// belong outside the shareable stage summary.
+const hints = {
+  verification_isolation_unavailable: "Check Docker and the local node:24-bookworm image.",
+  remote_unavailable: "Check origin access and the remote branch.",
+  branch_mismatch: "Check the current Git branch against workflow settings.",
+  initial_baseline_mismatch: "Compare git status and HEAD with the remote branch.",
+  unfinished_intent: "Reconcile the pending action before retrying. Keep the checkpoint.",
+  plan_changed: "Restore the original plan for this run.",
+  environment_unconfirmed: "Check Cursor environment visibility and name.",
+  budget_exhausted: "Review usage before authorizing more calls.",
+  retry_limit: "Inspect the last action and attempt limit before retrying.",
+  pending_decision: "Check Discord for the matching decision ID.",
+};
+
+function code(value) {
+  return typeof value === "string" && /^[a-zA-Z0-9_.-]{1,128}$/.test(value) ? value : undefined;
+}
+
+// Extract only recognizable locations and codes from the local verifier's output.
+// Raw lines can contain test data, credentials or user code.
+function checkDiagnostics(excerpt) {
+  if (typeof excerpt !== "string") return undefined;
+  const matches = excerpt.match(/\b(?:TS\d{4,5}|ERR_[A-Z0-9_]{2,64}|EACCES|ENOENT|ENOTFOUND|ECONNREFUSED)\b|[\w.-]{1,96}\.(?:[cm]?[jt]sx?)(?::\d+:\d+|\(\d+,\d+\))/g);
+  return matches ? [...new Set(matches)].slice(0, 12) : undefined;
+}
+
+function emit(stage, status, input, result, error, elapsedMs) {
+  try {
+    const state = result?.context?.state ?? result?.state ?? input?.state;
+    const action = state?.pendingAction ?? state?.history?.findLast(item => item.actionId);
+    const reason = code(result?.reason) ?? code(result?.failure?.kind) ?? code(error?.code);
+    const check = result?.results?.find(item => item.status !== "passed");
+    const settings = input?.handle?.settings ?? input?.settings;
+    const provider = { planner: settings?.plannerProvider, developer: settings?.developerProvider,
+      fix: settings?.developerProvider, review: settings?.reviewerProvider }[stage];
+    const detail = result?.failure?.detail ?? result?.detail;
+    const frame = typeof error?.stack === "string"
+      ? error.stack.split("\n").slice(1).find(line => /\.m?js:\d+:\d+/.test(line)) : undefined;
+    const record = {
+      time: new Date().toISOString(), stage, status, elapsedMs,
+      runId: code(state?.runId ?? input?.handle?.runId ?? input?.runId),
+      planId: code(state?.planId), phase: code(input?.state?.currentPhase ?? state?.currentPhase),
+      checkpoint: code(state?.currentStage), lastActionId: code(action?.actionId),
+      candidate: code(state?.candidateSha), remaining: state?.budget?.remaining,
+      reason, hint: Object.hasOwn(hints, reason) ? hints[reason] : undefined,
+      configuredProvider: code(provider),
+      detail: /^(http_[0-9]{3}|missing_credentials|environment_unconfirmed|invalid_session|unknown_run_status|cloud_interface_unconfirmed|environment_id_required|evidence_missing)$/.test(detail) ? detail : undefined,
+      check: ["pnpm install --frozen-lockfile", "pnpm run typecheck", "pnpm run build", "pnpm test"].includes(check?.command) ? check.command : undefined,
+      providerFailure: code(result?.failure?.kind), verdict: code(result?.verdict),
+      retryAt: result?.resumeAt ?? result?.failure?.retryAt ?? undefined,
+      diagnostics: check ? checkDiagnostics(result?.summary?.excerpt) : undefined,
+      exitCode: check?.exitCode, stderrRef: check?.stderrRef, stdoutRef: check?.stdoutRef,
+      errorType: code(error?.name), location: frame?.match(/[\w.-]+\.m?js:\d+:\d+/)?.[0],
+    };
+    console.error("[orcell-development] " + JSON.stringify(record));
+  } catch {
+    // A diagnostic must never replace the operation's result or exception.
+  }
+}
+
+export async function diagnose(stage, input, operation) {
+  const started = Date.now();
+  emit(stage, "started", input);
+  try {
+    const result = await operation();
+    const status = result?.ok === false ? "stopped" : "completed";
+    emit(stage, status, input, result, undefined, Date.now() - started);
+    return result;
+  } catch (error) {
+    emit(stage, "threw", input, undefined, error, Date.now() - started);
+    throw error;
+  }
+}

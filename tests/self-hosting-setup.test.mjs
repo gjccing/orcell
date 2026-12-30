@@ -1,0 +1,64 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { fileURLToPath } from "node:url";
+import { loadPlan } from "../development/lib/plan.mjs";
+import { diagnose } from "../development/lib/workflow-diagnostics.mjs";
+
+test("self-hosting plan loads in build order", async () => {
+  const result = await loadPlan(fileURLToPath(new URL("../development/plans/self-hosting.md", import.meta.url)));
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.plan.phases.map(p => p.phaseId), ["selfhost.1", "selfhost.2", "selfhost.3"]);
+});
+
+test("stage diagnostics locate failed checks without logging payloads or changing results", async t => {
+  const lines = [];
+  t.mock.method(console, "error", line => lines.push(line));
+  const result = { ok: false, reason: "check_failed", failure: { detail: "PRIVATE" },
+    state: { runId: "test-run", currentPhase: "selfhost.1", pendingAction: { actionId: "verify-1" } },
+    summary: { excerpt: "src/example.ts(31,4): error TS2322: PRIVATE\n at tests/foo.mjs:24:5" },
+    results: [{ status: "failed", exitCode: 1, stderrRef: "check.stderr.log" }] };
+  assert.equal(await diagnose("verify", { prompt: "PRIVATE" }, () => result), result);
+  const error = new Error("PRIVATE");
+  await assert.rejects(diagnose("fix", {}, async () => { throw error; }), e => e === error);
+  assert.ok(!lines.join("").includes("PRIVATE"));
+  const events = lines.map(line => JSON.parse(line.slice(line.indexOf("{"))));
+  assert.deepEqual(events.map(e => e.status), ["started", "stopped", "started", "threw"]);
+  assert.equal(events[1].lastActionId, "verify-1");
+  assert.equal(events[1].stderrRef, "check.stderr.log");
+  assert.deepEqual(events[1].diagnostics, ["example.ts(31,4)", "TS2322", "foo.mjs:24:5"]);
+  assert.equal(events[1].phase, "selfhost.1");
+  assert.equal(events[3].errorType, "Error");
+});
+
+test("logging failures do not break the controller", async t => {
+  t.mock.method(console, "error", () => { throw new Error("unavailable"); });
+  assert.equal(await diagnose("planner", {}, () => 42), 42);
+});
+
+test("a blocked launch reports the same failure to stderr and JSONL without printing secrets", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const { mkdtemp, readFile, rm } = await import("node:fs/promises");
+  const { join } = await import("node:path");
+  const { tmpdir } = await import("node:os");
+  const cwd = await mkdtemp(join(tmpdir(), "orcell-self-host-"));
+  try {
+    const script = fileURLToPath(new URL("../development/self-host.mjs", import.meta.url));
+    const run = spawnSync(process.execPath, [script], {
+      cwd, encoding: "utf8", timeout: 15000,
+      env: { PATH: cwd, CURSOR_API_KEY: "PRIVATE_CURSOR", DISCORD_BOT_TOKEN: "PRIVATE_DISCORD" },
+    });
+    assert.equal(run.status, 1, run.stderr);
+    const path = run.stderr.match(/^Log: (.+)$/m)?.[1];
+    assert.ok(path, run.stderr);
+    const log = await readFile(path, "utf8");
+    const records = log.trim().split("\n").map(line => JSON.parse(line));
+    const failed = records.find(event => event.type === "stderr" && event.text.includes("verification_isolation_unavailable"));
+    assert.ok(failed, run.stderr);
+    assert.ok(run.stderr.includes(failed.text));
+    assert.match(failed.text, /"stage":"initialize"/);
+    assert.match(failed.text, /Docker/);
+    assert.doesNotMatch(run.stdout + run.stderr + log, /PRIVATE_CURSOR|PRIVATE_DISCORD/);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});

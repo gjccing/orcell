@@ -1,3 +1,4 @@
+import { diagnose } from "../lib/workflow-diagnostics.mjs";
 import { getSignal } from "orcell/runtime";
 import {
   acceptanceStage,
@@ -14,6 +15,11 @@ import {
 } from "../lib/workflow-run.mjs";
 
 export default async function workflowStage(input) {
+  const stage = input.request?.extras?.fix ? "fix" : input.stage;
+  return diagnose(stage, input.request, () => execute(input));
+}
+
+async function execute(input) {
   const signal = getSignal();
   input = { ...input.request, stage: input.stage };
   const context = await resolveContext(input, signal);

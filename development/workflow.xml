@@ -21,7 +21,7 @@
             fallbackProvider: "codex",
             fallbackModel: "codex-mini",
             providerSwitch: "wait",
-            budget: { limit: 12, remaining: 12, maxAttempts: 6 },
+            budget: { limit: 12, remaining: 12, maxAttempts: 12 },
             maxFixRounds: 2,
             maxAttempts: 3,
             shortWaitMs: 5 * 60 * 60 * 1000,
@@ -50,6 +50,7 @@
     <input name="initialized"><![CDATA[nodes.initialize]]></input>
     <![CDATA[
       import { getSignal, invoke, unschedule, wait } from "orcell/runtime";
+      import { diagnose } from "./lib/workflow-diagnostics.mjs";
       import { openWorkflowLease, workflowHandle } from "./lib/workflow-run.mjs";
 
       export default async function ({ initialized }) {
@@ -59,13 +60,13 @@
         if (context.completed) return { ok: true, status: "completed", reused: true, context };
 
         const handle = workflowHandle(context);
-        const lease = await openWorkflowLease(handle, getSignal());
+        const lease = await diagnose("lock", { handle }, () => openWorkflowLease(handle, getSignal()));
         if (!lease.ok) return lease;
         try {
           handle.lockOwnerToken = lease.lock.ownerToken;
-          return await wait(invoke("runPlan", { handle }));
+          return await diagnose("runPlan", { handle }, () => wait(invoke("runPlan", { handle })));
         } finally {
-          const released = await lease.release();
+          const released = await diagnose("unlock", { handle }, () => lease.release());
           if (!released.ok) throw new Error("Workspace lease could not be released: " + released.reason);
         }
       }
