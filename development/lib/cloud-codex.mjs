@@ -66,15 +66,15 @@ export async function preflightCodexCloud({ cwd, environmentId, executable, envi
 
 export function buildCodexCloudArgs(request) {
   const args = ["exec", "--cloud", "--json", "--color", "never"];
-  if (typeof request.model === "string" && request.model.trim() !== "") {
-    args.push("--model", request.model);
-  }
   if (request.sessionId !== undefined) {
     if (!isCodexSessionId(request.sessionId)) {
       return { ok: false, reason: "unsupported_resume" };
     }
     args.push("resume", request.sessionId, "-");
     return { ok: true, args };
+  }
+  if (typeof request.model === "string" && request.model.trim() !== "") {
+    args.push("--model", request.model);
   }
   if (typeof request.environmentId === "string" && request.environmentId.trim() !== "") {
     args.push("--env", request.environmentId);

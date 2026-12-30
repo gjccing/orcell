@@ -229,3 +229,41 @@ test("missing Cloud ID stops initialization before the run or planner is created
   });
   assert.deepEqual(result, { ok: false, reason: "environment_id_required" });
 });
+
+test("Cloud starts with configured settings and resumes with saved thread settings", async () => {
+  const { buildCodexCloudArgs } = await import("../development/lib/cloud-codex.mjs");
+  const settings = { model: "test-model", environmentId: "test-env" };
+  const common = ["exec", "--cloud", "--json", "--color", "never"];
+  assert.deepEqual(buildCodexCloudArgs(settings).args,
+    [...common, "--model", settings.model, "--env", settings.environmentId, "-"]);
+  const sessionId = "12345678-1234-4321-8123-123456789abc";
+  assert.deepEqual(buildCodexCloudArgs({ ...settings, sessionId }).args,
+    [...common, "resume", sessionId, "-"]);
+});
+
+test("Cloud distinguishes CLI rejection from an incomplete turn without exposing stderr", async t => {
+  const { mkdtemp, rm, writeFile } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { default: invoke } = await import("../development/steps/codex-cloud.mjs");
+  const cwd = await mkdtemp(join(tmpdir(), "orcell-cloud-exit-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const executable = join(cwd, "codex");
+  const sessionId = "12345678-1234-4321-8123-123456789abc";
+  await writeFile(executable, `#!/bin/sh
+if [ "$2" = "--help" ]; then echo 'exec --cloud --json --env resume'; exit 0; fi
+case "$(cat)" in
+  reject) echo "Error: Cloud resume uses the thread's saved environment and model" >&2; exit 1 ;;
+  other) echo PRIVATE >&2; exit 2 ;;
+esac
+`, { mode: 0o755 });
+  for (const [prompt, detail] of [
+    ["reject", "cloud_resume_model_or_environment_override"],
+    ["other", "nonzero_exit"],
+    ["empty", "incomplete_turn"],
+  ]) {
+    const result = await invoke({ cwd, executable, prompt, sessionId, model: "test-model" });
+    assert.equal(result.failure.detail, detail);
+    assert.equal(result.sessionId, sessionId);
+  }
+});

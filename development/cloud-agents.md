@@ -40,7 +40,8 @@ The local `codex exec` command without `--cloud` is not the Cloud Agent. OpenAI 
 ## User preparation (Codex-only workflow)
 
 Planner and Reviewer use the local `codex exec` CLI. Developer and repair use
-`codex exec --cloud` in the same developer thread for that phase. All roles use
+`codex exec --cloud` in the same developer thread for that phase. Pass `--model` and `--env` only when starting the thread.
+Cloud resume inherits both settings from the thread. All roles use
 ChatGPT sign-in; do not set a Cursor API key or an OpenAI API key for this workflow.
 
 The default role models in `development/workflow.xml` are `gpt-6-luna` for

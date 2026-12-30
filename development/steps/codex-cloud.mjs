@@ -106,7 +106,9 @@ export default async function codexCloudAdapter(input) {
       audit,
       {
         ok: false,
-        failure: parsed.failure ?? unknownFailure(parsed.detail ?? "nonzero_exit").failure,
+        failure: parsed.failure ?? processResult.failure ?? unknownFailure(
+          processResult.exitCode !== 0 ? cloudExitDetail(processResult.stderr) : parsed.detail,
+        ).failure,
         sessionId: parsed.sessionId ?? request.sessionId ?? null,
         usage: parsed.usage ?? null,
       },
@@ -165,6 +167,13 @@ export default async function codexCloudAdapter(input) {
     startedAt,
     processResult.stdout,
   );
+}
+
+// Keep arbitrary stderr in the audit log, out of status and Discord messages.
+function cloudExitDetail(stderr) {
+  return stderr?.includes("Cloud resume uses the thread's saved environment and model")
+    ? "cloud_resume_model_or_environment_override"
+    : "nonzero_exit";
 }
 
 async function finish(audit, result, startedAt, raw) {
