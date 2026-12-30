@@ -1,3 +1,4 @@
+import { reportConversation } from "./workflow-diagnostics.mjs";
 import { randomBytes } from "node:crypto";
 import { mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
@@ -378,6 +379,7 @@ async function invokePlanner(request, phase, signal, answer, retry = false) {
   if (!completed.ok) {
     return completed;
   }
+  if (verified.ok) reportConversation("planner", request.provider, false, verified.record.sessionId);
 
   if (!adapterResult.ok) {
     const recovered = await recoverFailedInvocation(

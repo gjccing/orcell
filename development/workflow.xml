@@ -7,20 +7,11 @@
   <input name="planPath"/>
   <input name="runId"><![CDATA[""]]></input>
 
-  <comment text="Edit planner, developer, reviewer, fallback Codex model, budget, retry, wait, branch, Cursor environment name, and Codex environment ID.">
+  <comment text="Shared run settings. Choose provider and model in planner, developer and review. Leave model undefined for the provider default.">
     <step id="settings">
       <![CDATA[
         export default function () {
           return {
-            plannerProvider: "codex",
-            plannerModel: undefined,
-            developerProvider: "cursor",
-            developerModel: undefined, // Use the Cursor environment default model.
-            reviewerProvider: "codex",
-            reviewerModel: undefined,
-            fallbackProvider: "codex",
-            fallbackModel: "codex-mini",
-            providerSwitch: "wait",
             budget: { limit: 12, remaining: 12, maxAttempts: 12 },
             maxFixRounds: 2,
             maxAttempts: 3,
@@ -28,6 +19,7 @@
             remote: "origin",
             branch: "experiment/self-hosting",
             cursorEnvironmentName: "Orcell",
+            repositoryUrl: "https://github.com/gjccing/orcell",
             codexEnvironmentId: process.env.ORCELL_CODEX_ENVIRONMENT_ID ?? "",
             human: "discord",
             notifyDiscord: true,
@@ -145,7 +137,7 @@
           import { invoke, unschedule, wait } from "orcell/runtime";
 
           export default async function ({ handle, state, start }) {
-            for (const id of ["develop", "checkCandidate", "repair", "publish"]) unschedule(id);
+            for (const id of ["develop", "checkCandidate", "checkFixLimit", "publish"]) unschedule(id);
             const call = (id, fields = {}) => wait(invoke(id, { request: { handle, ...fields } }));
 
             if (start.reason) return { ok: false, reason: start.reason };
@@ -161,7 +153,9 @@
             let failure = start.next === "fix" ? { source: start.source, state } : null;
             while (true) {
               if (failure) {
-                const fixed = await call("repair", failure);
+                const limit = await call("checkFixLimit", failure);
+                if (!limit.ok) return limit;
+                const fixed = await call("develop", { extras: { fix: true, source: failure.source } });
                 if (!fixed.ok) return fixed;
                 start = { next: "sync" };
               }
@@ -177,19 +171,24 @@
       </step>
 
       <scope id="develop">
-        <description>Plan locally, ask for human decisions when required, then develop in the cloud.</description>
+        <description>Plan new work locally. Repairs skip planning and reuse the same developer step and session.</description>
         <input name="request"/>
         <step id="planThenDevelop">
           <input name="request"><![CDATA[input.request]]></input>
           <![CDATA[
             import { invoke, unschedule, wait } from "orcell/runtime";
 
-            export default async function ({ request: { handle } }) {
+            export default async function ({ request: { handle, extras } }) {
               for (const id of ["planner", "human", "developer"]) unschedule(id);
               const call = (id, request = {}) => wait(invoke(id, { request: { handle, ...request } }));
+              if (extras?.fix) return call("developer", { extras });
+
               let planned = await call("planner");
               if (planned.reason === "pending_decision" || planned.state?.pendingDecision) {
-                planned = await call("human", { planned });
+                // The human step resumes this planner after the answer.
+                planned = await call("human", {
+                  planned, handle: { ...handle, settings: planned.context.settings }
+                });
               }
               if (!planned.ok) return planned;
               return await call("developer", { prompt: planned.prompt });
@@ -198,6 +197,8 @@
         </step>
 
         <step id="planner" src="./steps/workflow-stage.mjs">
+          <input name="provider"><![CDATA["codex"]]></input>
+          <input name="model"><![CDATA[undefined]]></input>
           <input name="stage"><![CDATA["planner"]]></input>
           <input name="request"/>
         </step>
@@ -208,6 +209,11 @@
         </step>
 
         <step id="developer" src="./steps/workflow-stage.mjs">
+          <input name="provider"><![CDATA["cursor"]]></input>
+          <input name="model"><![CDATA[undefined]]></input>
+          <input name="providerSwitch"><![CDATA["wait"]]></input>
+          <input name="fallbackProvider"><![CDATA["codex"]]></input>
+          <input name="fallbackModel"><![CDATA["codex-mini"]]></input>
           <input name="stage"><![CDATA["developer"]]></input>
           <input name="request"/>
         </step>
@@ -272,6 +278,8 @@
         </step>
 
         <step id="review" src="./steps/workflow-stage.mjs">
+          <input name="provider"><![CDATA["codex"]]></input>
+          <input name="model"><![CDATA[undefined]]></input>
           <input name="stage"><![CDATA["review"]]></input>
           <input name="request"/>
         </step>
@@ -279,37 +287,19 @@
         <output><![CDATA[nodes.checkUntilReview]]></output>
       </scope>
 
-      <scope id="repair">
-        <description>Use the developer session for both failed checks and requested review changes.</description>
+      <step id="checkFixLimit">
         <input name="request"/>
-
-        <step id="checkFixLimit">
-          <input name="request"><![CDATA[input.request]]></input>
-          <![CDATA[
-            import { unschedule } from "orcell/runtime";
-
-            export default function ({ request: { handle, state, failure } }) {
-              const fixes = state.history.filter(event =>
-                event.phase === state.currentPhase && event.event === "outcome" &&
-                event.actionId?.startsWith("fix-") && event.outcome?.result === "completed"
-              );
-              if (fixes.length < handle.settings.maxFixRounds) return { ok: true };
-              unschedule("fix");
-              return failure ?? { ok: false, reason: "fix_limit" };
-            }
-          ]]>
-        </step>
-
-        <step id="fix" src="./steps/workflow-stage.mjs">
-          <input name="stage"><![CDATA["developer"]]></input>
-          <input name="request"><![CDATA[({
-            handle: input.request.handle,
-            extras: { fix: true, source: input.request.source }
-          })]]></input>
-        </step>
-
-        <output><![CDATA[nodes.checkFixLimit.ok ? nodes.fix : nodes.checkFixLimit]]></output>
-      </scope>
+        <![CDATA[
+          export default function ({ request: { handle, state, failure } }) {
+            const fixes = state.history.filter(event =>
+              event.phase === state.currentPhase && event.event === "outcome" &&
+              event.actionId?.startsWith("fix-") && event.outcome?.result === "completed"
+            );
+            if (fixes.length < handle.settings.maxFixRounds) return { ok: true };
+            return failure ?? { ok: false, reason: "fix_limit" };
+          }
+        ]]>
+      </step>
 
       <step id="publish" src="./steps/workflow-stage.mjs">
         <input name="stage"><![CDATA["publish"]]></input>

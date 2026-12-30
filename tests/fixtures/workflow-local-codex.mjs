@@ -22,6 +22,9 @@ writeFileSync(
 );
 appendFileSync(join(fixtureDirectory, "local-launches.log"), `${process.pid}\n`);
 
+const modelFlag = process.argv.indexOf("-m");
+appendFileSync(join(fixtureDirectory, "local-models.log"),
+  (modelFlag === -1 ? "default" : process.argv[modelFlag + 1]) + "\n");
 const launches = launchCount(fixtureDirectory);
 if (stdin.includes("Role: planner")) {
   if (mode === "decision" && launches === 1) {

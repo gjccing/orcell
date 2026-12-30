@@ -1,3 +1,4 @@
+import { reportConversation } from "./workflow-diagnostics.mjs";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
@@ -933,6 +934,7 @@ async function invokeRole(request, state, signal, invocation) {
   if (!completed.ok) {
     return completed;
   }
+  if (verified.ok) reportConversation(invocation.stage, request.provider, request.cloud === true, verified.record.sessionId);
 
   if (!adapterResult.ok || !interpreted.ok) {
     const failure = await failureFromAudit(request, completed.state);

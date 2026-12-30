@@ -217,7 +217,7 @@ async function cursorFetch(url, init, extras, cloud, fixtureDirectory) {
   const path = new URL(url).pathname + new URL(url).search;
   if (path.startsWith("/v1/environments")) {
     return jsonResponse(200, {
-      items: [{ id: "env-orcell", name: "Orcell", repos: [] }],
+      items: [{ id: "env-orcell", name: "Orcell", repos: [{ url: "https://github.com/gjccing/orcell.git" }] }],
     });
   }
   if (init.method === "POST" && path === "/v1/agents") {
@@ -228,6 +228,7 @@ async function cursorFetch(url, init, extras, cloud, fixtureDirectory) {
     const ids = cursorIds(cloud.launches);
     cloud.sessions.push(ids.agent);
     const body = JSON.parse(init.body);
+    cloud.initialModel = body.model?.id;
     cloud.phase = readPhase(body.prompt?.text ?? "");
     publishCursorCandidate(extras, fixtureDirectory, body.prompt?.text ?? "");
     cloud.current = ids;
@@ -239,6 +240,7 @@ async function cursorFetch(url, init, extras, cloud, fixtureDirectory) {
     cloud.sessions.push(agent);
     const ids = { agent, run: cursorIds(cloud.launches).run };
     const body = JSON.parse(init.body);
+    assert.equal(body.model, undefined);
     cloud.phase = readPhase(body.prompt?.text ?? "");
     publishCursorCandidate(extras, fixtureDirectory, body.prompt?.text ?? "");
     cloud.current = ids;
@@ -336,6 +338,7 @@ function settings(repo, extras = {}) {
     remote: "origin",
     branch: "main",
     cursorEnvironmentName: "Orcell",
+    repositoryUrl: "https://github.com/gjccing/orcell",
     codexEnvironmentId: "env-codex-1",
     human: extras.human ?? "discord",
     notifyDiscord: true,
@@ -355,12 +358,34 @@ async function runWorkflow(repo, extras = {}) {
   const configuration = settings(repo, extras);
   delete configuration.clock;
   const original = await readFile(workflowXml, "utf8");
-  const xml = original.replace(
+  const shared = { ...configuration };
+  for (const role of ["planner", "developer", "reviewer", "fallback"]) {
+    delete shared[role + "Provider"];
+    delete shared[role + "Model"];
+  }
+  delete shared.providerSwitch;
+  let xml = original.replace(
     /export default function \(\) \{[\s\S]*?\n        \}/,
-    () => `export default function () { return ${JSON.stringify(configuration)}; }`,
+    () => `export default function () { return ${JSON.stringify(shared)}; }`,
   ).replace('<input name="planPath"><![CDATA[input.planPath]]></input>',
     () => `<input name="cwd"><![CDATA[${JSON.stringify(repo.root)}]]></input>
       <input name="planPath"><![CDATA[input.planPath]]></input>`);
+  for (const [id, role] of [["planner", "planner"], ["developer", "developer"], ["review", "reviewer"]]) {
+    const start = xml.indexOf(`<step id="${id}"`);
+    const end = xml.indexOf("</step>", start);
+    let block = xml.slice(start, end);
+    const fields = { provider: configuration[role + "Provider"], model: configuration[role + "Model"] };
+    if (id === "developer") {
+      for (const key of ["providerSwitch", "fallbackProvider", "fallbackModel"]) fields[key] = configuration[key];
+    }
+    for (const [key, value] of Object.entries(fields)) {
+      const marker = `<input name="${key}"><![CDATA[`;
+      assert.ok(block.includes(marker), id + " missing " + key);
+      const offset = block.indexOf(marker) + marker.length;
+      block = block.slice(0, offset) + (JSON.stringify(value) ?? "undefined") + block.slice(block.indexOf("]]>", offset));
+    }
+    xml = xml.slice(0, start) + block + xml.slice(end);
+  }
   try {
     await writeFile(fixtureXml, xml, { flag: "wx" });
     const artifact = await buildWorkflow(fixtureXml, artifactDirectory);
@@ -401,6 +426,22 @@ test("runs a full phase loop with fixture agents", async () => {
       assert.equal(result.status, "completed");
       assert.equal(git(repo.root, ["rev-parse", "HEAD"]), git(repo.remote, ["rev-parse", "main"]));
     }, { remote: repo.remote });
+  });
+});
+
+test("each XML step selects its own model and repairs reuse the developer session", async () => {
+  await withRepo(async repo => {
+    await withFixtures(async ({ fixtureDirectory, cloud }) => {
+      const result = await runWorkflow(repo, { remote: repo.remote, settings: {
+        plannerModel: "fixture-plan-model", developerModel: "fixture-code-model", reviewerModel: "fixture-review-model",
+      } });
+      assert.equal(result.ok, true, result.reason);
+      const models = (await readFile(join(fixtureDirectory, "local-models.log"), "utf8")).trim().split("\n");
+      assert.deepEqual(models, ["fixture-plan-model", "fixture-review-model"]);
+      assert.equal(cloud.initialModel, "fixture-code-model");
+      assert.equal(cloud.sessions.length, 2);
+      assert.equal(cloud.sessions[0], cloud.sessions[1]);
+    }, { remote: repo.remote, failThenFix: true });
   });
 });
 
@@ -536,9 +577,11 @@ test("falls back to a new Codex session when configured", async () => {
 
 test("accepts a Discord human answer from the configured user", async () => {
   await withRepo(async (repo) => {
-    await withFixtures(async () => {
-      const result = await runWorkflow(repo, { remote: repo.remote });
+    await withFixtures(async ({ fixtureDirectory }) => {
+      const result = await runWorkflow(repo, { remote: repo.remote, settings: { plannerModel: "fixture-planner" } });
       assert.equal(result.ok, true, result.reason);
+      const models = await readFile(join(fixtureDirectory, "local-models.log"), "utf8");
+      assert.deepEqual(models.trim().split("\n"), ["fixture-planner", "fixture-planner", "default"]);
     }, {
       remote: repo.remote,
       localMode: "decision",

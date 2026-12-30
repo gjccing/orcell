@@ -16,7 +16,19 @@ import {
 
 export default async function workflowStage(input) {
   const stage = input.request?.extras?.fix ? "fix" : input.stage;
-  return diagnose(stage, input.request, () => execute(input));
+  const request = withStepSettings(input);
+  return diagnose(stage, request, () => execute({ ...input, request }));
+}
+
+// Apply only this invocation's role settings. Sibling steps keep their own handle.
+function withStepSettings({ stage, request, provider, model, providerSwitch, fallbackProvider, fallbackModel }) {
+  const role = stage === "review" ? "reviewer" : stage;
+  if (!["planner", "developer", "reviewer"].includes(role) || provider === undefined) return request;
+  const settings = { ...request.handle.settings, [role + "Provider"]: provider, [role + "Model"]: model };
+  if (role === "developer") {
+    Object.assign(settings, { providerSwitch, fallbackProvider, fallbackModel });
+  }
+  return { ...request, handle: { ...request.handle, settings } };
 }
 
 async function execute(input) {

@@ -48,6 +48,7 @@ export async function resolveCursorCloudEnvironment(request, signal) {
     ok: true,
     environmentId: environment.id,
     environmentName: environment.name,
+    primaryRepository: environment.repoFile?.url ?? environment.repos?.[0]?.url,
     repos: Array.isArray(environment.repos) ? environment.repos : [],
   };
 }

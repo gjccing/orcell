@@ -70,6 +70,14 @@ export default async function cursorCloudAdapter(input) {
     if (!resolved.ok) {
       return finish(audit, unknownFailure(resolved.reason), startedAt);
     }
+    if (input.repositoryUrl) {
+      const canonical = url => typeof url === "string"
+        ? url.trim().replace(/\/$/, "").replace(/\.git$/i, "").toLowerCase() : "";
+      const primary = resolved.primaryRepository;
+      if (!primary || canonical(primary) !== canonical(input.repositoryUrl)) {
+        return finish(audit, unknownFailure("cursor_repository_mismatch"), startedAt);
+      }
+    }
   }
 
   let result;

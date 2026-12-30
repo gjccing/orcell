@@ -1,3 +1,5 @@
+import { isCursorCloudAgentId, isCursorSessionId as isUuid } from "./request.mjs";
+
 // Keep diagnostic fields bounded. Provider output, prompts, settings and credentials
 // belong outside the shareable stage summary.
 const hints = {
@@ -7,6 +9,7 @@ const hints = {
   initial_baseline_mismatch: "Compare git status and HEAD with the remote branch.",
   unfinished_intent: "Reconcile the pending action before retrying. Keep the checkpoint.",
   plan_changed: "Restore the original plan for this run.",
+  cursor_repository_mismatch: "Check the primary repository of the named Cursor environment.",
   environment_unconfirmed: "Check Cursor environment visibility and name.",
   budget_exhausted: "Review usage before authorizing more calls.",
   retry_limit: "Inspect the last action and attempt limit before retrying.",
@@ -45,7 +48,7 @@ function emit(stage, status, input, result, error, elapsedMs) {
       candidate: code(state?.candidateSha), remaining: state?.budget?.remaining,
       reason, hint: Object.hasOwn(hints, reason) ? hints[reason] : undefined,
       configuredProvider: code(provider),
-      detail: /^(http_[0-9]{3}|missing_credentials|environment_unconfirmed|invalid_session|unknown_run_status|cloud_interface_unconfirmed|environment_id_required|evidence_missing)$/.test(detail) ? detail : undefined,
+      detail: /^(http_[0-9]{3}|cursor_repository_mismatch|missing_credentials|environment_unconfirmed|invalid_session|unknown_run_status|cloud_interface_unconfirmed|environment_id_required|evidence_missing)$/.test(detail) ? detail : undefined,
       check: ["pnpm install --frozen-lockfile", "pnpm run typecheck", "pnpm run build", "pnpm test"].includes(check?.command) ? check.command : undefined,
       providerFailure: code(result?.failure?.kind), verdict: code(result?.verdict),
       retryAt: result?.resumeAt ?? result?.failure?.retryAt ?? undefined,
@@ -70,5 +73,18 @@ export async function diagnose(stage, input, operation) {
   } catch (error) {
     emit(stage, "threw", input, undefined, error, Date.now() - started);
     throw error;
+  }
+}
+
+export function reportConversation(role, provider, cloud, sessionId) {
+  try {
+    if (cloud && provider === "cursor" && isCursorCloudAgentId(sessionId)) {
+      console.error(`[Orcell/${role}] cursor://anysphere.cursor-deeplink/background-agent?bcId=${sessionId}`);
+      console.error(`[Orcell/${role}] https://cursor.com/agents/${sessionId}`);
+    } else if (!cloud && provider === "codex" && isUuid(sessionId)) {
+      console.error(`[Orcell/${role}] codex://threads/${sessionId}`);
+    }
+  } catch {
+    // The invocation has already been checkpointed. Logging must not trigger a retry.
   }
 }

@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { loadPlan } from "../development/lib/plan.mjs";
-import { diagnose } from "../development/lib/workflow-diagnostics.mjs";
+import { diagnose, reportConversation } from "../development/lib/workflow-diagnostics.mjs";
 
 test("self-hosting plan loads in build order", async () => {
   const result = await loadPlan(fileURLToPath(new URL("../development/plans/self-hosting.md", import.meta.url)));
@@ -61,4 +61,39 @@ test("a blocked launch reports the same failure to stderr and JSONL without prin
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }
+});
+
+test("IDE links distinguish local threads from cloud agents and reject malformed IDs", t => {
+  const lines = [];
+  t.mock.method(console, "error", line => lines.push(line));
+  const id = "11111111-1111-4111-8111-111111111111";
+  reportConversation("planner", "codex", false, id);
+  reportConversation("review", "codex", false, id);
+  reportConversation("implement", "cursor", true, "bc-" + id);
+  reportConversation("fix", "codex", true, id);
+  reportConversation("review", "codex", false, id + "?bad");
+  assert.deepEqual(lines, [
+    "[Orcell/planner] codex://threads/" + id,
+    "[Orcell/review] codex://threads/" + id,
+    "[Orcell/implement] cursor://anysphere.cursor-deeplink/background-agent?bcId=bc-" + id,
+    "[Orcell/implement] https://cursor.com/agents/bc-" + id,
+  ]);
+});
+
+test("Cursor rejects a named environment with an unrelated primary repo before launching", async t => {
+  const { setCursorCloudTransportForTest } = await import("../development/lib/cloud-cursor.mjs");
+  const { default: invoke } = await import("../development/steps/cursor-cloud.mjs");
+  const methods = [];
+  t.after(() => setCursorCloudTransportForTest(null));
+  const repositoryUrl = "https://github.com/gjccing/orcell";
+  setCursorCloudTransportForTest({ fetch: async (_url, init) => {
+    methods.push(init.method);
+    return { ok: true, status: 200, text: async () => JSON.stringify({ items: [{
+      id: "env", name: "Orcell", repos: [{ url: repositoryUrl }, { url: "https://github.com/example/other" }],
+      repoFile: { url: "https://github.com/example/other", path: "config/environment.json" }
+    }] }) };
+  } });
+  const result = await invoke({ cwd: process.cwd(), apiKey: "fixture", prompt: "test", environmentName: "Orcell", repositoryUrl });
+  assert.deepEqual(methods, ["GET"]);
+  assert.equal(result.failure.detail, "cursor_repository_mismatch");
 });
