@@ -1,5 +1,5 @@
 import type { RuntimeOwner } from "./runtime-binding.js";
-import type { Trace } from "./observability.js";
+import type { DefinitionInfo, Trace } from "./observability.js";
 import { randomUUID } from "node:crypto";
 import { createContext, type Context } from "./context.js";
 import {
@@ -56,12 +56,12 @@ function closedOwner(instanceId: string, status: ContainerStatus): RuntimeOwner 
   };
 }
 
-function createContainer(trace?: Trace, parentId?: string) {
+function createContainer(trace?: Trace, parentId?: string, definition?: DefinitionInfo) {
   const instanceId = randomUUID();
   const registry = createNodeRegistry();
   const context = createContext();
   const tasks = createTaskRegistry(instanceId, registry, trace);
-  const observation = trace?.container(instanceId, parentId);
+  const observation = trace?.container(instanceId, parentId, definition);
   const resources = createResourceRegistry(observation);
   let owner: RuntimeOwner;
   const scheduler = createSequentialScheduler(context, registry, tasks, () => owner);
@@ -75,8 +75,10 @@ export function createWorkflowInstance(
   sourcePath: string,
   trace?: Trace,
   parentInstanceId?: string,
+  definitionIdentity?: string,
 ): WorkflowInstance {
-  const container = createContainer(trace, parentInstanceId);
+  const container = createContainer(trace, parentInstanceId,
+    definitionIdentity ? { sourcePath, definitionIdentity } : undefined);
   if (parentInstanceId === undefined) trace?.attach(container.lifecycle);
   return { kind: "workflow", sourcePath, ...container };
 }

@@ -4,10 +4,11 @@ import { transformWorkflow } from "../dist/model-transform.js";
 import { parseXml } from "../dist/xml-parse.js";
 import { generateFunctionModules } from "../dist/function-module-generator.js";
 
-import { mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
+import { replayRunEvents } from "orcell/events";
 import { buildWorkflow, CancellationError, runWorkflow, startWorkflow, validateWorkflow } from "orcell";
 
 test("only explicit XML paths and file URLs are workflow sources", () => {
@@ -272,4 +273,80 @@ test("child background and resource failures fail the calling task and root", as
     assert.equal(snapshot.totals.tasks.failed, failedTasks);
     assert.equal(snapshot.totals.tasks.cancelled, 3 - failedTasks);
   }
+});
+
+test("one definition, ordered sink and replay preserve call sites, instances and distinct static keys", async t => {
+  const { dir, source, build } = await project(t, `<workflow>
+    <step id="same" src="./sub/child.xml"/>
+    <step id="driver" src="./driver.mjs"/>
+    <step id="again" src="./sub/child.xml"/>
+    <output>nodes.same</output>
+  </workflow>`, {
+    "sub/child.xml": `<workflow>
+      <step id="same" src="../leaf.xml"/>
+      <output>nodes.same</output>
+    </workflow>`,
+    "leaf.xml": '<workflow><step id="same" src="./leaf.mjs"/><output>nodes.same</output></workflow>',
+    "leaf.mjs": "export default () => 10",
+    "driver.mjs": `
+      import { invoke, wait } from "orcell/runtime";
+      export default () => Promise.all([wait(invoke("same")), wait(invoke("same"))]);`,
+  });
+  const { entryPath } = await build();
+  const seen = [];
+  let closes = 0;
+  const handle = startWorkflow(entryPath, {}, {
+    logDirectory: dir, includeValues: true, historyLimit: Infinity,
+    eventSink: {
+      async write(event) { await new Promise(setImmediate); seen.push(event.sequence); },
+      close() { closes++; },
+    },
+  });
+  assert.equal(await handle.result, 10);
+  const snapshot = handle.getRunSnapshot();
+  const { history, nodes, tasks, containers } = snapshot;
+  assert.equal(history.filter(e => e.type === "workflow.started").length, 1);
+  assert.equal(history.filter(e => e.type === "workflow.input").length, 1);
+  assert.equal(history.filter(e => e.type === "workflow.definition").length, 1);
+  assert.equal(history.filter(e => /^workflow\.(failed|cancelled|completed)$/.test(e.type)).length, 1);
+  assert.equal(history.at(-1).type, "workflow.completed");
+  assert.ok(history.every((e, i) => e.runId === handle.runId && e.sequence === i + 1 && e.schemaVersion === 2));
+  assert.deepEqual(seen, history.map(e => e.sequence));
+  assert.equal(closes, 1);
+  assert.equal(snapshot.sourcePath, source);
+  assert.equal(snapshot.definitionIdentity, snapshot.programIdentity);
+  const same = nodes.filter(n => n.nodeId === "same");
+  assert.equal(new Set(same.map(n => n.definitionIdentity)).size, 3);
+  assert.equal(new Set(same.map(n => n.nodeKey)).size, 3);
+  assert.equal(nodes.length, 5);
+  assert.ok(nodes.every(n => n.line && n.column && n.sourcePath && !n.active));
+  const root = same.find(n => n.sourcePath === source);
+  assert.equal(root.definitionIdentity, snapshot.definitionIdentity);
+  assert.equal(root.visits, 3);
+  assert.equal(root.childSourcePath, await realpath(join(dir, "sub/child.xml")));
+  assert.equal(root.childDefinitionIdentity, nodes.find(n => n.nodeId === "again").childDefinitionIdentity);
+  assert.equal(root.childDefinitionIdentity, same.find(n => n.sourcePath === root.childSourcePath).definitionIdentity);
+  assert.ok(same.filter(n => n !== root).every(n => n.visits === 4));
+  assert.equal(containers.length, 9);
+  assert.equal(new Set(containers.map(c => c.instanceId)).size, 9);
+  const calls = containers.filter(c => c.parentInstanceId);
+  assert.equal(new Set(calls.map(c => c.taskId)).size, 8);
+  for (const c of calls) {
+    const task = tasks.find(task => task.taskId === c.taskId);
+    const ref = nodes.find(n => n.nodeKey === task.nodeKey);
+    assert.equal(c.parentInstanceId, task.ownerInstanceId);
+    assert.equal(c.definitionIdentity, ref.childDefinitionIdentity);
+    assert.equal(c.sourcePath, ref.childSourcePath);
+    assert.ok(!Object.hasOwn(ref, "export"));
+    assert.ok(!Object.hasOwn(task, "stepIdentity"));
+  }
+  assert.equal((await readdir(dir)).filter(f => f.endsWith(".jsonl")).length, 1);
+  assert.deepEqual(await replayRunEvents(handle.logPath), snapshot);
+  await writeFile(join(dir, "leaf.xml"), "<workflow><output>11</output></workflow>");
+  const next = startWorkflow((await build()).entryPath, {}, { logPath: false });
+  assert.equal(await next.result, 11);
+  const after = next.getRunSnapshot();
+  assert.equal(after.definitionIdentity, snapshot.definitionIdentity);
+  const leafId = list => list.find(n => n.src === "../leaf.xml").childDefinitionIdentity;
+  assert.notEqual(leafId(after.nodes), leafId(nodes));
 });

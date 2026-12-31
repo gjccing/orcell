@@ -1,7 +1,7 @@
 import type { TaskIdentity } from "./runtime/task.js";
 import { createReadStream } from "node:fs";
 import type { EventSink } from "./runtime/observability.js";
-import type { NodeInfo, WorkflowEvent } from "./runtime/observability.js";
+import type { DefinitionInfo, NodeInfo, WorkflowEvent } from "./runtime/observability.js";
 
 export type { WorkflowEvent, NodeInfo, EventSink };
 
@@ -65,7 +65,7 @@ export type TaskRecord = TaskIdentity & Execution & {
   outputOmitted?: string;
 };
 
-export type ContainerRecord = Execution & {
+export type ContainerRecord = Execution & DefinitionInfo & {
   instanceId: string;
   parentInstanceId?: string;
   taskId?: string;
@@ -178,6 +178,7 @@ export class RunStateProjector {
         break;
       case "container.started":
         this.containers.start(e.instanceId, {
+          ...(e.definitionIdentity && { sourcePath: e.sourcePath, definitionIdentity: e.definitionIdentity }),
           instanceId: e.instanceId, parentInstanceId: e.parentInstanceId,
           taskId: e.taskId, status: "running", startedAt: e.timestamp, returned: false,
         });

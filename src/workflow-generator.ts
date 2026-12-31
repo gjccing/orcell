@@ -27,6 +27,7 @@ export type ExternalStepModuleReference = {
 
 export type WorkflowGeneratorOptions = {
   readonly child?: boolean;
+  readonly children?: ReadonlyMap<string, GeneratedWorkflow>;
   readonly links?: ReadonlyMap<StepNode, string>;
   readonly runtimeModuleSpecifier: string;
   readonly resolveExternalStepModule: (
@@ -35,12 +36,16 @@ export type WorkflowGeneratorOptions = {
 };
 
 export type GeneratedWorkflow = {
+  readonly catalog: readonly NodeInfo[];
+  readonly definitionIdentity: string;
   readonly sourcePath: string;
   readonly entrySource: string;
   readonly modules: FunctionModulePlan;
 };
 
 type GenerationState = {
+  readonly definitionIdentity: string;
+  readonly sourcePath: string;
   readonly modulesByPath: Map<string, FunctionModule>;
   readonly options: WorkflowGeneratorOptions;
   readonly declarations: string[];
@@ -55,6 +60,8 @@ export function generateWorkflow(
 
   const modules = generateFunctionModules(workflow);
   const state: GenerationState = {
+    definitionIdentity: createHash("sha256").update(JSON.stringify(workflow)).digest("hex"),
+    sourcePath: workflow.sourcePath,
     modulesByPath: indexModules(modules),
     options,
     declarations: [],
@@ -69,7 +76,14 @@ export function generateWorkflow(
   );
   emitExecutableDeclarations(state, workflow.children, []);
 
+  if (!options.child && options.children) {
+    for (const child of options.children.values()) {
+      for (const node of child.catalog) state.catalog.push(node);
+    }
+  }
   return {
+    catalog: state.catalog,
+    definitionIdentity: state.definitionIdentity,
     sourcePath: workflow.sourcePath,
     entrySource: renderEntryModule(workflow, state),
     modules,
@@ -106,21 +120,21 @@ function emitExecutableDeclarations(
 ): void {
   for (const [index, child] of children.entries()) {
     const path = [...parentPath, index];
-    state.catalog.push({
-      nodeKey: pathKey(path),
+    const nodeKey = state.options.child ? `${state.definitionIdentity}:${pathKey(path)}` : pathKey(path);
+    const info: NodeInfo = {
+      nodeKey,
+      sourcePath: state.sourcePath,
+      definitionIdentity: state.definitionIdentity,
       nodeKind: child.kind,
       nodeId: child.id,
       ...child.location,
-      ...(child.kind === "step" && {
-        src: child.source.src,
-        export: child.source.export ?? "default",
-      }),
-    });
+    };
+    state.catalog.push(info);
     if (child.kind === "scope") {
-      emitScopeDeclarations(state, child, path);
+      emitScopeDeclarations(state, child, path, nodeKey);
       continue;
     }
-    emitStepDeclarations(state, child, path);
+    emitStepDeclarations(state, child, path, info);
   }
 }
 
@@ -128,30 +142,37 @@ function emitScopeDeclarations(
   state: GenerationState,
   scope: ScopeNode,
   path: readonly number[],
+  nodeKey: string,
 ): void {
   const id = identifier(path);
   emitContainerBindings(state, id, scope.inputs, scope.outputs);
   emitExecutableDeclarations(state, scope.children, path);
-  state.declarations.push(renderScopeRegistration(scope, path));
+  state.declarations.push(renderScopeRegistration(scope, path, nodeKey));
 }
 
 function emitStepDeclarations(
   state: GenerationState,
   step: StepNode,
   path: readonly number[],
+  info: NodeInfo,
 ): void {
   const id = identifier(path);
   state.declarations.push(
     `const inputs_${id} = ${generateInputBindings(step.inputs)};`,
   );
+  info.src = step.source.src;
   if (step.source.kind === "workflow") {
     const file = state.options.links?.get(step);
-    if (!file) throw new Error(`Unresolved workflow: ${step.source.src}`);
+    const child = file && state.options.children?.get(file);
+    if (!child) throw new Error(`Unresolved workflow: ${step.source.src}`);
+    info.childSourcePath = child.sourcePath;
+    info.childDefinitionIdentity = child.definitionIdentity;
     state.declarations.push(`import { runChild as child_${id} } from ${JSON.stringify("./" + file)};`);
   } else {
+    info.export = step.source.export ?? "default";
     state.declarations.push(renderStepModule(state, path));
   }
-  state.declarations.push(renderStepRegistration(step, path));
+  state.declarations.push(renderStepRegistration(step, path, info.nodeKey));
 }
 
 function emitContainerBindings(
@@ -201,10 +222,10 @@ function moduleHref(resolved: string | URL): string {
   return resolved.href;
 }
 
-function renderStepRegistration(step: StepNode, path: readonly number[]): string {
+function renderStepRegistration(step: StepNode, path: readonly number[], key: string): string {
   const id = identifier(path);
   const node = renderRegisteredNode({
-    key: pathKey(path),
+    key,
     id: step.id,
     kind: "step",
     execute: [
@@ -234,6 +255,7 @@ function renderStepRegistration(step: StepNode, path: readonly number[]): string
 function renderScopeRegistration(
   scope: ScopeNode,
   path: readonly number[],
+  key: string,
 ): string {
   const id = identifier(path);
   const childRegistrations = scope.children
@@ -245,7 +267,7 @@ function renderScopeRegistration(
       : `const child = createScopeInstance(owner, ${JSON.stringify(scope.id)});`;
 
   const node = renderRegisteredNode({
-    key: pathKey(path),
+    key,
     id: scope.id,
     kind: "scope",
     execute: [
@@ -300,7 +322,7 @@ function renderEntryModule(
   workflow: WorkflowNode,
   state: GenerationState,
 ): string {
-  const definitionIdentity = createHash("sha256").update(JSON.stringify(workflow)).digest("hex");
+  const identity = JSON.stringify(state.definitionIdentity);
   const registrations = workflow.children
     .map((_, index) => `        register_${identifier([index])}(instance);`)
     .join("\n");
@@ -329,7 +351,7 @@ function renderEntryModule(
     ...(state.options.child ? [
       "export function runChild(supplied, signal, trace, parentInstanceId) {",
       // Record the calling task before clearing its binding for child evaluators.
-      `  const instance = createWorkflowInstance(${JSON.stringify(workflow.sourcePath)}, trace, parentInstanceId);`,
+      `  const instance = createWorkflowInstance(${JSON.stringify(workflow.sourcePath)}, trace, parentInstanceId, ${identity});`,
       "  return runWithoutRuntimeContext(() => {",
     ] : [
       "export default async function runWorkflow(",
@@ -340,7 +362,7 @@ function renderEntryModule(
       '    throw new Error("Workflow entry belongs to a different Orcell runtime");',
       "  }",
       "  return runWithoutRuntimeContext(async () => {",
-      `    trace?.definition?.(${JSON.stringify(workflow.sourcePath)}, ${JSON.stringify(state.catalog)}, ${JSON.stringify(definitionIdentity)});`,
+      `    trace?.definition?.(${JSON.stringify(workflow.sourcePath)}, ${JSON.stringify(state.catalog)}, ${identity});`,
       `    const instance = createWorkflowInstance(${JSON.stringify(workflow.sourcePath)}, trace);`,
     ]),
     "    return instance.lifecycle.run({",

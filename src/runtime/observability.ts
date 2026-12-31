@@ -14,7 +14,14 @@ import type { ContainerLifecycle } from "./container-lifecycle.js";
 import type { TaskIdentity, TaskOutcome } from "./task.js";
 
 type Terminal = "completed" | "failed" | "cancelled";
-export type NodeInfo = {
+export type DefinitionInfo = {
+  sourcePath?: string;
+  definitionIdentity?: string;
+};
+
+export type NodeInfo = DefinitionInfo & {
+  childSourcePath?: string;
+  childDefinitionIdentity?: string;
   nodeKey: string;
   nodeId?: string;
   nodeKind: "scope" | "step";
@@ -24,7 +31,7 @@ export type NodeInfo = {
   export?: string;
 };
 
-type ContainerInfo = {
+type ContainerInfo = DefinitionInfo & {
   instanceId: string;
   parentInstanceId?: string;
   taskId?: string;
@@ -254,9 +261,9 @@ export function createTrace(entryPath: string, options: ObservationOptions, moni
     definition(sourcePath: string, nodes: NodeInfo[], definitionIdentity: string) {
       emit({ type: "workflow.definition", sourcePath, definitionIdentity, programIdentity: definitionIdentity, nodes, nodeVersion: process.version, pid: process.pid });
     },
-    container(instanceId: string, parentInstanceId?: string) {
+    container(instanceId: string, parentInstanceId?: string, definition?: DefinitionInfo) {
       const taskId = getRuntimeContext()?.taskId;
-      const fields = { instanceId, ...(parentInstanceId && { parentInstanceId }), ...(taskId && { taskId }) };
+      const fields = { ...definition, instanceId, ...(parentInstanceId && { parentInstanceId }), ...(taskId && { taskId }) };
       const start = performance.now();
       let outputStart = 0;
       emit({ ...fields, type: "container.started" });
