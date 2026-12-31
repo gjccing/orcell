@@ -17,10 +17,11 @@ export function splitPaths(output) {
   return output.split("\0").filter(Boolean);
 }
 
-export function readRepository(ref) {
+export function readRepository(ref, scope = paths) {
+  if (ref) ref = git("rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`).trim();
   const files = ref
-    ? splitPaths(git("ls-tree", "-rz", "--name-only", ref, "--", ...paths))
-    : splitPaths(git("ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", ...paths));
+    ? splitPaths(git("ls-tree", "-rz", "--name-only", ref, "--", ...scope))
+    : splitPaths(git("ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", ...scope));
   const trackedInputs = /\.(?:[cm]?[jt]s|xml)$|^(?:package\.json|pnpm-lock\.yaml|tsconfig\.json)$/;
   return new Map([...new Set(files)].filter(file => trackedInputs.test(file)).flatMap(file => {
     if (ref) return [[file, git("show", `${ref}:${file}`)]];

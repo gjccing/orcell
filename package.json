@@ -23,6 +23,7 @@
   "scripts": {
     "orcell": "node bin/orcell.mjs",
     "repo:map": "node scripts/repository-map.mjs",
+    "check:architecture": "node scripts/check-architecture.mjs",
     "build": "node --input-type=module -e \"import { rmSync } from 'node:fs'; rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.json && node scripts/bootstrap.mjs",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.types.json",
     "test": "pnpm run build && node --test tests/*.test.mjs"

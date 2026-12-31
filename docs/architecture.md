@@ -239,3 +239,23 @@ Only the current phase may be implemented; subsequent phases need separate instr
 | 10 | Integrated MVP acceptance. |
 
 The phase boundaries are planning commitments, not permission to pre-implement interfaces that have not been reviewed. Details left for their owning phase include exact task/error contracts and identifiers, release API, input sibling dependency rules, callback capability conveyance, cancellation/cleanup deadlines, runtime package/module signatures, expression compilation, file grouping limits and source mapping. Macro implementation, self-hosting, cross-language/distributed execution, persistence and Notebook UI are out of MVP scope.
+
+## Development checks
+
+`pnpm check:architecture` checks static layer imports and re-exports, the
+Kernel's XML parser and CLI dependencies, the five core tags, and package XML
+references. It checks package-local targets, Workflow cycles and Step value
+exports without executing Step modules. The Kernel's generated entry loader
+and the compiler's emitted direct-entry CLI fallback are runtime composition
+points, outside the literal module import graph. The Compiler may consume
+Kernel bindings and the host module-resolution adapter.
+
+The command compares package exports and packaging fields, reachable emitted
+declarations, runtime dependency metadata and the lockfile with the Phase
+14.6 baseline. It prints the diff and reports physical TypeScript and XML
+source lines under `src/`. Declaration and lockfile changes are review signals,
+including changes to declarations referenced by public entries and dev-only
+lockfile changes. Use `--base <ref>` to compare against another approved
+baseline. Existing regression tests own lifecycle, isolation, cancellation
+and event semantics. The static check does not follow computed imports or
+interpret generated JavaScript strings.
