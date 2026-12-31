@@ -82,3 +82,35 @@ test("active canonical paths reject cycles through aliases and symlinks", async 
     await assert.rejects(build(), /Circular workflow reference: .*root.xml -> .*child.xml -> .*third.xml -> .*root.xml/);
   }
 });
+
+test("moved artifacts reuse compiled children and preserve each XML module parent without XML at runtime", async t => {
+  const { dir, source, build } = await project(t, "", {
+    "sub/child #.xml": `<workflow>
+      <step id="x" src="./x.mjs"/>
+      <output>[nodes.x, (await import("./expr.mjs")).v]</output>
+    </workflow>`,
+    "x.mjs": 'export default () => "root"',
+    "sub/x.mjs": 'export default () => "child"',
+    "sub/expr.mjs": 'export const v = "expr"',
+  });
+  const path = join(dir, "sub/child #.xml");
+  await symlink(path, join(dir, "alias.xml"));
+  await writeFile(source, `<workflow>
+    <step id="x" src="./x.mjs"/>
+    <step id="a" src="${path}"/>
+    <step id="b" src="${pathToFileURL(path)}"/>
+    <step id="c" src="./alias.xml"/>
+    <output>[nodes.x, nodes.a, nodes.b, nodes.c]</output>
+  </workflow>`);
+  const { directory } = await build();
+  assert.deepEqual((await readdir(directory)).sort(), ["child-0.gen.mjs", "workflow.gen.mjs"]);
+  const moved = join(dir, "new #artifact");
+  await rename(directory, moved);
+  await rm(source);
+  await rm(path);
+  const child = await readFile(join(moved, "child-0.gen.mjs"), "utf8");
+  assert.doesNotMatch(child, /runCli|parseXml/);
+  const entry = join(moved, "workflow.gen.mjs");
+  const pair = ["child", "expr"];
+  assert.deepEqual(await runWorkflow(entry), ["root", pair, pair, pair]);
+});

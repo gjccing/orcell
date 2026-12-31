@@ -55,7 +55,8 @@ function ensureResolutionHook(): void {
   const preloaded = /(?:^|\s)(?:--(?:experimental-)?loader|--import|--require|-r)(?:=|\s|$)/.test(
     [process.env.NODE_OPTIONS, ...process.execArgv].join(" "),
   );
-  if (!preloaded || Number(process.versions.node.split(".")[0]) >= 24) {
+  const [major, minor] = process.versions.node.split(".").map(Number);
+  if (!preloaded || major > 24 || (major === 24 && minor >= 4)) {
     registerHooks({
       load(url, context, nextLoad) {
         const loaded = nextLoad(url, context);
