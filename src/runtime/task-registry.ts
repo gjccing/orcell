@@ -1,6 +1,6 @@
 import type { Trace } from "./observability.js";
 import type { NodeRegistry } from "./node-registry.js";
-import { createTask, type Task, type TaskMode } from "./task.js";
+import { createTask, SettledTask, type Task, type TaskMode } from "./task.js";
 
 export type TaskRegistry = {
   create(nodeKey: string, mode: TaskMode): Task;
@@ -19,8 +19,12 @@ export function createTaskRegistry(
 ): TaskRegistry {
   const active = new Set<Task>();
   let failure: { readonly reason: unknown } | undefined;
-  const tasksById = new Map<string, Task>();
+  const tasksById = new Map<string, Task | SettledTask>();
   const listeners = new Set<() => void>();
+
+  function lookup(record: Task | SettledTask): Task {
+    return record instanceof SettledTask ? record.get() : record;
+  }
 
   function notify(): void {
     for (const listener of [...listeners]) {
@@ -39,13 +43,12 @@ export function createTaskRegistry(
         throw new Error(`Unknown node key: ${nodeKey}`);
       }
 
-      const task = createTask(ownerInstanceId, node, mode, () => {
+      const task = createTask(ownerInstanceId, node, mode, record => {
         active.delete(task);
+        tasksById.set(task.taskId, record);
         if (failure === undefined && task.getStatus() === "failed") {
           const snapshot = task.snapshot();
-          if (snapshot.status === "failed") {
-            failure = Object.freeze({ reason: snapshot.error });
-          }
+          if (snapshot.status === "failed") failure = Object.freeze({ reason: snapshot.error });
         }
         notify();
       }, trace);
@@ -55,10 +58,11 @@ export function createTaskRegistry(
       return task;
     },
     get(taskId) {
-      return tasksById.get(taskId);
+      const record = tasksById.get(taskId);
+      return record && lookup(record);
     },
     list() {
-      return [...tasksById.values()];
+      return Array.from(tasksById.values(), lookup);
     },
     hasActiveTasks() {
       return active.size > 0;

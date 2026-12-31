@@ -64,7 +64,7 @@ export function createTask(
   ownerInstanceId: string,
   node: RegisteredNode,
   mode: TaskMode,
-  onTerminal?: () => void,
+  onTerminal?: (record: SettledTask) => void,
   trace?: Trace,
 ): Task {
   const identity = createIdentity(ownerInstanceId, node, mode);
@@ -87,10 +87,10 @@ export function createTask(
     const outcome = createOutcome(status, result, error, cancellation);
     settleWaiters(waiters, outcome);
     observation?.settle(outcome);
-    onTerminal?.();
+    onTerminal?.(new SettledTask(task, identity, outcome, cancellation));
   }
 
-  return {
+  const task: Task = {
     taskId: identity.taskId,
     signal: controller.signal,
     ...(observation && { recordCommit: observation.committed }),
@@ -175,6 +175,47 @@ export function createTask(
       });
     },
   };
+  return task;
+}
+
+// Only the outcome and identity must survive for repeated waits. Keep the
+// original task and signal observable while a caller still holds either.
+export class SettledTask {
+  private task: WeakRef<Task>;
+  private signal: WeakRef<AbortSignal>;
+
+  constructor(
+    task: Task,
+    private readonly identity: TaskIdentity,
+    private readonly outcome: TaskOutcome,
+    private readonly abortReason?: CancellationError,
+  ) {
+    this.task = new WeakRef(task);
+    this.signal = new WeakRef(task.signal);
+  }
+
+  get(): Task {
+    const original = this.task.deref();
+    if (original) return original;
+    const { identity, outcome, abortReason } = this;
+    const signal = this.signal.deref() ?? (abortReason === undefined
+      ? new AbortController().signal : AbortSignal.abort(abortReason));
+    this.signal = new WeakRef(signal);
+    const view: Task = {
+      taskId: identity.taskId,
+      signal,
+      getStatus: () => outcome.status,
+      snapshot: () => ({ ...identity, ...cloneOutcome(outcome) }),
+      waitForOutcome: () => Promise.resolve(cloneOutcome(outcome)),
+      requestCancellation() {},
+      start: () => assertStatus(outcome.status, "pending", "start"),
+      complete: () => assertStatus(outcome.status, "running", "complete"),
+      fail: () => assertStatus(outcome.status, "running", "fail"),
+      finishCancellation: () => assertStatus(outcome.status, "running", "finish cancellation of"),
+    };
+    this.task = new WeakRef(view);
+    return view;
+  }
 }
 
 function createIdentity(

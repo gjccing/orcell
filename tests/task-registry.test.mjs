@@ -1,3 +1,5 @@
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
@@ -228,4 +230,12 @@ test("cancelling a batch visits the active tasks once despite terminal notificat
   assert.equal(scans, 1);
   assert.equal(owner.tasks.list().length, 100);
   assert.ok(owner.tasks.list().every(task => task.getStatus() === "cancelled"));
+});
+
+test("a long-lived registry releases settled execution objects across 20,000 invocations", () => {
+  const script = fileURLToPath(new URL("./task-memory.mjs", import.meta.url));
+  const result = spawnSync(process.execPath, ["--expose-gc", script], { encoding: "utf8", timeout: 60000 });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /Retained heap bytes \d+/);
 });
