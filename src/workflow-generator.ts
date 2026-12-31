@@ -109,7 +109,10 @@ function emitExecutableDeclarations(
       nodeKind: child.kind,
       nodeId: child.id,
       ...child.location,
-      ...(child.kind === "step" && { src: child.source.src }),
+      ...(child.kind === "step" && {
+        src: child.source.src,
+        export: child.source.export ?? "default",
+      }),
     });
     if (child.kind === "scope") {
       emitScopeDeclarations(state, child, path);

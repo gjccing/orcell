@@ -21,6 +21,7 @@ export type NodeInfo = {
   line?: number;
   column?: number;
   src?: string;
+  export?: string;
 };
 
 type ContainerInfo = {

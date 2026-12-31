@@ -248,6 +248,35 @@ test("links scope output failures to the parent task and instance", async (t) =>
   assert.equal(events.filter(e => e.type === "container.failed").length, 2);
 });
 
+test("definition, live snapshot and replay identify Step exports and accept older v2 logs", async t => {
+  const { entry, logPath, read } = await fixture(t, `
+    <step id="first" src="./functions.mjs"/>
+    <scope id="nested"><step id="second" src="./functions.mjs" export="double"/></scope>`, {
+    "functions.mjs": "export default () => 1; export const double = () => 2;",
+  });
+  const handle = startWorkflow(entry, {}, { logPath });
+  await handle.result;
+  const events = await read();
+  const definition = events.find(event => event.type === "workflow.definition");
+  assert.equal(definition.schemaVersion, 2);
+  const snapshot = handle.getRunSnapshot();
+  for (const nodes of [definition.nodes, snapshot.nodes]) {
+    assert.deepEqual(nodes.map(node => [node.nodeId, node.src, node.export]), [
+      ["first", "./functions.mjs", "default"],
+      ["nested", undefined, undefined],
+      ["second", "./functions.mjs", "double"],
+    ]);
+  }
+  assert.deepEqual(await replayRunEvents(logPath), snapshot);
+
+  // Earlier v2 catalogs did not record which export was invoked.
+  for (const node of definition.nodes) delete node.export;
+  await writeFile(logPath, events.map(event => JSON.stringify(event)).join("\n") + "\n");
+  const legacy = await replayRunEvents(logPath);
+  assert.equal(legacy.status, "completed");
+  assert.deepEqual(legacy.nodes, snapshot.nodes.map(({ export: name, ...node }) => node));
+});
+
 test("projects live and replayed nodes including unexecuted nodes, bounded history and mixed runs", async (t) => {
   const { RunStateProjector } = await import("orcell/events");
   const { entry, logPath, read } = await fixture(t, `
