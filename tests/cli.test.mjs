@@ -256,7 +256,7 @@ test("resource checks are opt-in, skip disabled Steps and never import modules",
   const valid = run("validate", file, "--resources");
   assert.equal(valid.status, 0, valid.stderr);
   assert.deepEqual((await readdir(cwd)).sort(), [file, "check #1.mjs"].sort());
-  await writeFile(join(cwd, file), '<workflow><step src="missing.mjs"/></workflow>');
+  await writeFile(join(cwd, file), '<workflow><step src="./missing.mjs"/></workflow>');
   assert.equal(run("validate", file).status, 0);
   const missing = run("validate", file, "--resources");
   assert.equal(missing.status, 1);

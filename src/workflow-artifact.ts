@@ -1,5 +1,5 @@
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { WorkflowNode } from "./core-model.js";
 import type { ExternalStepModuleReference } from "./workflow-generator.js";
@@ -59,12 +59,13 @@ export async function buildWorkflowArtifact(
 export function resolveExternalStepModule(
   reference: ExternalStepModuleReference,
 ): string {
-  if (reference.src.startsWith("file:")) {
-    return reference.src;
+  const { src, sourcePath } = reference;
+  // Explicit filesystem paths retain literal # and % characters. Leave package
+  // specifiers and URLs intact for Node and the host's loaders at execution.
+  if (isAbsolute(src) || /^\.{1,2}(?:[\\/]|$)/.test(src)) {
+    return pathToFileURL(resolve(dirname(sourcePath), src)).href;
   }
-
-  return pathToFileURL(resolve(dirname(reference.sourcePath), reference.src))
-    .href;
+  return src;
 }
 
 function toWorkflowSourceUrl(sourcePath: string): string {

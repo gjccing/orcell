@@ -23,14 +23,21 @@ export function resolveStepFunction(moduleNamespace: unknown): StepFunction {
   return defaultExport as StepFunction;
 }
 
-export async function loadStepFunction(moduleUrl: URL, trace?: Trace): Promise<StepFunction> {
-  if (moduleUrl.protocol !== "file:") {
+// Generated callbacks keep the native ESM parent and loader-provided format.
+// Accept URL as well for existing artifacts.
+type StepModule = { resolve(): string; load(): Promise<unknown> };
+
+export async function loadStepFunction(module: URL | StepModule, trace?: Trace): Promise<StepFunction> {
+  if (module instanceof URL && module.protocol !== "file:" && module.protocol !== "node:") {
     throw new Error("Unsupported module URL");
   }
 
-  const digest = trace && observeStepSource(import.meta.resolve(moduleUrl.href));
+  const digest = trace && observeStepSource(
+    module instanceof URL ? import.meta.resolve(module.href) : module.resolve(),
+  );
   try {
-    return resolveStepFunction(await import(moduleUrl.href));
+    const namespace = await (module instanceof URL ? import(module.href) : module.load());
+    return resolveStepFunction(namespace);
   } finally {
     if (digest) trace?.stepSource(digest());
   }

@@ -139,7 +139,7 @@ function emitStepDeclarations(
   state.declarations.push(
     `const inputs_${id} = ${generateInputBindings(step.inputs)};`,
   );
-  state.declarations.push(renderStepModuleUrl(state, path));
+  state.declarations.push(renderStepModule(state, path));
   state.declarations.push(renderStepRegistration(step, path));
 }
 
@@ -157,7 +157,7 @@ function emitContainerBindings(
   );
 }
 
-function renderStepModuleUrl(
+function renderStepModule(
   state: GenerationState,
   path: readonly number[],
 ): string {
@@ -172,7 +172,11 @@ function renderStepModuleUrl(
     sourcePath: module.sourcePath,
     path: module.path,
   });
-  return `const module_${id} = new URL(${JSON.stringify(moduleHref(resolved))});`;
+  const specifier = JSON.stringify(moduleHref(resolved));
+  return `const module_${id} = {
+  resolve: () => import.meta.resolve(${specifier}),
+  load: () => import(${specifier}),
+};`;
 }
 
 function moduleHref(resolved: string | URL): string {

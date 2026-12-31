@@ -482,7 +482,7 @@ test("a failed auto log directory and throwing listeners leave live results inta
 test("non-JSON input and output are marked across JSONL and replay without mutating live data", async t => {
   const { entry, logPath, read } = await fixture(t, `
     <input name="data"/>
-    <step id="echo" src="echo.mjs"><input name="data">input.data</input></step>
+    <step id="echo" src="./echo.mjs"><input name="data">input.data</input></step>
     <output>nodes.echo</output>`, { "echo.mjs": "export default ({data}) => data" });
   const shared = {};
   const cycle = {};
