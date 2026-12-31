@@ -31,6 +31,7 @@ test("validate and build check local schema documents, including unused definiti
     '{"$ref":"#/$defs/absent"}', '{"$defs":{"bad":{"$ref":"#/absent"}}}',
     '{"$defs":{"bad":{"type":"bad"}}}', '{"$ref":"./cross-file.json"}',
     '{"$ref":"https://json-schema.org/draft/2020-12/schema"}',
+    '{"$ref":"#/extra","extra":{"$ref":"https://json-schema.org/draft/2020-12/schema"}}',
     '{"$defs":{"unused":{"$ref":"https://example.invalid/schema"}}}']) {
     if (content !== undefined) await put("contract.json", content);
     for (const check of [build, () => validateWorkflow(source)]) {
@@ -51,7 +52,8 @@ test("logical XML paths locate schemas and moved artifacts share prepared defini
   await mkdir(join(dir, "physical"));
   const contract = join(dir, "value #.json");
   await put("value #.json", '{"type":"string","minLength":1}');
-  await put("physical/child.xml", '<workflow><output schema="./value #.json">"ok"</output></workflow>');
+  await symlink(contract, join(dir, "alias.json"));
+  await put("physical/child.xml", '<workflow><output schema="./alias.json">"ok"</output></workflow>');
   await symlink(join(dir, "physical/child.xml"), join(dir, "alias.xml"));
   await put("root.xml", `<workflow><input name="x" schema="${contract}">"ok"</input>
     <step id="call" src="./alias.xml"/><output schema="${pathToFileURL(contract)}">nodes.call</output></workflow>`);
@@ -191,4 +193,15 @@ test("declared JSON member names keep their ordinary meaning in a compiled contr
   const constant = (await build()).entryPath;
   assert.deepEqual(await runWorkflow(constant, { data }), data);
   await assert.rejects(runWorkflow(constant, { data: {} }), /constant/);
+});
+
+test("an override bypasses an invalid default and an uncontracted output preserves clone types", async t => {
+  const { build, put } = await fixture(t, `<workflow>
+    <input name="n" schema="./c">new Date()</input>
+    <output>new Map([["n", input.n]])</output></workflow>`, { c: '{"type":"integer"}' });
+  const { entryPath } = await build();
+  await assert.rejects(runWorkflow(entryPath), /root.xml:2:\d+ input n at #: expected a JSON object/);
+  assert.deepEqual(await runWorkflow(entryPath, { n: 7 }), new Map([["n", 7]]));
+  await put("root.xml", '<workflow><output schema="./c">({"a/b~": new Set()})</output></workflow>');
+  await assert.rejects(runWorkflow((await build()).entryPath), /output \(unnamed\) at #\/a~1b~0: expected a JSON object/);
 });

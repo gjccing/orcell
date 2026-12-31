@@ -61,7 +61,7 @@ artifact/
 ### Compiled data contracts
 
 The compiler resolves each enabled schema relative to its declaring XML's logical
-path and prepares it once per resolved path per build. Ajv 8 checks the 2020-12
+path and prepares it once per canonical schema file per build. Ajv 8 checks the 2020-12
 meta-schema and emits standalone modules. Equal source digests share an artifact
 module, including across child definitions. Validators run synchronously and
 inspect only the bound value. A schema-free program never loads the Ajv compiler.

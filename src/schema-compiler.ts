@@ -6,6 +6,7 @@ import standalone from "ajv/dist/standalone/index.js";
 
 const dialect = "https://json-schema.org/draft/2020-12/schema";
 const documentKey = "urn:orcell:contract";
+const meta = new Ajv2020({ strict: false, validateFormats: false, logger: false });
 
 // Walk only schema positions. A property named "$ref", or a literal object
 // inside an enum or annotation, is ordinary JSON.
@@ -72,12 +73,13 @@ function preserveJsonKeys(source: string) {
 export async function compileSchema(path: string) {
   const source = await readFile(path, "utf8");
   const schema = JSON.parse(source);
-  // Isolate document identifiers. Synchronous compilation has no resource loader.
+  if (!meta.validateSchema(schema)) throw new Error(meta.errorsText());
+  // The compiler registry contains only this document, including for refs to
+  // non-keyword locations. Even bundled meta-schemas cannot be cross-file targets.
   const ajv = new Ajv2020({
-    strict: false, validateFormats: false, ownProperties: true,
+    meta: false, validateSchema: false, strict: false, validateFormats: false, ownProperties: true,
     code: { source: true, esm: true }, logger: false,
   });
-  if (!ajv.validateSchema(schema)) throw new Error(ajv.errorsText());
   const references: string[] = [];
   inspectSchema(schema, "#", references);
   ajv.addSchema(schema, documentKey);

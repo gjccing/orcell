@@ -134,7 +134,9 @@ export async function compileProgram(root: WorkflowNode, resources = false) {
       const src = binding.schema;
       if (src === undefined || contracts.has(src)) continue;
       try {
-        const path = schemaPath(src, workflow.sourcePath);
+        // Resolve at the logical XML parent first. A schema has no external
+        // dependencies, so aliases of that file can share preparation.
+        const path = await realpath(schemaPath(src, workflow.sourcePath));
         let digest = schemaCache.get(path);
         if (!digest) {
           const { compileSchema } = await import("./schema-compiler.js");
