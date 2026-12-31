@@ -214,7 +214,7 @@ function renderStepRegistration(step: StepNode, path: readonly number[]): string
       "      throwIfAborted(signal);",
       "      owner.trace?.input?.(() => input);",
       ...(step.source.kind === "workflow" ? [
-        `      return child_${id}(input, signal);`,
+        `      return child_${id}(input, signal, owner.trace, owner.instanceId);`,
       ] : [
         `      const stepFunction = await loadStepFunction(module_${id}, owner.trace, ${JSON.stringify(step.source.export ?? "default")});`,
         "      throwIfAborted(signal);",
@@ -327,9 +327,10 @@ function renderEntryModule(
     state.declarations.join("\n\n"),
     "",
     ...(state.options.child ? [
-      "export function runChild(supplied, signal) {",
+      "export function runChild(supplied, signal, trace, parentInstanceId) {",
+      // Record the calling task before clearing its binding for child evaluators.
+      `  const instance = createWorkflowInstance(${JSON.stringify(workflow.sourcePath)}, trace, parentInstanceId);`,
       "  return runWithoutRuntimeContext(() => {",
-      `    const instance = createWorkflowInstance(${JSON.stringify(workflow.sourcePath)});`,
     ] : [
       "export default async function runWorkflow(",
       "  supplied = {},",

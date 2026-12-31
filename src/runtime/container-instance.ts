@@ -71,9 +71,13 @@ function createContainer(trace?: Trace, parentId?: string) {
   return { instanceId, context, registry, tasks, scheduler, resources, lifecycle, ...(trace && { trace }) };
 }
 
-export function createWorkflowInstance(sourcePath: string, trace?: Trace): WorkflowInstance {
-  const container = createContainer(trace);
-  trace?.attach(container.lifecycle);
+export function createWorkflowInstance(
+  sourcePath: string,
+  trace?: Trace,
+  parentInstanceId?: string,
+): WorkflowInstance {
+  const container = createContainer(trace, parentInstanceId);
+  if (parentInstanceId === undefined) trace?.attach(container.lifecycle);
   return { kind: "workflow", sourcePath, ...container };
 }
 

@@ -8,7 +8,7 @@ import { mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } fro
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
-import { buildWorkflow, runWorkflow, startWorkflow, validateWorkflow } from "orcell";
+import { buildWorkflow, CancellationError, runWorkflow, startWorkflow, validateWorkflow } from "orcell";
 
 test("only explicit XML paths and file URLs are workflow sources", () => {
   const refs = ["./a.xml", "../b.xml", "/tmp/c.xml", "file:///tmp/d%2Exml?x"];
@@ -181,5 +181,95 @@ test("child input binding rejects unknown and missing names and cannot use the p
   ]) {
     await writeFile(join(dir, "child.xml"), `<workflow>${body}</workflow>`);
     await assert.rejects(runWorkflow((await build()).entryPath), reason);
+  }
+});
+
+const blocking = `
+  import { bindCallback, getSignal, retain } from "orcell/runtime";
+  export const started = Promise.withResolvers();
+  export const log = [];
+  export let late;
+  export default async () => {
+    const signal = getSignal();
+    late = bindCallback(() => retain(() => {}));
+    retain(async () => {
+      await new Promise(setImmediate);
+      log.push(getSignal() === signal && signal.aborted ? "clean" : "wrong owner");
+    });
+    started.resolve();
+    await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+    log.push("stopped");
+    throw signal.reason;
+  };`;
+
+test("aborting the root drains active child work and cleanup before propagating cancellation", async t => {
+  const { dir, build } = await project(t, parent, {
+    "sub/child.xml": '<workflow><step src="./block.mjs"/></workflow>',
+    "sub/block.mjs": blocking,
+  });
+  const { entryPath } = await build();
+  const handle = startWorkflow(entryPath, {}, {
+    logPath: false,
+    onEvent(e) { if (e.type === "resource.retained") handle.abort("stop"); },
+  });
+  await assert.rejects(handle.result, e => e instanceof CancellationError && e.reason === "stop");
+  const block = await import(pathToFileURL(join(dir, "sub/block.mjs")));
+  assert.deepEqual(block.log, ["stopped", "clean"]);
+  assert.throws(block.late, /unless the owner is running/);
+  const snapshot = handle.getRunSnapshot();
+  assert.equal(snapshot.status, "cancelled");
+  assert.equal(snapshot.totals.containers.cancelled, 3);
+  assert.equal(snapshot.totals.tasks.cancelled, 3);
+});
+
+test("explicit cancellation waits for child cleanup before release and leaves the root running", async t => {
+  const { build } = await project(t, `<workflow>
+    <step id="driver" src="./driver.mjs"/>
+    <step id="work" src="./sub/child.xml"/>
+    <output>nodes.driver</output>
+  </workflow>`, {
+    "sub/child.xml": '<workflow><step src="./block.mjs"/></workflow>',
+    "sub/block.mjs": blocking,
+    "driver.mjs": `
+      import assert from "node:assert/strict";
+      import { cancel, invoke, releaseTask, unschedule, wait } from "orcell/runtime";
+      import { started, log } from "./sub/block.mjs";
+      export default async () => {
+        unschedule("work");
+        const id = invoke("work");
+        await started.promise;
+        const done = cancel(id, "skip");
+        assert.throws(() => releaseTask(id), /active task/);
+        await done;
+        await assert.rejects(wait(id), e => e.reason === "skip");
+        releaseTask(id);
+        await assert.rejects(wait(id), /Unknown task id/);
+        return log;
+      };`,
+  });
+  const handle = startWorkflow((await build()).entryPath, {}, { logPath: false });
+  assert.deepEqual(await handle.result, ["stopped", "clean"]);
+  assert.equal(handle.getRunSnapshot().status, "completed");
+  assert.equal(handle.getRunSnapshot().totals.containers.cancelled, 1);
+});
+
+test("child background and resource failures fail the calling task and root", async t => {
+  for (const [code, reason, failedTasks] of [
+    ['throw Error("background failed")', /background failed/, 3],
+    ['await retain(async () => { throw Error("cleanup failed") })()', /cleanup failed/, 2],
+  ]) {
+    const { build } = await project(t, parent, {
+      "sub/child.xml": '<workflow><step src="./start.mjs"/><step id="job" src="./job.mjs"/></workflow>',
+      "sub/start.mjs": 'import { unschedule, invoke } from "orcell/runtime"; export default () => { unschedule("job"); invoke("job"); }',
+      "sub/job.mjs": `import { retain } from "orcell/runtime"; export default async () => { await new Promise(setImmediate); ${code} }`,
+    });
+    const handle = startWorkflow((await build()).entryPath, {}, { logPath: false });
+    await assert.rejects(handle.result, reason);
+    const snapshot = handle.getRunSnapshot();
+    assert.equal(snapshot.status, "failed");
+    assert.equal(snapshot.totals.containers.failed, 3);
+    // A failed cleanup cancels the releasing job and fails its containing workflow.
+    assert.equal(snapshot.totals.tasks.failed, failedTasks);
+    assert.equal(snapshot.totals.tasks.cancelled, 3 - failedTasks);
   }
 });

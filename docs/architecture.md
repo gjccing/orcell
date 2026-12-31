@@ -6,14 +6,14 @@ Phase 1 review draft. The compiler produces executable JavaScript, while a share
 
 | Term | Meaning |
 | --- | --- |
-| Workflow | A source-file-defined root flow. |
+| Workflow | A source-file-defined flow, executable as a root or through a step. |
 | Node | A static XML element or its compile-time representation. |
 | Container | A static workflow or scope execution boundary. |
 | Step | A static ordinary function execution unit. |
 | Instance | A dynamic execution of a container with unique identity. |
 | Context | Instance-owned data environment; not a global shared store. |
 | Task | A uniquely identified, runtime-managed invocation of an executable node. |
-| Execution | Execution of a node; an invocation of a step does not create a new container. |
+| Execution | Execution of a node in its owning container. |
 | Scheduler | Controls the timing and order of registered child tasks. |
 | Executor | Runs a step function (and awaits its result). |
 | Resource | A runtime-tracked resource owned by a container instance. |
@@ -55,14 +55,15 @@ The CLI resolves `orcell/runtime` from the original XML location and enters that
 ```text
 artifact/
   workflow.gen.mjs
+  child-0.gen.mjs  (when referenced)
 ```
 
 ## Container and task model
 
-A workflow is the independent root container; a scope is a child of its owning container. Each scope invocation creates a new isolated instance. Root and nested scopes share runtime mechanisms without requiring identical public behavior.
+The entry workflow owns the root container. Every scope or referenced workflow invocation creates a fresh container with the same lifecycle implementation. A workflow step forwards its task signal and awaits the entire child lifecycle, including background work and resource cleanup. Child execution and cleanup failures propagate through the calling task. The child starts with the caller's runtime binding cleared. Each child task receives its own owner's binding.
 
 - A container owns its context, its direct child schedule, its managed tasks and its resources.
-- Explicit step calls create a task/execution record, not another context.
+- Each step creates a task. Module steps execute in the existing container.
 - The task registry distinguishes source node identity from each invocation's task ID.
 - Multiple instances of the same scope may execute concurrently; no state is shared by reference across container data boundaries.
 - Default sequential execution awaits each child before advancing. An async function alone is not a non-blocking task.
