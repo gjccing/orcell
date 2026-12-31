@@ -1,4 +1,5 @@
 import { parse, type Expression } from "acorn";
+import type { SourceLocation } from "./xml-parse.js";
 import type { InputDefinition, OutputDefinition } from "./core-model.js";
 
 const PARSE_OPTIONS = {
@@ -32,7 +33,7 @@ export function generateInputBindings(
     return [
       "  {",
       `    name: ${name},`,
-      `    ${bindingEvaluator(input.expression)}`,
+      `    ${bindingEvaluator(input.expression, input.location)}`,
       "  }",
     ].join("\n");
   });
@@ -48,7 +49,7 @@ export function generateOutputBindings(
   }
 
   const entries = outputs.map((output) => {
-    const evaluate = bindingEvaluator(output.expression);
+    const evaluate = bindingEvaluator(output.expression, output.location);
     if (output.name === undefined) {
       return ["  {", `    ${evaluate}`, "  }"].join("\n");
     }
@@ -70,8 +71,14 @@ function wrapExpression(expression: string): string {
 
 // Only narrow a snapshot when every namespace access is statically known.
 // Calls, computed keys, whole namespaces and other syntax keep the full view.
-function bindingEvaluator(expression: string): string {
-  const body = assertValidExpression(expression);
+function bindingEvaluator(expression: string, location?: SourceLocation): string {
+  let body: Expression;
+  try {
+    body = assertValidExpression(expression);
+  } catch (cause) {
+    if (!location) throw cause;
+    throw new Error(`Invalid expression at ${location.line}:${location.column}`, { cause });
+  }
   const keys = { input: new Set<string>(), nodes: new Set<string>() };
   function collect(node: Expression): boolean {
     switch (node.type) {

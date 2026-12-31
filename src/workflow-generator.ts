@@ -26,6 +26,7 @@ export type ExternalStepModuleReference = {
 };
 
 export type WorkflowGeneratorOptions = {
+  readonly links?: ReadonlyMap<StepNode, string>;
   readonly runtimeModuleSpecifier: string;
   readonly resolveExternalStepModule: (
     reference: ExternalStepModuleReference,
@@ -142,7 +143,13 @@ function emitStepDeclarations(
   state.declarations.push(
     `const inputs_${id} = ${generateInputBindings(step.inputs)};`,
   );
-  state.declarations.push(renderStepModule(state, path));
+  if (step.source.kind === "workflow") {
+    const file = state.options.links?.get(step);
+    if (!file) throw new Error(`Unresolved workflow: ${step.source.src}`);
+    state.declarations.push(`import child_${id} from ${JSON.stringify("./" + file)};`);
+  } else {
+    state.declarations.push(renderStepModule(state, path));
+  }
   state.declarations.push(renderStepRegistration(step, path));
 }
 
@@ -205,9 +212,13 @@ function renderStepRegistration(step: StepNode, path: readonly number[]): string
       `      const input = await prepareInputs(owner.context, inputs_${id}, supplied);`,
       "      throwIfAborted(signal);",
       "      owner.trace?.input?.(() => input);",
-      `      const stepFunction = await loadStepFunction(module_${id}, owner.trace, ${JSON.stringify(step.source.export ?? "default")});`,
-      "      throwIfAborted(signal);",
-      "      return executeStep(stepFunction, input);",
+      ...(step.source.kind === "workflow" ? [
+        `      return child_${id}(input, { signal, runtime: runWithoutRuntimeContext });`,
+      ] : [
+        `      const stepFunction = await loadStepFunction(module_${id}, owner.trace, ${JSON.stringify(step.source.export ?? "default")});`,
+        "      throwIfAborted(signal);",
+        "      return executeStep(stepFunction, input);",
+      ]),
       "    }",
     ].join("\n"),
   });

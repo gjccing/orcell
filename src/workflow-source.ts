@@ -1,13 +1,13 @@
-import { access, constants, readFile, stat } from "node:fs/promises";
+import { access, constants, readFile, realpath, stat } from "node:fs/promises";
 import { isBuiltin } from "node:module";
-import { fileURLToPath } from "node:url";
-import { resolve } from "node:path";
-import type { WorkflowNode } from "./core-model.js";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { dirname, isAbsolute, resolve } from "node:path";
+import type { ExecutableNode, StepNode, WorkflowNode } from "./core-model.js";
 import { resolveFromWorkflow } from "./module-resolution.js";
 import { transformWorkflow } from "./model-transform.js";
 import type { StructureIssue } from "./structure-validate.js";
-import { generateArtifact, resolveExternalStepModule } from "./workflow-artifact.js";
-import { parseXml } from "./xml-parse.js";
+import { generateWorkflow, type ExternalStepModuleReference, type GeneratedWorkflow } from "./workflow-generator.js";
+import { parseXml, XmlParseError, type SourceLocation } from "./xml-parse.js";
 
 export class WorkflowStructureError extends Error {
   readonly sourcePath: string;
@@ -38,9 +38,84 @@ export async function validateWorkflow(
   sourcePath: string,
   { resources = false }: { resources?: boolean } = {},
 ): Promise<void> {
-  const { modules } = generateArtifact(await loadWorkflow(sourcePath));
-  if (!resources) return;
+  await compileProgram(await loadWorkflow(sourcePath), resources);
+}
 
+function* references(children: ExecutableNode[]): Generator<StepNode> {
+  for (const child of children) {
+    if (child.kind === "scope") yield* references(child.children);
+    else if (child.source.kind === "workflow") yield child;
+  }
+}
+
+function at(location?: SourceLocation) {
+  return location ? `:${location.line}:${location.column}` : "";
+}
+
+function diagnostic(error: unknown) {
+  if (error instanceof WorkflowStructureError) {
+    return error.issues.map(i => `${at(i.location)}: ${i.message}`).join("\n");
+  }
+  const location = error instanceof XmlParseError ? at(error.location) : "";
+  return `${location}: ${error instanceof Error ? error.message : String(error)}`;
+}
+
+export async function compileProgram(root: WorkflowNode, resources = false) {
+  const children = new Map<string, GeneratedWorkflow>();
+  const completed = new Map<string, string>();
+  const active = new Set<string>();
+
+  async function compile(workflow: WorkflowNode): Promise<GeneratedWorkflow> {
+    const links = new Map<StepNode, string>();
+    for (const step of references(workflow.children)) {
+      if (workflow === root && !active.size) active.add(await realpath(root.sourcePath));
+      let target = step.source.src;
+      try {
+        target = /^file:/i.test(target) ? fileURLToPath(new URL(target))
+          : resolve(dirname(workflow.sourcePath), target);
+        const path = await realpath(target);
+        if (active.has(path)) {
+          throw new Error(`Circular workflow reference: ${[...active, path].join(" -> ")}`);
+        }
+        let file = completed.get(path);
+        if (!file) {
+          active.add(path);
+          const child = await compile(await loadWorkflow(path));
+          active.delete(path);
+          file = `child-${children.size}.gen.mjs`;
+          completed.set(path, file);
+          children.set(file, child);
+        }
+        links.set(step, file);
+      } catch (cause) {
+        throw new Error(`${workflow.sourcePath}${at(step.location)} -> ${target}${diagnostic(cause)}`, { cause });
+      }
+    }
+    const generated = generateWorkflow(workflow, {
+      runtimeModuleSpecifier: new URL("./generated-runtime.js", import.meta.url).href,
+      resolveExternalStepModule,
+      links,
+    });
+    if (resources) await checkResources(generated);
+    return generated;
+  }
+  return { entry: await compile(root), children };
+}
+
+function resolveExternalStepModule(
+  reference: ExternalStepModuleReference,
+): string {
+  const { src } = reference;
+  if (isAbsolute(src)) return pathToFileURL(src).href;
+  if (/^\.{1,2}(?:[\\/]|$)/.test(src)) {
+    // Keep the specifier relative for host loaders, escaping literal filename
+    // characters that URL resolution would interpret or strip.
+    return src.replace(/[%?#\s]/gu, encodeURIComponent);
+  }
+  return src;
+}
+
+async function checkResources({ modules }: GeneratedWorkflow) {
   for (const step of modules.modules) {
     const url = resolveFromWorkflow(resolveExternalStepModule(step), step.sourcePath);
     if (isBuiltin(url)) continue;

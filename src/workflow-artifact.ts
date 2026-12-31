@@ -1,9 +1,8 @@
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { isAbsolute, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { WorkflowNode } from "./core-model.js";
-import type { ExternalStepModuleReference } from "./workflow-generator.js";
-import { generateWorkflow } from "./workflow-generator.js";
+import { compileProgram } from "./workflow-source.js";
 
 export type WorkflowArtifact = {
   readonly sourcePath: string;
@@ -13,24 +12,15 @@ export type WorkflowArtifact = {
 };
 
 const ENTRY_FILENAME = "workflow.gen.mjs";
-const GENERATED_RUNTIME_URL = new URL("./generated-runtime.js", import.meta.url)
-  .href;
 const MODULE_RESOLUTION_URL = new URL("./module-resolution.js", import.meta.url)
   .href;
-
-export function generateArtifact(workflow: WorkflowNode) {
-  return generateWorkflow(workflow, {
-    runtimeModuleSpecifier: GENERATED_RUNTIME_URL,
-    resolveExternalStepModule,
-  });
-}
 
 export async function buildWorkflowArtifact(
   workflow: WorkflowNode,
   outputDirectory: string,
 ): Promise<WorkflowArtifact> {
   const sourceUrl = toWorkflowSourceUrl(workflow.sourcePath);
-  const generated = generateArtifact(workflow);
+  const { entry: generated } = await compileProgram(workflow);
 
   const parentDirectory = resolve(outputDirectory);
   await mkdir(parentDirectory, { recursive: true });
@@ -54,19 +44,6 @@ export async function buildWorkflowArtifact(
     await rm(directory, { recursive: true, force: true });
     throw error;
   }
-}
-
-export function resolveExternalStepModule(
-  reference: ExternalStepModuleReference,
-): string {
-  const { src } = reference;
-  if (isAbsolute(src)) return pathToFileURL(src).href;
-  if (/^\.{1,2}(?:[\\/]|$)/.test(src)) {
-    // Keep the specifier relative for host loaders, escaping literal filename
-    // characters that URL resolution would interpret or strip.
-    return src.replace(/[%?#\s]/gu, encodeURIComponent);
-  }
-  return src;
 }
 
 function toWorkflowSourceUrl(sourcePath: string): string {
