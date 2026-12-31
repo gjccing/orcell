@@ -60,11 +60,11 @@ export function resolveExternalStepModule(
   reference: ExternalStepModuleReference,
 ): string {
   const { src } = reference;
-  // Explicit filesystem paths retain literal # and % characters. Leave package
-  // specifiers and URLs intact for Node and the host's loaders at execution.
   if (isAbsolute(src)) return pathToFileURL(src).href;
   if (/^\.{1,2}(?:[\\/]|$)/.test(src)) {
-    return src.replaceAll("%", "%25").replaceAll("#", "%23");
+    // Keep the specifier relative for host loaders, escaping literal filename
+    // characters that URL resolution would interpret or strip.
+    return src.replace(/[%?#\s]/gu, encodeURIComponent);
   }
   return src;
 }

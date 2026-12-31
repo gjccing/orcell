@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { pathToFileURL } from "node:url";
 import { buildWorkflow, runWorkflow, validateWorkflow } from "orcell";
 
 async function project(t) {
@@ -29,6 +30,32 @@ async function project(t) {
   }
   return { source, pkg, build, file };
 }
+
+test("resource checks and execution distinguish literal filenames from URL components", async t => {
+  const { source, file, build } = await project(t);
+  const base = join(source, "step.mjs");
+  await writeFile(base, "export default () => 111;");
+  const cases = [
+    ["./step.mjs#alt.mjs", 333],
+    ["./step%20alt.mjs", 555],
+    ["../host/step alt.mjs", 444],
+  ];
+  // Windows does not permit a literal question mark in a filename.
+  if (process.platform !== "win32") cases.unshift(["./step.mjs?alt.mjs", 222]);
+  for (const [src, value] of cases) {
+    await writeFile(join(source, src), `export default () => ${value};`);
+  }
+  cases.push([pathToFileURL(base).href + "?alt.mjs#fragment", 111]);
+  for (const [src, value] of cases) {
+    const entry = await build(`<step id="x" src="${src}"/><output>nodes.x</output>`);
+    await validateWorkflow(file, { resources: true });
+    assert.equal(await runWorkflow(entry), value, src);
+    if (src.startsWith(".")) {
+      await rm(join(source, src));
+      await assert.rejects(validateWorkflow(file, { resources: true }), { code: "ENOENT" });
+    }
+  }
+});
 
 test("ESM imports, subpaths and cached modules resolve from XML, helpers from their package", async t => {
   const { build } = await project(t);
