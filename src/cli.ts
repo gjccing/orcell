@@ -1,7 +1,9 @@
+import type { Blob } from "node:buffer";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { runInternal } from "./kernel/bootstrap.js";
+import { decodeReplay } from "./observability/steps.js";
 import { WorkflowStructureError, XmlParseError } from "./index.js";
 import type { EntryFunction } from "./workflow-run.js";
 import { execute, parseInputs, UsageError } from "./cli/steps.js";
@@ -65,9 +67,10 @@ async function main([command, file, ...args]: string[]) {
       return exec(file, args);
     case "status": {
       const { values } = parseArgs({ args, options: { "run-id": { type: "string" } } });
-      return print(await runInternal(new URL("./cli/status.gen.mjs", import.meta.url), {
+      const data = await runInternal<Blob>(new URL("./cli/status.gen.mjs", import.meta.url), {
         file, runId: values["run-id"],
-      }));
+      });
+      return print(await decodeReplay(data));
     }
     default:
       throw new UsageError(`Unknown command: ${command}`);

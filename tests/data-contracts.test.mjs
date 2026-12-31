@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
+import fs, { mkdir, mkdtemp, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -63,6 +64,36 @@ test("logical XML paths locate schemas and moved artifacts share prepared defini
   await rename(directory, moved);
   for (const name of ["value #.json", "root.xml", "physical/child.xml"]) await rm(join(dir, name));
   assert.equal(await runWorkflow(join(moved, "workflow.gen.mjs")), "ok");
+});
+
+test("each graph reads a canonical schema once across children and root", async t => {
+  const { dir, source, put, build } = await fixture(t,
+    '<workflow><step src="./a.xml"/><step src="./b.xml"/><output schema="./schema.json">2</output></workflow>', {
+      "schema.json": '{"type":"integer"}',
+      "a.xml": '<workflow><output schema="./schema.json">1</output></workflow>',
+      "b.xml": '<workflow><output schema="./alias.json">2</output></workflow>',
+    });
+  const schema = await fs.realpath(join(dir, "schema.json"));
+  await symlink(schema, join(dir, "alias.json"));
+
+  let reads = 0;
+  const readFile = fs.readFile;
+  const stub = t.mock.method(fs, "readFile", (...args) => {
+    if (args[0] === schema) reads++;
+    return readFile(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    await Promise.all([build(), validateWorkflow(source)]);
+    assert.equal(reads, 2);
+    await put("schema.json", '{"type":"string"}');
+    const { entryPath } = await build();
+    await assert.rejects(runWorkflow(entryPath), /must be string/);
+    assert.equal(reads, 3);
+  } finally {
+    stub.mock.restore();
+    syncBuiltinESMExports();
+  }
 });
 
 test("schema changes update the declaring definition identity", async t => {

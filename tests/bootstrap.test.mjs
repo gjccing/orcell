@@ -28,8 +28,8 @@ test("relocated compiler executes the changed XML and has no native fallback", a
   await edit("cli/validate", "Valid workflow", "Checked by XML");
   await edit("cli/build", "nodes.artifact.entryPath", '"built by XML"');
   await edit("cli/exec", "nodes.result</output>", '"42"</output>');
-  await edit("cli/status", "nodes.snapshot</output>", "nodes.snapshot.status</output>");
-  await edit("observability/replay", '?? "unknown"', '?? "incomplete"');
+  await edit("cli/status", "input.file</input>", '"partial.jsonl"</input>');
+  await edit("observability/replay", '"unknown"', '"incomplete"');
   const built = run("scripts/bootstrap.mjs");
   assert.equal(built.status, 0, built.stderr);
   for (const file of await readdir(join(cwd, "dist"), { recursive: true })) {
@@ -59,12 +59,11 @@ test("relocated compiler executes the changed XML and has no native fallback", a
   const logs = (await readdir(join(cwd, ".workflow"))).filter(f => f.endsWith(".jsonl"));
   assert.equal(logs.length, 1);
   const log = join(cwd, ".workflow", logs[0]);
-  assert.equal(cli("status", log), "completed");
   const events = (await readFile(log, "utf8")).trim().split("\n").map(line => JSON.parse(line));
   assert.equal(new Set(events.map(e => e.runId)).size, 1);
   assert.ok(!events.some(e => e.type === "task.started"));
   await writeFile(join(cwd, "partial.jsonl"), JSON.stringify(events[0]));
-  assert.equal(cli("status", "partial.jsonl"), "incomplete");
+  assert.equal(JSON.parse(cli("status", log)).status, "incomplete");
   const replay = library('import { replayRunEvents } from "orcell/events"; console.log((await replayRunEvents("partial.jsonl")).status)');
   assert.equal(replay.status, 0, replay.stderr);
   assert.equal(replay.stdout.trim(), "incomplete");

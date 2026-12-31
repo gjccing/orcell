@@ -1,4 +1,3 @@
-import { deserialize } from "node:v8";
 import { resolve } from "node:path";
 import type { WorkflowNode } from "../language/model.js";
 import { runInternal } from "../kernel/bootstrap.js";
@@ -6,11 +5,6 @@ import { packModel } from "./steps/source.js";
 import type { WorkflowArtifact } from "./steps/artifact.js";
 
 export type { WorkflowArtifact };
-
-export async function loadWorkflow(sourcePath: string): Promise<WorkflowNode> {
-  const model = await runInternal<ReturnType<typeof packModel>>(new URL("./load.gen.mjs", import.meta.url), { sourcePath });
-  return deserialize(model.encoded);
-}
 
 export async function validateWorkflow(
   sourcePath: string,

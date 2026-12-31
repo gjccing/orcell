@@ -99,8 +99,8 @@ export type RunSnapshot = {
   terminal?: WorkflowEvent;
 };
 
-/** One projector per run. Limit only retained events, never visit counts. */
-export class RunStateProjector {
+// The replay reader owns its decoded events and has no live subscribers.
+export class RunProjection {
   private readonly nodes = new Map<string, NodeState>();
   private readonly history: WorkflowEvent[] = [];
   private readonly tasks = new Records<TaskRecord>();
@@ -128,7 +128,7 @@ export class RunStateProjector {
     history.push(event);
   }
 
-  apply(event: WorkflowEvent): void {
+  apply(event: WorkflowEvent, copy = false): void {
     if (this.id && this.id !== event.runId) throw new Error("Mixed run IDs");
     if (this.terminal) throw new Error("Event after workflow termination");
     if (event.sequence !== this.sequence + 1) throw new Error("Invalid event sequence");
@@ -138,7 +138,7 @@ export class RunStateProjector {
     if (this.sequence !== 0 && event.type === "workflow.started") {
       throw new Error("Duplicate workflow start");
     }
-    const e = structuredClone(event);
+    const e = copy ? structuredClone(event) : event;
     this.id = e.runId;
     this.sequence = e.sequence;
     this.retain(this.history, e);
@@ -259,7 +259,7 @@ export class RunStateProjector {
   }
 
   snapshot(): RunSnapshot {
-    return structuredClone({
+    return {
       runId: this.id, sourcePath: this.sourcePath, status: this.status,
       programIdentity: this.definitionIdentity, definitionIdentity: this.definitionIdentity,
       sequence: this.sequence, nodes: [...this.nodes.values()],
@@ -268,6 +268,27 @@ export class RunStateProjector {
       console: this.console, resources: this.resources,
       history: this.history, truncated: this.sequence > this.history.length,
       terminal: this.terminal,
-    });
+    };
+  }
+}
+
+/** One projector per run. Limit only retained events, never visit counts. */
+export class RunStateProjector {
+  #projection: RunProjection;
+
+  constructor(options: { limit?: number } = {}) {
+    this.#projection = new RunProjection(options);
+  }
+
+  apply(event: WorkflowEvent): void {
+    this.#projection.apply(event, true);
+  }
+
+  isTerminal(): boolean {
+    return this.#projection.isTerminal();
+  }
+
+  snapshot(): RunSnapshot {
+    return structuredClone(this.#projection.snapshot());
   }
 }

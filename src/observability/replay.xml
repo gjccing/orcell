@@ -6,15 +6,7 @@
     <input name="path">input.path</input>
     <input name="runId">input.runId</input>
     <input name="limit">input.limit</input>
+    <input name="incompleteStatus">"unknown"</input>
   </step>
-  <step src="./steps.js" export="requireSelection">
-    <input name="runId">input.runId</input>
-    <input name="sequence">nodes.snapshot.sequence</input>
-  </step>
-  <output>
-    ({
-      ...(await import("node:v8")).deserialize(nodes.snapshot.data),
-      status: nodes.snapshot.terminalStatus ?? "unknown"
-    })
-  </output>
+  <output>nodes.snapshot</output>
 </workflow>

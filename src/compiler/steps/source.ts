@@ -2,7 +2,7 @@ import { deserialize, serialize } from "node:v8";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import type { WorkflowNode } from "../../language/model.js";
-import { transformWorkflowNode } from "../../language/transform.js";
+import { transformWorkflow, transformWorkflowNode } from "../../language/transform.js";
 import { validateWorkflowStructure, type StructureIssue } from "../../language/semantics.js";
 import { parseXml, type XmlDocument } from "../../language/xml.js";
 
@@ -21,6 +21,14 @@ export class WorkflowStructureError extends Error {
 export async function readSource({ sourcePath }: { sourcePath: string }) {
   const path = resolve(sourcePath);
   return { path, xml: await readFile(path, "utf8") };
+}
+
+// A graph traversal needs the current child model before it can continue.
+export async function readModel(sourcePath: string): Promise<WorkflowNode> {
+  const { path, xml } = await readSource({ sourcePath });
+  const result = transformWorkflow(parseXml(xml), path);
+  if (!result.ok) throw new WorkflowStructureError(path, result.issues);
+  return result.model;
 }
 
 export function parse({ xml }: { xml: string }) {

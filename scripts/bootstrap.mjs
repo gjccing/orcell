@@ -1,10 +1,9 @@
 // Seed the package after tsc. The normal parser, graph walk and emitter need
 // no running Orcell. Package steps live next to the emitted workflows, so
 // neither host resolution hooks nor machine-specific source URLs are needed.
-import { deserialize } from "node:v8";
 import { access, mkdir, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
-import { readSource, parse, validateStructure, transform } from "../dist/compiler/steps/source.js";
+import { readModel } from "../dist/compiler/steps/source.js";
 import { walkDefinitions } from "../dist/compiler/steps/program.js";
 import { generateWorkflow } from "../dist/compiler/steps/workflow-generator.js";
 
@@ -16,10 +15,7 @@ async function load(sourcePath) {
   if (!models.has(sourcePath)) {
     const path = local("src", sourcePath);
     if (path.startsWith("../") || isAbsolute(path)) throw Error(`Non-package workflow: ${path}`);
-    const source = await readSource({ sourcePath });
-    const input = { path: source.path, document: parse(source) };
-    validateStructure(input);
-    models.set(sourcePath, deserialize(transform(input).encoded));
+    models.set(sourcePath, await readModel(sourcePath));
   }
   return models.get(sourcePath);
 }
@@ -55,7 +51,7 @@ async function emit(entry) {
 }
 
 for (const entry of [
-  "compiler/load", "compiler/generate", "compiler/emit", "compiler/build", "compiler/validate",
+  "compiler/emit", "compiler/build", "compiler/validate",
   "observability/replay",
   "cli/build", "cli/validate", "cli/exec", "cli/status",
 ]) {

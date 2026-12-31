@@ -1,7 +1,7 @@
 <workflow>
   <input name="workflow"/>
   <input name="resources">false</input>
-  <description>Resolve children depth first. Each child also runs load.xml and generate.xml.</description>
+  <description>Resolve child definitions depth first and prepare schemas. Then generate and check the root.</description>
   <step id="graph" src="./steps/program.js" export="resolveDependencies">
     <input name="root">input.workflow.encoded</input>
     <input name="resources">input.resources</input>
@@ -9,10 +9,10 @@
   <step id="root" src="./generate.xml">
     <input name="definition">nodes.graph.definition</input>
     <input name="children">nodes.graph.catalog</input>
-    <input name="cache">nodes.graph.cache</input>
+    <input name="contracts">nodes.graph.contracts</input>
     <input name="resources">input.resources</input>
   </step>
-  <output name="entry">nodes.root.module</output>
+  <output name="entry">nodes.root</output>
   <output name="children">nodes.graph.children</output>
-  <output name="schemas">new Map([...nodes.graph.schemas, ...nodes.root.schemas])</output>
+  <output name="schemas">nodes.graph.schemas</output>
 </workflow>

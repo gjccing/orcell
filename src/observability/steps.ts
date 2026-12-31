@@ -1,13 +1,14 @@
-import { serialize } from "node:v8";
+import { Blob } from "node:buffer";
+import { deserialize, serialize } from "node:v8";
 import { createReadStream } from "node:fs";
-import { RunStateProjector } from "./projector.js";
+import { RunProjection, type RunSnapshot } from "./projector.js";
 
 // The decoder and projector share a single ordered pass. A finite history
 // must never require materializing the log or passing a stream between tasks.
-export async function projectLog({ path, runId, limit }: {
-  path: string; runId?: string; limit: number;
+export async function projectLog({ path, runId, limit, incompleteStatus }: {
+  path: string; runId?: string; limit: number; incompleteStatus: RunSnapshot["status"];
 }) {
-  const projector = new RunStateProjector({ limit });
+  const projector = new RunProjection({ limit });
   const input = createReadStream(path, { encoding: "utf8" });
   let line = 0;
   function applyLine(raw: string, trailing = false) {
@@ -39,16 +40,15 @@ export async function projectLog({ path, runId, limit }: {
     for (const raw of lines) applyLine(raw);
   }
   applyLine(remainder, true);
-  // Preserve aliases and undefined fields without traversing the full
-  // history again for every task, publication and selection check.
   const snapshot = projector.snapshot();
-  return {
-    sequence: snapshot.sequence,
-    terminalStatus: snapshot.terminal && snapshot.status,
-    data: serialize(snapshot),
-  };
+  if (runId !== undefined && !snapshot.sequence) throw new Error("Run ID not found");
+  if (!snapshot.terminal) snapshot.status = incompleteStatus;
+
+  // Cloning a Blob preserves its immutable backing bytes. Each consumer
+  // can only read a copy, and no workflow task can mutate retained history.
+  return new Blob([serialize(snapshot)]);
 }
 
-export function requireSelection({ runId, sequence }: { runId?: string; sequence: number }) {
-  if (runId !== undefined && !sequence) throw new Error("Run ID not found");
+export async function decodeReplay(data: Blob): Promise<RunSnapshot> {
+  return deserialize(new Uint8Array(await data.arrayBuffer()));
 }

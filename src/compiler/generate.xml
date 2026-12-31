@@ -1,25 +1,16 @@
 <workflow>
   <input name="definition"/>
   <input name="children"/>
-  <input name="cache"/>
+  <input name="contracts"/>
   <input name="resources"/>
-  <input name="child">false</input>
-  <step id="schemas" src="./steps/program.js" export="resolveSchemas">
-    <input name="definition">input.definition</input>
-    <input name="cache">input.cache</input>
-  </step>
   <step id="code" src="./steps/program.js" export="generate">
     <input name="definition">input.definition</input>
-    <input name="contracts">nodes.schemas.contracts</input>
+    <input name="contracts">input.contracts</input>
     <input name="children">input.children</input>
-    <input name="child">input.child</input>
     <input name="resources">input.resources</input>
   </step>
   <step src="./steps/program.js" export="validateResources">
     <input name="modules">nodes.code.modules</input>
   </step>
-  <output name="module">nodes.code.module</output>
-  <output name="info">nodes.code.info</output>
-  <output name="schemas">nodes.schemas.schemas</output>
-  <output name="cache">nodes.schemas.cache</output>
+  <output>nodes.code.module</output>
 </workflow>

@@ -1,5 +1,7 @@
+import type { Blob } from "node:buffer";
 import { runInternal } from "./kernel/bootstrap.js";
 import type { EventSink, NodeInfo, WorkflowEvent } from "./kernel/observability.js";
+import { decodeReplay } from "./observability/steps.js";
 import type { RunSnapshot } from "./observability/projector.js";
 
 export { RunStateProjector, type RunSnapshot, type ContainerRecord, type TaskRecord } from "./observability/projector.js";
@@ -30,5 +32,6 @@ export async function replayRunEvents(
   path: string,
   { runId, limit = Infinity }: { runId?: string; limit?: number } = {},
 ): Promise<RunSnapshot> {
-  return runInternal(new URL("./observability/replay.gen.mjs", import.meta.url), { path, runId, limit });
+  const data = await runInternal<Blob>(new URL("./observability/replay.gen.mjs", import.meta.url), { path, runId, limit });
+  return decodeReplay(data);
 }

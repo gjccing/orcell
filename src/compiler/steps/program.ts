@@ -6,9 +6,7 @@ import { dirname, isAbsolute, resolve } from "node:path";
 import type { ExecutableNode, InputDefinition, OutputDefinition, ScopeNode, StepNode, WorkflowNode } from "../../language/model.js";
 import { resolveFromWorkflow } from "../../module-resolution.js";
 import { runWithoutRuntimeContext } from "../../kernel/runtime-binding.js";
-import { runInternal } from "../../kernel/bootstrap.js";
-import { loadWorkflow } from "../index.js";
-import { WorkflowStructureError } from "./source.js";
+import { readModel, WorkflowStructureError } from "./source.js";
 import { generateWorkflow, type ChildDefinition, type ExternalStepModuleReference, type GeneratedWorkflow } from "./workflow-generator.js";
 import { XmlParseError, type SourceLocation } from "../../language/xml.js";
 
@@ -51,35 +49,27 @@ function diagnostic(error: unknown) {
 type Definition = { file: string; workflow: WorkflowNode; links: Map<StepNode, string> };
 type SchemaCache = Map<string, string>;
 export type ModuleSource = Pick<GeneratedWorkflow, "sourcePath" | "entrySource">;
-type Generated = {
-  module: ModuleSource; info: ChildDefinition; schemas: Map<string, string>; cache: SchemaCache;
-};
-
 export async function resolveDependencies({ root, resources }: { root: Uint8Array; resources: boolean }) {
   const children = new Map<string, ModuleSource>();
   const catalog = new Map<string, ChildDefinition>();
   const schemas = new Map<string, string>();
-  let cache: SchemaCache = new Map();
-  const definition = await walkDefinitions(deserialize(root), loadWorkflow, async child => {
-    // Finish each child before reading its next sibling. A later missing
-    // source must not mask an earlier expression, schema or resource error.
-    const imports = new Map([...child.links.values()].map(file => {
-      const { sourcePath, definitionIdentity } = catalog.get(file)!;
-      return [file, { sourcePath, definitionIdentity, catalog: [] }];
-    }));
-    const result = await runInternal<Generated>(new URL("../generate.gen.mjs", import.meta.url), {
-      definition: serialize(child), children: imports, cache, resources, child: true,
-    });
-    cache = result.cache;
-    for (const [digest, code] of result.schemas) schemas.set(digest, code);
-    children.set(child.file, result.module);
-    catalog.set(child.file, result.info);
+  const cache: SchemaCache = new Map();
+  // Complete each definition before advancing to its next sibling. One
+  // cache serves the entire graph and stays within this step.
+  const definition = await walkDefinitions(deserialize(root), readModel, async child => {
+    const contracts = await prepareSchemas(child.workflow, cache, schemas);
+    const generated = generateDefinition(child, contracts, catalog, true);
+    if (resources) await validateResources({ modules: generated.modules });
+    const { sourcePath, entrySource, definitionIdentity, catalog: nodes } = generated;
+    children.set(child.file, { sourcePath, entrySource });
+    catalog.set(child.file, { sourcePath, definitionIdentity, catalog: nodes });
   });
-  return { definition: serialize(definition), catalog, children, schemas, cache };
+  const contracts = await prepareSchemas(definition.workflow, cache, schemas);
+  return { definition: serialize(definition), catalog, children, schemas, contracts };
 }
 
 export async function walkDefinitions(
-  root: WorkflowNode, load: typeof loadWorkflow, onChild: (definition: Definition) => Promise<void>,
+  root: WorkflowNode, load: typeof readModel, onChild: (definition: Definition) => Promise<void>,
 ) {
   type Dependency = { canonical: string; file: string; children: Dependency[] };
   const completed = new Map<string, Dependency>();
@@ -136,11 +126,9 @@ export async function walkDefinitions(
   return visit(root, []);
 }
 
-export async function resolveSchemas({ definition, cache }: {
-  definition: Uint8Array; cache: SchemaCache;
-}) {
-  const { workflow }: Definition = deserialize(definition);
-  const schemas = new Map<string, string>();
+async function prepareSchemas(
+  workflow: WorkflowNode, cache: SchemaCache, schemas: Map<string, string>,
+) {
   const contracts = new Map<string, string>();
   for (const binding of dataBindings(workflow)) {
     const src = binding.schema;
@@ -162,27 +150,29 @@ export async function resolveSchemas({ definition, cache }: {
       throw new Error(`${workflow.sourcePath}${at(binding.location)} schema ${src}${diagnostic(cause)}`, { cause });
     }
   }
-  return { contracts, schemas, cache };
+  return contracts;
 }
 
-export function generate({ definition, contracts, children, child, resources }: {
+function generateDefinition(
+  { workflow, links }: Definition,
+  contracts: Map<string, string>,
+  children: Map<string, ChildDefinition>,
+  child: boolean,
+) {
+  return generateWorkflow(workflow, {
+    runtimeModuleSpecifier: new URL("../../generated-runtime.js", import.meta.url).href,
+    resolveExternalStepModule, contracts, links, children, child,
+  });
+}
+
+export function generate({ definition, contracts, children, resources }: {
   definition: Uint8Array;
   contracts: Map<string, string>;
   children: Map<string, ChildDefinition>;
   resources: boolean;
-  child: boolean;
 }) {
-  const { workflow, links }: Definition = deserialize(definition);
-  const generated = generateWorkflow(workflow, {
-    runtimeModuleSpecifier: new URL("../../generated-runtime.js", import.meta.url).href,
-    resolveExternalStepModule, contracts, links, children, child,
-  });
-  const { sourcePath, entrySource, definitionIdentity, catalog } = generated;
-  return {
-    module: { sourcePath, entrySource },
-    info: child ? { sourcePath, definitionIdentity, catalog } : undefined,
-    modules: resources ? generated.modules : undefined,
-  };
+  const { sourcePath, entrySource, modules } = generateDefinition(deserialize(definition), contracts, children, false);
+  return { module: { sourcePath, entrySource }, modules: resources ? modules : undefined };
 }
 
 function resolveExternalStepModule(

@@ -44,20 +44,23 @@ a user artifact owns a user monitor. Internal failures propagate directly.
 | --- | --- |
 | language/ | Syntax, metadata, static checks, model and expression grammar. |
 | kernel/ | Cloning, binding, evaluation, execution, scheduling, resources, cancellation, loader hooks and event production. No XML dependency. |
-| compiler/load.xml | Read, parse, check structure, then transform. Shared by source commands and recursive loads. |
+| compiler/load.xml | Read, parse, check structure, then transform. Source commands use this workflow and recursive loads share the native language functions. |
 | compiler/build.xml, emit.xml | Load a model or accept an already loaded model, compile, then publish one artifact. The writer owns partial-directory rollback. |
 | compiler/validate.xml, compile.xml, generate.xml | Resolve the graph and generate each definition including schema bindings and optional resource checks. Only the emit path writes files. |
 | cli/{validate,build,exec,status}.xml | Route command data, choose outputs and compose compiler and replay workflows. Exec checks arguments before emission. |
 | observability/replay.xml | Project one stream, check selection and choose the terminal or incomplete status. The stream and incremental projector stay in one step to bound history. |
 | index.ts, runtime.ts, events.ts, generated-runtime.ts, workflow-run.ts, cli.ts, module-resolution.ts | Package and generated-program interfaces, live run ownership, process streams/signals, host delegation and XML-relative resolution. |
 
-The graph walker owns canonical cycle detection and logical reuse. It calls
-load and generate for each new child in depth-first order. Completed modules,
-catalogs and canonical schema digests are local to one compilation. Internal
-parse trees, model graphs and replay snapshots can travel as V8 bytes to
-avoid repeated deep walks while preserving aliases, Maps and undefined
-values. Only data created in the same process is decoded. These bytes never
-enter a published artifact, a log or a public interface.
+The dependency step loads, prepares, generates and optionally verifies each
+new child in depth-first order. It resolves the root schema bindings with
+the same invocation-local canonical cache before handing root code generation
+and resource checks to the workflow. The cache does not cross a step boundary.
+Internal parse trees and model graphs can travel as V8 bytes to avoid repeated
+deep walks. Replay projects events it has decoded and owns in one streaming
+step. It carries the resulting snapshot as an immutable Blob and decodes it
+once at the CLI or library boundary to preserve aliases and undefined values.
+The public live projector still copies ingested events and returned snapshots.
+The internal encodings are produced and decoded within one process.
 
 Live RunHandles, direct ESM entry functions, streams, subscriptions and
 AbortSignals stay with their native owners. Input capture must happen before
