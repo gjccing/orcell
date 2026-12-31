@@ -1,4 +1,4 @@
-import { cloneIsolated, type Context } from "./context.js";
+import { cloneIsolated, type Context, type SnapshotKeys } from "./context.js";
 import {
   evaluateExpression,
   type Evaluator,
@@ -10,11 +10,13 @@ export type { Evaluator };
 
 export type InputBinding = {
   name: string;
+  keys?: SnapshotKeys;
   evaluate?: Evaluator;
 };
 
 export type OutputBinding = {
   name?: string;
+  keys?: SnapshotKeys;
   evaluate: Evaluator;
 };
 
@@ -74,12 +76,12 @@ export async function resolveOutputs(
   }
 
   if (bindings.length === 1 && bindings[0]?.name === undefined) {
-    return evaluateExpression(context, bindings[0].evaluate);
+    return evaluateExpression(context, bindings[0].evaluate, bindings[0].keys);
   }
 
   const outputs = createDataObject();
   for (const binding of bindings) {
-    const value = await evaluateExpression(context, binding.evaluate);
+    const value = await evaluateExpression(context, binding.evaluate, binding.keys);
     defineDataProperty(outputs, binding.name as string, value);
   }
   return outputs;
@@ -96,7 +98,7 @@ async function resolveInputValue(
   }
 
   if (binding.evaluate !== undefined) {
-    return evaluateExpression(context, binding.evaluate);
+    return evaluateExpression(context, binding.evaluate, binding.keys);
   }
 
   throw new Error(`Missing required input: ${binding.name}`);

@@ -1,4 +1,4 @@
-import { parse } from "acorn";
+import { parse, type Expression } from "acorn";
 import type { InputDefinition, OutputDefinition } from "./core-model.js";
 
 const PARSE_OPTIONS = {
@@ -32,7 +32,7 @@ export function generateInputBindings(
     return [
       "  {",
       `    name: ${name},`,
-      `    evaluate: ${generateExpressionEvaluator(input.expression)}`,
+      `    ${bindingEvaluator(input.expression)}`,
       "  }",
     ].join("\n");
   });
@@ -48,15 +48,15 @@ export function generateOutputBindings(
   }
 
   const entries = outputs.map((output) => {
-    const evaluate = generateExpressionEvaluator(output.expression);
+    const evaluate = bindingEvaluator(output.expression);
     if (output.name === undefined) {
-      return ["  {", `    evaluate: ${evaluate}`, "  }"].join("\n");
+      return ["  {", `    ${evaluate}`, "  }"].join("\n");
     }
 
     return [
       "  {",
       `    name: ${JSON.stringify(output.name)},`,
-      `    evaluate: ${evaluate}`,
+      `    ${evaluate}`,
       "  }",
     ].join("\n");
   });
@@ -68,15 +68,39 @@ function wrapExpression(expression: string): string {
   return [EVALUATOR_HEADER, expression, ")"].join("\n");
 }
 
-function assertValidExpression(expression: string): void {
+// Only narrow a snapshot when every namespace access is statically known.
+// Calls, computed keys, whole namespaces and other syntax keep the full view.
+function bindingEvaluator(expression: string): string {
+  const body = assertValidExpression(expression);
+  const keys = { input: new Set<string>(), nodes: new Set<string>() };
+  function collect(node: Expression): boolean {
+    switch (node.type) {
+      case "Literal": return true;
+      case "ParenthesizedExpression": return collect(node.expression);
+      case "BinaryExpression":
+      case "LogicalExpression":
+        return node.left.type !== "PrivateIdentifier" && collect(node.left) && collect(node.right);
+      case "MemberExpression": {
+        if (node.computed || node.property.type !== "Identifier") return false;
+        const base = node.object;
+        if (base.type === "MemberExpression") return collect(base);
+        if (base.type !== "Identifier" || (base.name !== "input" && base.name !== "nodes")) return false;
+        keys[base.name].add(node.property.name);
+        return true;
+      }
+      default: return false;
+    }
+  }
+  const selection = collect(body)
+    ? `keys: ${JSON.stringify({ input: [...keys.input], nodes: [...keys.nodes] })}, ` : "";
+  return `${selection}evaluate: ${wrapExpression(expression)}`;
+}
+
+function assertValidExpression(expression: string): Expression {
   if (expression.trim() === "") {
     throw new Error("Invalid expression");
   }
 
-  assertGeneratedEvaluator(expression);
-}
-
-function assertGeneratedEvaluator(expression: string): void {
   const generated = wrapExpression(expression);
   const source = `${MODULE_PREFIX}${generated};`;
   const expectedStart = MODULE_PREFIX.length + EVALUATOR_HEADER.length - 1;
@@ -103,6 +127,7 @@ function assertGeneratedEvaluator(expression: string): void {
     ) {
       throw new Error("Invalid expression");
     }
+    return declaration.body.expression;
   } catch (error) {
     if (error instanceof Error && error.message === "Invalid expression") {
       throw error;

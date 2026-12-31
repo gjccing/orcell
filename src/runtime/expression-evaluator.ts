@@ -2,6 +2,7 @@ import {
   cloneIsolated,
   type Context,
   type ContextSnapshot,
+  type SnapshotKeys,
 } from "./context.js";
 
 export type Evaluator = (
@@ -11,7 +12,8 @@ export type Evaluator = (
 export async function evaluateExpression(
   context: Context,
   evaluator: Evaluator,
+  keys?: SnapshotKeys,
 ): Promise<unknown> {
-  const result = await evaluator(context.snapshot());
+  const result = await evaluator(context.snapshot(keys));
   return cloneIsolated(result);
 }

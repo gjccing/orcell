@@ -3,10 +3,12 @@ export type ContextSnapshot = {
   nodes: Record<string, unknown>;
 };
 
+export type SnapshotKeys = { input: string[]; nodes: string[] };
+
 export type Context = {
   setInput(name: string, value: unknown): void;
   setNodeResult(id: string, value: unknown): void;
-  snapshot(): ContextSnapshot;
+  snapshot(keys?: SnapshotKeys): ContextSnapshot;
 };
 
 export function createContext(): Context {
@@ -20,19 +22,20 @@ export function createContext(): Context {
     setNodeResult(id, value) {
       nodes.set(id, cloneIsolated(value));
     },
-    snapshot() {
+    snapshot(keys) {
       return {
-        input: snapshotNamespace(input),
-        nodes: snapshotNamespace(nodes),
+        input: snapshotNamespace(input, keys?.input),
+        nodes: snapshotNamespace(nodes, keys?.nodes),
       };
     },
   };
 }
 
-function snapshotNamespace(source: Map<string, unknown>): Record<string, unknown> {
+function snapshotNamespace(source: Map<string, unknown>, keys?: string[]): Record<string, unknown> {
   const snapshot = Object.create(null) as Record<string, unknown>;
-  for (const [key, value] of source) {
-    snapshot[key] = cloneIsolated(value);
+  // Stored values were already checked for shared memory on insertion.
+  for (const key of keys ?? source.keys()) {
+    if (source.has(key)) snapshot[key] = structuredClone(source.get(key));
   }
   return snapshot;
 }

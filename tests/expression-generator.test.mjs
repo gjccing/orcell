@@ -389,3 +389,39 @@ test("repeats generation with identical results", () => {
   assert.equal(generateInputBindings(inputs), generateInputBindings(inputs));
   assert.equal(generateOutputBindings(outputs), generateOutputBindings(outputs));
 });
+
+test("generated bindings copy only statically accessed fields and preserve result isolation", async t => {
+  const context = createContext();
+  context.setInput("x", { n: 3 });
+  context.setNodeResult("y", 2);
+  context.setNodeResult("large", new Uint8Array(1024 * 1024));
+  await withTempModule(generateInputBindings([
+    { name: "value", expression: "input.x" },
+    { name: "sum", expression: "input.x.n + nodes.y" },
+    { name: "missing", expression: "nodes.absent" },
+  ]), async bindings => {
+    const clone = t.mock.method(globalThis, "structuredClone");
+    const first = await prepareInputs(context, bindings, {});
+    assert.equal(first.sum, 5);
+    assert.equal(first.missing, undefined);
+    first.value.n = 99;
+    assert.equal((await prepareInputs(context, bindings, {})).value.n, 3);
+    assert.equal(clone.mock.calls.some(call => call.arguments[0] instanceof Uint8Array), false);
+    clone.mock.restore();
+  });
+});
+
+test("dynamic reads, enumeration and async expressions still get complete stable snapshots", async () => {
+  const context = createContext();
+  context.setInput("key", "a");
+  context.setNodeResult("a", { n: 7 });
+  context.setNodeResult("b", 5);
+  await withTempModule(generateOutputBindings([
+    { expression: "(async () => { await 0; return [Object.keys(nodes), nodes[input.key].n]; })()" },
+  ]), async bindings => {
+    const result = resolveOutputs(context, bindings);
+    context.setNodeResult("a", { n: 8 });
+    context.setNodeResult("c", 4);
+    assert.deepEqual(await result, [["a", "b"], 7]);
+  });
+});
