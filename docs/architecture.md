@@ -38,6 +38,8 @@ Core XML
 
 An AST or intermediate model may exist during compilation. It need not survive as a full tree at runtime. Runtime registries store only the executable children, callable functions, scheduling state, tasks, and data needed by that execution. Future macro expansion precedes core validation and code generation; it is not part of the MVP implementation.
 
+`description` and `comment` are metadata. Validation and transformation expand `comment` wrappers with one shared rule, then apply the existing structural checks to the logical tree. A `comment` with `disabled="true"` keeps the full XML structure of its inner content in metadata, including attributes, nested elements, text, CDATA, XML comments, processing instructions and source locations, and omits that content from expansion, so it never enters the executable model, generated code, registries or runtime. Processing instructions inside Disabled Content skip syntax validation; processing instructions elsewhere and document-level `DOCTYPE` stay rejected. The compile-time model keeps metadata on a sidecar attached to the owning workflow, scope, step, input or output. Metadata is omitted when a node has none. Metadata does not enter the executable child list, child index paths, generated module filenames, registries, tasks, scheduling, lifecycle or runtime events.
+
 ### Generated program
 
 The entry module contains executable orchestration, input/output evaluator functions, and registrations for direct child executables. It calls a shared runtime to execute them. Each scope registers its own direct children only when its instance is created. Within an instance, registration precedes default child execution, permitting a preceding step to control a later node.

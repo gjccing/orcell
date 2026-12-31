@@ -2,7 +2,7 @@
 
 Phase 1 review draft.
 
-1. **Minimal and sufficient core.** The core language contains workflow, scope, step, input and output only. Do not add a dedicated element or attribute just because an application feature is common.
+1. **Minimal and sufficient core.** The core execution language contains workflow, scope, step, input and output. `description` and `comment` are metadata only and do not change execution. Do not add a dedicated element or attribute just because an application feature is common.
 2. **Composition before intrinsics.** First compose supported elements. Then use ordinary step functions and existing generic Runtime API operations. If a concise surface form is useful, expand it as a macro. Add a new runtime primitive only when existing ones cannot preserve the required semantics; a core syntax addition is the last resort.
 3. **Native JavaScript.** Steps are ordinary functions with explicit input and return values. Input/output use native JavaScript expressions, including IIFEs and awaited promise results. Do not invent an expression DSL or require ordinary functions to depend on Orcell.
 4. **Hierarchy and explicit data flow.** Workflow and scope delimit containers, each invocation owns an isolated context, and data crosses boundaries through inputs/outputs. Step executions do not create container contexts. Explicit runtime imports are controlled operations, not arbitrary access to shared state.

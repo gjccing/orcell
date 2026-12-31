@@ -43,13 +43,18 @@ Exit codes are 0 for success, 1 for errors, 2 for invalid usage and 130 for coop
 
 ## Core XML
 
-A workflow uses five tags only:
+A workflow uses five core execution tags:
 
 - `workflow`
 - `scope`
 - `step`
 - `input`
 - `output`
+
+It may also use two metadata tags that do not change execution:
+
+- `description`
+- `comment`
 
 ```xml
 <!-- calculate.xml -->
