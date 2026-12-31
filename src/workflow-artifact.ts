@@ -1,6 +1,7 @@
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { bindingLabel } from "./runtime/data-contract.js";
 import type { WorkflowNode } from "./core-model.js";
 import type { GeneratedWorkflow } from "./workflow-generator.js";
 import { compileProgram } from "./workflow-source.js";
@@ -29,6 +30,11 @@ export async function buildWorkflowArtifact(
   try {
     const entryPath = resolve(directory, ENTRY_FILENAME);
     const entryUrl = pathToFileURL(entryPath).href;
+    const contractedInputs = workflow.inputs.filter(input => input.schema !== undefined);
+    if (contractedInputs.length) {
+      const labels = contractedInputs.map(input => [input.name, bindingLabel(workflow.sourcePath, "input", input)]);
+      await writeFile(entryPath + ".inputs.json", JSON.stringify(labels));
+    }
     for (const [digest, module] of schemas) {
       await writeFile(join(directory, `schema-${digest}.gen.mjs`), module);
     }

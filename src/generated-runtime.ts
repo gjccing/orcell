@@ -3,6 +3,7 @@ export {
   createWorkflowInstance,
 } from "./runtime/container-instance.js";
 export {
+  bindingLabels,
   bindPreparedInputs,
   bindWorkflowInputs,
   prepareInputs,
@@ -11,3 +12,4 @@ export {
 export { loadStepFunction } from "./runtime/function-loader.js";
 export { executeStep } from "./runtime/step-executor.js";
 export { runWithoutRuntimeContext } from "./runtime/runtime-binding.js";
+export { dataContract } from "./runtime/data-contract.js";

@@ -1,3 +1,4 @@
+import { bindingLabel } from "./runtime/data-contract.js";
 import { parse, type Expression } from "acorn";
 import type { SourceLocation } from "./xml-parse.js";
 import type { InputDefinition, OutputDefinition } from "./core-model.js";
@@ -17,8 +18,20 @@ export function generateExpressionEvaluator(expression: string): string {
   return wrapExpression(expression);
 }
 
+type Contracts = { sourcePath: string; contracts?: ReadonlyMap<string, string> };
+
+function contractField(kind: string, binding: InputDefinition | OutputDefinition, options?: Contracts) {
+  if (binding.schema === undefined) return "";
+  const digest = options?.contracts?.get(binding.schema);
+  if (!options || !digest) throw new Error(`Unresolved schema: ${binding.schema}`);
+  const label = bindingLabel(options.sourcePath, kind, binding);
+  const field = kind === "input" ? `label: ${JSON.stringify(label)}, ` : "";
+  return `${field}validate: dataContract(schema_${digest}, ${JSON.stringify(label)}), `;
+}
+
 export function generateInputBindings(
   inputs: readonly InputDefinition[],
+  options?: Contracts,
 ): string {
   if (inputs.length === 0) {
     return "[]";
@@ -26,13 +39,14 @@ export function generateInputBindings(
 
   const entries = inputs.map((input) => {
     const name = JSON.stringify(input.name);
+    const contract = contractField("input", input, options);
     if (input.expression === undefined) {
-      return `  { name: ${name} }`;
+      return `  { ${contract}name: ${name} }`;
     }
 
     return [
       "  {",
-      `    name: ${name},`,
+      `    ${contract}name: ${name},`,
       `    ${bindingEvaluator(input.expression, input.location)}`,
       "  }",
     ].join("\n");
@@ -43,13 +57,14 @@ export function generateInputBindings(
 
 export function generateOutputBindings(
   outputs: readonly OutputDefinition[],
+  options?: Contracts,
 ): string {
   if (outputs.length === 0) {
     return "[]";
   }
 
   const entries = outputs.map((output) => {
-    const evaluate = bindingEvaluator(output.expression, output.location);
+    const evaluate = contractField("output", output, options) + bindingEvaluator(output.expression, output.location);
     if (output.name === undefined) {
       return ["  {", `    ${evaluate}`, "  }"].join("\n");
     }

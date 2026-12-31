@@ -162,7 +162,7 @@ function emitStepDeclarations(
 ): void {
   const id = identifier(path);
   state.declarations.push(
-    `const inputs_${id} = ${generateInputBindings(step.inputs)};`,
+    `const inputs_${id} = ${generateInputBindings(step.inputs, { sourcePath: state.sourcePath, contracts: state.options.contracts })};`,
   );
   info.src = step.source.src;
   if (step.source.kind === "workflow") {
@@ -186,10 +186,10 @@ function emitContainerBindings(
   outputs: readonly OutputDefinition[],
 ): void {
   state.declarations.push(
-    `const inputs_${id} = ${generateInputBindings(inputs)};`,
+    `const inputs_${id} = ${generateInputBindings(inputs, { sourcePath: state.sourcePath, contracts: state.options.contracts })};`,
   );
   state.declarations.push(
-    `const outputs_${id} = ${generateOutputBindings(outputs)};`,
+    `const outputs_${id} = ${generateOutputBindings(outputs, { sourcePath: state.sourcePath, contracts: state.options.contracts })};`,
   );
 }
 
@@ -232,6 +232,7 @@ function renderStepRegistration(step: StepNode, path: readonly number[], key: st
     key,
     id: step.id,
     kind: "step",
+    contractedInputs: step.inputs.some(input => input.schema !== undefined) ? `inputs_${id}` : undefined,
     execute: [
       "async execute(supplied, signal) {",
       "      throwIfAborted(signal);",
@@ -274,6 +275,7 @@ function renderScopeRegistration(
     key,
     id: scope.id,
     kind: "scope",
+    contractedInputs: scope.inputs.some(input => input.schema !== undefined) ? `inputs_${id}` : undefined,
     execute: [
       "async execute(supplied, signal) {",
       `      const prepared = await prepareInputs(owner.context, inputs_${id}, supplied);`,
@@ -307,6 +309,7 @@ function renderRegisteredNode(node: {
   key: string;
   id?: string;
   kind: "step" | "scope";
+  contractedInputs?: string;
   execute: string;
 }): string {
   const lines = [
@@ -316,6 +319,7 @@ function renderRegisteredNode(node: {
   if (node.id !== undefined) {
     lines.push(`    id: ${JSON.stringify(node.id)},`);
   }
+  if (node.contractedInputs) lines.push(`    inputLabels: bindingLabels(${node.contractedInputs}),`);
   lines.push(`    kind: ${JSON.stringify(node.kind)},`);
   lines.push(`    ${node.execute},`);
   lines.push("  }");
@@ -335,6 +339,7 @@ function renderEntryModule(
     "import {",
     "  bindPreparedInputs,",
     "  bindWorkflowInputs,",
+    ...(state.options.contracts?.size ? ["  dataContract,", "  bindingLabels,"] : []),
     "  createScopeInstance,",
     "  createWorkflowInstance,",
     "  executeStep,",

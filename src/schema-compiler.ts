@@ -13,7 +13,10 @@ function inspectSchema(node: AnySchema, pointer: string, refs: string[]) {
   if (node.$schema !== undefined && node.$schema !== dialect) {
     throw new Error("Expected JSON Schema Draft 2020-12");
   }
-  if (node.$async !== undefined) throw new Error("Async schemas are unsupported");
+  // Ajv also supports OpenAPI nullable and async validation. In the standard
+  // dialect these are unknown annotations and have no execution semantics.
+  delete node.nullable;
+  delete node.$async;
   for (const key of ["$ref", "$dynamicRef"]) {
     const ref = node[key];
     if (ref === undefined) continue;
@@ -21,8 +24,9 @@ function inspectSchema(node: AnySchema, pointer: string, refs: string[]) {
     refs.push(pointer);
   }
 
-  for (const key of ["$defs", "definitions", "properties", "patternProperties", "dependentSchemas"]) {
+  for (const key of ["$defs", "definitions", "properties", "patternProperties", "dependentSchemas", "dependencies"]) {
     for (const [name, child] of Object.entries<AnySchema>(node[key] ?? {})) {
+      if (key === "dependencies" && Array.isArray(child)) continue;
       const token = encodeURIComponent(name.replaceAll("~", "~0").replaceAll("/", "~1"));
       inspectSchema(child, `${pointer}/${key}/${token}`, refs);
     }

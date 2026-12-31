@@ -1,3 +1,4 @@
+import { checkJsonInput } from "./data-contract.js";
 import { cloneIsolated, type Context, type SnapshotKeys } from "./context.js";
 import {
   evaluateExpression,
@@ -9,14 +10,17 @@ export type InputValues = Record<string, unknown>;
 export type { Evaluator };
 
 export type InputBinding = {
+  label?: string;
   name: string;
   keys?: SnapshotKeys;
+  validate?: (value: unknown) => void;
   evaluate?: Evaluator;
 };
 
 export type OutputBinding = {
   name?: string;
   keys?: SnapshotKeys;
+  validate?: (value: unknown) => void;
   evaluate: Evaluator;
 };
 
@@ -57,11 +61,26 @@ export function bindPreparedInputs(
   }
 }
 
-export function snapshotInputValues(supplied: InputValues): InputValues {
+const capturedInputs = new WeakSet<InputValues>();
+
+export function snapshotInputValues(supplied: InputValues, labels?: ReadonlyMap<string, string>): InputValues {
   const snapshot = createDataObject();
   for (const name of Object.getOwnPropertyNames(supplied)) {
-    defineDataProperty(snapshot, name, cloneIsolated(supplied[name]));
+    const value = supplied[name];
+    const label = labels?.get(name);
+    if (label !== undefined) {
+      try {
+        checkJsonInput(value, label);
+      } catch (error) {
+        // Report this at its declaration, after argument preflight and in the
+        // managed task, even when invoke() captured it before scheduling.
+        Object.defineProperty(snapshot, name, { enumerable: true, get() { throw error; } });
+        continue;
+      }
+    }
+    defineDataProperty(snapshot, name, cloneIsolated(value));
   }
+  capturedInputs.add(snapshot);
   return snapshot;
 }
 
@@ -76,12 +95,12 @@ export async function resolveOutputs(
   }
 
   if (bindings.length === 1 && bindings[0]?.name === undefined) {
-    return evaluateExpression(context, bindings[0].evaluate, bindings[0].keys);
+    return evaluateExpression(context, bindings[0].evaluate, bindings[0].keys, bindings[0].validate);
   }
 
   const outputs = createDataObject();
   for (const binding of bindings) {
-    const value = await evaluateExpression(context, binding.evaluate, binding.keys);
+    const value = await evaluateExpression(context, binding.evaluate, binding.keys, binding.validate);
     defineDataProperty(outputs, binding.name as string, value);
   }
   return outputs;
@@ -94,11 +113,13 @@ async function resolveInputValue(
 ): Promise<unknown> {
   if (Object.hasOwn(supplied, binding.name)) {
     // The caller owns an isolated snapshot taken before any evaluator ran.
-    return supplied[binding.name];
+    const value = supplied[binding.name];
+    binding.validate?.(value);
+    return value;
   }
 
   if (binding.evaluate !== undefined) {
-    return evaluateExpression(context, binding.evaluate, binding.keys);
+    return evaluateExpression(context, binding.evaluate, binding.keys, binding.validate);
   }
 
   throw new Error(`Missing required input: ${binding.name}`);
@@ -138,7 +159,16 @@ function snapshotSuppliedInputs(
   supplied: InputValues,
 ): InputValues {
   assertInputArguments(bindings, supplied);
-  return snapshotInputValues(supplied);
+  if (capturedInputs.has(supplied)) return supplied;
+  return snapshotInputValues(supplied, bindingLabels(bindings));
+}
+
+export function bindingLabels(bindings: readonly InputBinding[]) {
+  let labels: Map<string, string> | undefined;
+  for (const binding of bindings) {
+    if (binding.label !== undefined) (labels ??= new Map()).set(binding.name, binding.label);
+  }
+  return labels;
 }
 
 function assertOutputBindings(bindings: readonly OutputBinding[]): void {

@@ -79,7 +79,7 @@ export function createSequentialScheduler(
     invoke(id, supplied) {
       assertAdmissionOpen();
       const node = requireNamedNode(nodes, id);
-      const isolatedSupplied = snapshotInputValues(supplied);
+      const isolatedSupplied = snapshotInputValues(supplied, node.inputLabels);
       assertAdmissionOpen();
       const task = tasks.create(node.key, "explicit");
       startManagedExecution(context, task, node, isolatedSupplied, getOwner);

@@ -78,3 +78,102 @@ test("schema changes update the declaring definition identity", async t => {
   assert.equal(await identity('{"type":"integer"}'), before);
   assert.notEqual(await identity('{"type":"number"}'), before);
 });
+
+const listContract = JSON.stringify({
+  type: "object", required: ["list"], additionalProperties: false,
+  properties: { unused: { default: 42 }, list: { type: "array", items: { $ref: "#/$defs/item" } } },
+  $defs: { item: { enum: ["red", "blue"] } },
+});
+
+test("bindings validate each effective value, preserving defaults, overrides and output shape", async t => {
+  const { build } = await fixture(t, `<workflow>
+    <input name="a" schema="./list.json">({list:["red"]})</input>
+    <input name="b" schema="./string.json">input.a.list[0]</input>
+    <scope id="s"><input name="x" schema="./list.json">input.a</input>
+      <output name="items" schema="./list.json">input.x</output></scope>
+    <output name="result" schema="./list.json">nodes.s.items</output>
+    <output name="tag" schema="./string.json">input.b</output>
+  </workflow>`, { "list.json": listContract, "string.json": '{"type":"string","format":"email"}' });
+  const { entryPath } = await build();
+  assert.deepEqual(await runWorkflow(entryPath), { result: { list: ["red"] }, tag: "red" });
+  const results = await Promise.all(["red", "blue"].map(color =>
+    runWorkflow(entryPath, { a: { list: [color] }, b: "override" })));
+  assert.deepEqual(results.map(r => r.result.list), [["red"], ["blue"]]);
+  assert.equal(results[1].tag, "override");
+  for (const [a, field] of [[{}, "/list"], [{ list: [], private: true }, "/private"],
+    [{ list: ["SENSITIVE-VALUE"] }, "/list/0"], [{ list: "blue" }, "/list"]]) {
+    await assert.rejects(runWorkflow(entryPath, { a }), error => {
+      assert.match(error.message, /root.xml:2:\d+ input a/);
+      assert.ok(error.message.includes("#" + field));
+      assert.ok(!error.message.includes("SENSITIVE-VALUE"));
+      return true;
+    });
+  }
+});
+
+test("contracted input excludes non-JSON before cloning and keeps preflight order", async t => {
+  const { build } = await fixture(t, `<workflow><input name="x" schema="./any"/><input name="y"/>
+    <output>input.x</output></workflow>`, { any: "true" });
+  const { entryPath } = await build();
+  const cycle = {}; cycle.self = cycle;
+  for (const value of [new Date(), new Map(), new Set(), 9n, undefined, Infinity, NaN,
+    cycle, new Uint8Array(2), Array(2), new (class Example {})(), Symbol(), () => 1]) {
+    await assert.rejects(runWorkflow(entryPath, { x: { inner: value }, y: 1 }), /input x at #\/inner.*(JSON|cyclic)/);
+  }
+  await assert.rejects(runWorkflow(entryPath, { x: new Map() }), /Missing required input: y/);
+  await assert.rejects(runWorkflow(entryPath, { x: new Map(), extra: 1 }), /Unknown input name: extra/);
+  const d = new Date();
+  assert.equal((await runWorkflow(entryPath, { x: 2, y: d })), 2);
+});
+
+test("unknown annotations cannot enable async validation or OpenAPI coercions", async t => {
+  const { build } = await fixture(t, '<workflow><output schema="./c">null</output></workflow>', {
+    c: '{"type":"integer","nullable":true,"$async":true}',
+  });
+  await assert.rejects(runWorkflow((await build()).entryPath), /output .*must be integer/);
+});
+
+test("scope, step and child contracts fail before dispatch or result publication", async t => {
+  const { build, put } = await fixture(t, "", {
+    c: '{"type":"integer"}', "boom.mjs": 'throw Error("unexpected import")',
+    "child.xml": '<workflow><input name="n" schema="./c"/><output name="bad" schema="./c">"x"</output></workflow>',
+  });
+  for (const [body, reason] of [
+    ['<scope id="n"><input name="x" schema="./c">null</input><step src="./boom.mjs"/></scope>', /input x/],
+    ['<step id="n" src="./boom.mjs"><input name="x" schema="./c">"1"</input></step>', /input x/],
+    ['<scope id="n"><output schema="./c">"secret"</output></scope>', /output \(unnamed\)/],
+    ['<step id="n" src="./child.xml"><input name="n">"x"</input></step>', /child.xml:1:\d+ input n/],
+    ['<step id="n" src="./child.xml"><input name="n">1</input></step>', /child.xml:1:\d+ output bad/],
+  ]) {
+    await put("root.xml", `<workflow>${body}</workflow>`);
+    const events = [];
+    await assert.rejects(runWorkflow((await build()).entryPath, {}, { onEvent: e => events.push(e) }), reason);
+    assert.equal(events.at(-1).type, "workflow.failed");
+    assert.ok(!events.some(e => e.type === "context.node.committed"));
+  }
+});
+
+test("a bad explicit invocation cancels its live sibling and disposes retained resources", async t => {
+  const { build } = await fixture(t, `<workflow><step src="./drive.mjs"/>
+    <step id="live" src="./live.mjs"/><step id="bad" src="./missing.mjs"><input name="n" schema="./c"/></step>
+  </workflow>`, {
+    c: 'true',
+    "drive.mjs": `import {invoke, unschedule, wait} from "orcell/runtime";
+      export default async () => {
+        unschedule("live"); unschedule("bad"); invoke("live");
+        const gate = await import("./gate.mjs"); await gate.ready.promise;
+        return wait(invoke("bad", {n: new (class Invalid {})()}));
+      };`,
+    "gate.mjs": 'export const ready = Promise.withResolvers()',
+    "live.mjs": `import {retain,getSignal} from "orcell/runtime"; import {ready} from "./gate.mjs";
+      export default () => {
+        retain(() => {}); ready.resolve();
+        return new Promise(resolve => getSignal().addEventListener("abort", resolve, {once:true}));
+      };`,
+  });
+  const events = [];
+  await assert.rejects(runWorkflow((await build()).entryPath, {}, { onEvent: e => events.push(e) }), /input n at #/);
+  for (const type of ["task.cancelled", "resource.released", "workflow.failed"]) {
+    assert.ok(events.some(e => e.type === type), type);
+  }
+});

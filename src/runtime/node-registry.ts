@@ -9,6 +9,7 @@ export type RegisteredNode = {
   readonly key: string;
   readonly id?: string;
   readonly kind: "step" | "scope";
+  readonly inputLabels?: ReadonlyMap<string, string>;
   readonly execute: NodeCallable;
 };
 
@@ -50,18 +51,11 @@ export function createNodeRegistry(): NodeRegistry {
 }
 
 function copyRegisteredNode(node: RegisteredNode): RegisteredNode {
-  if (node.id === undefined) {
-    return {
-      key: node.key,
-      kind: node.kind,
-      execute: node.execute,
-    };
-  }
-
   return {
     key: node.key,
-    id: node.id,
+    ...(node.id !== undefined && { id: node.id }),
     kind: node.kind,
+    ...(node.inputLabels && { inputLabels: node.inputLabels }),
     execute: node.execute,
   };
 }

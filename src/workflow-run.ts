@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { RunStateProjector, type RunSnapshot } from "./events.js";
 import { resolve } from "node:path";
@@ -99,6 +100,21 @@ export function runWorkflow(
   return executeWorkflow(entryPath, supplied, options);
 }
 
+// The caller can mutate inputs as soon as startWorkflow returns. Consult the
+// artifact contract before that first snapshot can erase a prototype or key.
+let lastContracts: { path: string; labels?: Map<string, string> } | undefined;
+function inputContracts(entryPath: string): Map<string, string> | undefined {
+  if (entryPath === lastContracts?.path) return lastContracts.labels;
+  let labels: Map<string, string> | undefined;
+  try {
+    labels = new Map(JSON.parse(readFileSync(entryPath + ".inputs.json", "utf8")));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  lastContracts = { path: entryPath, labels };
+  return labels;
+}
+
 async function executeWorkflow(
   entryPath: string,
   supplied: InputValues,
@@ -111,7 +127,8 @@ async function executeWorkflow(
   return runWithoutRuntimeContext(async () => {
     const trace = createTrace(path, options, monitor);
     try {
-      const input = snapshotInputValues(supplied);
+      const labels = Object.getOwnPropertyNames(supplied).length ? inputContracts(path) : undefined;
+      const input = snapshotInputValues(supplied, labels);
       const run: EntryFunction = entry ?? (await import(pathToFileURL(path).href)).default;
       if (typeof run !== "function") {
         throw new Error("Workflow entry default export must be a function");
