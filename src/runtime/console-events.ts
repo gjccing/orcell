@@ -7,14 +7,14 @@ export type ConsoleLevel = typeof levels[number];
 type Writer = (level: ConsoleLevel, text: string) => void;
 
 // A bound callback can still log after its setup task has completed.
-const writers = new WeakMap<AbortSignal, Writer>();
+const lookup = new WeakMap<AbortSignal, (signal: AbortSignal) => Writer | undefined>();
 let runs = 0;
 const channels = levels.map(level => ({
   source: channel(`console.${level}`),
   receive(args: unknown) {
     const context = getRuntimeContext();
     if (!context || !Array.isArray(args)) return;
-    const write = writers.get(context.signal);
+    const write = lookup.get(context.signal)?.(context.signal);
     if (!write) return;
     // Diagnostic subscribers must not throw or recursively capture themselves.
     try {
@@ -31,15 +31,16 @@ export function captureConsole() {
   if (++runs === 1) {
     for (const { source, receive } of channels) source.subscribe(receive);
   }
-  let open = true;
+  // A signal may outlive the run. Detach every writer at once on close.
+  let writers: WeakMap<AbortSignal, Writer> | undefined = new WeakMap();
+  const find = (signal: AbortSignal) => writers?.get(signal);
   return {
     bind(signal: AbortSignal, write: Writer) {
-      writers.set(signal, (level, text) => {
-        if (open) write(level, text);
-      });
+      writers?.set(signal, write);
+      lookup.set(signal, find);
     },
     close() {
-      open = false;
+      writers = undefined;
       if (--runs === 0) {
         for (const { source, receive } of channels) source.unsubscribe(receive);
       }

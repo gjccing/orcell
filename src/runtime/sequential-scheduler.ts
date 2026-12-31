@@ -8,6 +8,7 @@ import type { NodeRegistry, RegisteredNode } from "./node-registry.js";
 import {
   runWithRuntimeContext,
   runWithoutRuntimeContext,
+  taskBinding,
   type RuntimeOwner,
 } from "./runtime-binding.js";
 import type { Task } from "./task.js";
@@ -149,22 +150,9 @@ function executeNode(
   getOwner?: () => RuntimeOwner,
 ): unknown | Promise<unknown> {
   const execute = () => node.execute(supplied, task.signal);
-  const owner = getOwner?.();
-  if (owner === undefined) {
-    return runWithoutRuntimeContext(execute);
-  }
-
-  return runWithRuntimeContext(
-    {
-      instanceId: owner.instanceId,
-      scheduler: owner.scheduler,
-      resources: owner.resources,
-      lifecycle: owner.lifecycle,
-      taskId: task.taskId,
-      signal: task.signal,
-    },
-    execute,
-  );
+  return getOwner
+    ? runWithRuntimeContext(taskBinding(getOwner, task.taskId, task.signal), execute)
+    : runWithoutRuntimeContext(execute);
 }
 
 async function executeTask(

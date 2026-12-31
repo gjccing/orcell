@@ -1,9 +1,11 @@
+import type { RuntimeOwner } from "./runtime-binding.js";
 import type { Trace } from "./observability.js";
 import { randomUUID } from "node:crypto";
 import { createContext, type Context } from "./context.js";
 import {
   createContainerLifecycle,
   type ContainerLifecycle,
+  type ContainerStatus,
 } from "./container-lifecycle.js";
 import { createNodeRegistry, type NodeRegistry } from "./node-registry.js";
 import {
@@ -45,78 +47,44 @@ export type ScopeInstance = {
 
 export type ContainerInstance = WorkflowInstance | ScopeInstance;
 
-export function createWorkflowInstance(sourcePath: string, trace?: Trace): WorkflowInstance {
+function closedOwner(instanceId: string, status: ContainerStatus): RuntimeOwner {
+  return {
+    instanceId,
+    lifecycle: { getStatus: () => status },
+    get scheduler(): never { throw new Error("Container has ended"); },
+    get resources(): never { throw new Error("Container has ended"); },
+  };
+}
+
+function createContainer(trace?: Trace, parentId?: string) {
   const instanceId = randomUUID();
   const registry = createNodeRegistry();
   const context = createContext();
   const tasks = createTaskRegistry(instanceId, registry, trace);
-  const observation = trace?.container(instanceId);
+  const observation = trace?.container(instanceId, parentId);
   const resources = createResourceRegistry(observation);
-  let lifecycle: ContainerLifecycle;
-  const scheduler = createSequentialScheduler(
-    context,
-    registry,
-    tasks,
-    () => ({
-      instanceId,
-      scheduler,
-      resources,
-      lifecycle,
-    }),
-  );
-  lifecycle = createContainerLifecycle(scheduler, tasks, resources, observation);
+  let owner: RuntimeOwner;
+  const scheduler = createSequentialScheduler(context, registry, tasks, () => owner);
+  const lifecycle = createContainerLifecycle(scheduler, tasks, resources, observation,
+    status => { owner = closedOwner(instanceId, status); });
+  owner = { instanceId, scheduler, resources, lifecycle };
+  return { instanceId, context, registry, tasks, scheduler, resources, lifecycle, ...(trace && { trace }) };
+}
 
-  trace?.attach(lifecycle);
-  return {
-    kind: "workflow",
-    ...(trace && { trace }),
-    instanceId,
-    sourcePath,
-    context,
-    registry,
-    tasks,
-    scheduler,
-    resources,
-    lifecycle,
-  };
+export function createWorkflowInstance(sourcePath: string, trace?: Trace): WorkflowInstance {
+  const container = createContainer(trace);
+  trace?.attach(container.lifecycle);
+  return { kind: "workflow", sourcePath, ...container };
 }
 
 export function createScopeInstance(
   parent: ContainerInstance,
   nodeId?: string,
 ): ScopeInstance {
-  const trace = parent.trace;
-  const instanceId = randomUUID();
-  const registry = createNodeRegistry();
-  const context = createContext();
-  const tasks = createTaskRegistry(instanceId, registry, trace);
-  const observation = trace?.container(instanceId, parent.instanceId);
-  const resources = createResourceRegistry(observation);
-  let lifecycle: ContainerLifecycle;
-  const scheduler = createSequentialScheduler(
-    context,
-    registry,
-    tasks,
-    () => ({
-      instanceId,
-      scheduler,
-      resources,
-      lifecycle,
-    }),
-  );
-  lifecycle = createContainerLifecycle(scheduler, tasks, resources, observation);
-
   return {
     kind: "scope",
-    instanceId,
     ...(nodeId !== undefined && { nodeId }),
-    ...(trace && { trace }),
     parent,
-    context,
-    registry,
-    tasks,
-    scheduler,
-    resources,
-    lifecycle,
+    ...createContainer(parent.trace, parent.instanceId),
   };
 }

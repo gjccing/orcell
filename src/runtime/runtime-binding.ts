@@ -7,13 +7,28 @@ export type RuntimeOwner = {
   readonly instanceId: string;
   readonly scheduler: SequentialScheduler;
   readonly resources: ResourceRegistry;
-  readonly lifecycle: ContainerLifecycle;
+  readonly lifecycle: Pick<ContainerLifecycle, "getStatus">;
 };
 
 export type RuntimeContext = RuntimeOwner & {
   readonly taskId: string;
   readonly signal: AbortSignal;
 };
+
+// Resolve through a single owner slot so escaped callbacks and async resources
+// keep their original identity and signal without pinning a finished container.
+export function taskBinding(
+  owner: () => RuntimeOwner,
+  taskId: string,
+  signal: AbortSignal,
+): RuntimeContext {
+  return {
+    instanceId: owner().instanceId, taskId, signal,
+    get scheduler() { return owner().scheduler; },
+    get resources() { return owner().resources; },
+    get lifecycle() { return owner().lifecycle; },
+  };
+}
 
 const storage = new AsyncLocalStorage<RuntimeContext>();
 

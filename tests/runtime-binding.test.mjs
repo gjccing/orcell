@@ -487,3 +487,34 @@ test("bound callbacks keep binding when invoked from an event emitter", async ()
   emitter.emit("tick");
   assert.equal(await seen.promise, "event-task");
 });
+
+test("late bindings retain identity and status but detach execution state on every terminal path", async () => {
+  for (const status of ["completed", "failed", "cancelled"]) {
+    const owner = createWorkflowInstance("late.xml");
+    const controller = new AbortController();
+    let callback;
+    let active;
+    registerNode(owner, { key: "driver", execute() {
+      active = requireRuntimeContext();
+      callback = bindRuntimeCallback(() => requireRuntimeContext());
+      if (status === "failed") throw new Error("stop");
+      if (status === "cancelled") controller.abort();
+      return 42;
+    } });
+    const run = owner.lifecycle.run({
+      signal: controller.signal,
+      resolveOutput() {
+        assert.equal(callback().scheduler, owner.scheduler);
+        assert.equal(callback().resources, owner.resources);
+        return 42;
+      },
+    });
+    if (status === "completed") assert.equal(await run, 42);
+    else await assert.rejects(run);
+    assert.equal(callback(), active);
+    assert.equal(callback().instanceId, owner.instanceId);
+    assert.equal(callback().lifecycle.getStatus(), status);
+    assert.throws(() => callback().scheduler, /ended/);
+    assert.throws(() => callback().resources, /ended/);
+  }
+});

@@ -41,6 +41,7 @@ export function createContainerLifecycle(
   tasks: TaskRegistry,
   resources: ResourceRegistry,
   trace?: ContainerTrace,
+  onTerminal?: (status: ContainerStatus) => void,
 ): ContainerLifecycle {
   let status: ContainerStatus = "created";
   let cancellation: CancellationError | undefined;
@@ -226,6 +227,7 @@ export function createContainerLifecycle(
       return;
     }
     status = next;
+    onTerminal?.(next);
     notifyTerminal();
   }
 
