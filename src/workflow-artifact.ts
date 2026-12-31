@@ -56,7 +56,7 @@ export async function buildWorkflowArtifact(
   }
 }
 
-function resolveExternalStepModule(
+export function resolveExternalStepModule(
   reference: ExternalStepModuleReference,
 ): string {
   if (reference.src.startsWith("file:")) {

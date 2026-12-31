@@ -1,9 +1,10 @@
-import { readFile } from "node:fs/promises";
+import { access, constants, readFile, stat } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
 import { resolve } from "node:path";
 import type { WorkflowNode } from "./core-model.js";
 import { transformWorkflow } from "./model-transform.js";
 import type { StructureIssue } from "./structure-validate.js";
-import { generateArtifact } from "./workflow-artifact.js";
+import { generateArtifact, resolveExternalStepModule } from "./workflow-artifact.js";
 import { parseXml } from "./xml-parse.js";
 
 export class WorkflowStructureError extends Error {
@@ -30,7 +31,19 @@ export async function loadWorkflow(sourcePath: string): Promise<WorkflowNode> {
   return transformed.model;
 }
 
-/** Static validation only. Never import steps or write an artifact. */
-export async function validateWorkflow(sourcePath: string): Promise<void> {
-  generateArtifact(await loadWorkflow(sourcePath));
+/** Static by default. Neither mode imports steps or writes an artifact. */
+export async function validateWorkflow(
+  sourcePath: string,
+  { resources = false }: { resources?: boolean } = {},
+): Promise<void> {
+  const { modules } = generateArtifact(await loadWorkflow(sourcePath));
+  if (!resources) return;
+
+  for (const step of modules.modules) {
+    const path = fileURLToPath(resolveExternalStepModule(step));
+    if (!(await stat(path)).isFile()) {
+      throw new Error(`Step resource is not a regular file: ${path}`);
+    }
+    await access(path, constants.R_OK);
+  }
 }

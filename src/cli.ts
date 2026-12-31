@@ -16,7 +16,7 @@ import {
 import { buildWorkflowArtifact } from "./workflow-artifact.js";
 import { loadWorkflow } from "./workflow-source.js";
 
-const usage = `Usage: orcell validate <workflow.xml>
+const usage = `Usage: orcell validate <workflow.xml> [--resources]
        orcell build <workflow.xml>
        orcell exec <workflow.xml> [--include-values] [--input <json-object> | args...]
        orcell status <log-file> [--run-id <id>]`;
@@ -116,8 +116,8 @@ async function main([command, file, ...args]: string[]) {
   if (!file) throw new UsageError();
   switch (command) {
     case "validate":
-      if (args.length) throw new UsageError();
-      await validateWorkflow(file);
+      if (args.length && (args.length !== 1 || args[0] !== "--resources")) throw new UsageError();
+      await validateWorkflow(file, { resources: args.length === 1 });
       return print(`Valid workflow: ${resolve(file)}`);
     case "build":
       if (args.length) throw new UsageError();

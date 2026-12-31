@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  chmod,
   mkdir,
   mkdtemp,
   readdir,
@@ -18,6 +19,7 @@ import {
   XmlParseError,
   buildWorkflow,
   runWorkflow,
+  validateWorkflow,
 } from "orcell";
 
 function createDeferred() {
@@ -799,4 +801,26 @@ test("keeps the package public export boundary", async () => {
   await assert.rejects(() => import("orcell/compiler"));
   await assert.rejects(() => import("orcell/artifact"));
   await assert.rejects(() => import("orcell/dist/workflow-artifact.js"));
+});
+
+test("resource validation uses artifact paths, requires readable files and checks structure first", async () => {
+  await withWorkspace(async ({ sourceDirectory }) => {
+    const step = await writeModule(sourceDirectory, "a #1%.mjs", "invalid JS!");
+    const check = async src => {
+      const file = await writeXml(sourceDirectory, "resources.xml",
+        `<workflow><step src="${src}"/></workflow>`);
+      await validateWorkflow(file);
+      await validateWorkflow(file, { resources: true });
+    };
+    await check(pathToFileURL(step).href);
+    await check(step);
+    await assert.rejects(check("."), /regular file/);
+    if (process.platform !== "win32" && process.getuid() !== 0) {
+      await chmod(step, 0);
+      await assert.rejects(check("./a #1%.mjs"), { code: "EACCES" });
+    }
+    const invalid = await writeXml(sourceDirectory, "invalid.xml",
+      '<workflow><step src="./missing.mjs"/><output>1 +</output></workflow>');
+    await assert.rejects(validateWorkflow(invalid, { resources: true }), /Invalid expression/);
+  });
 });

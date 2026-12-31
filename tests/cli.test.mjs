@@ -246,3 +246,20 @@ test("identical workflow definitions distinguish different loaded Step sources",
   assert.match(second.tasks[0].stepIdentity, /^[a-f0-9]{64}$/);
   assert.notEqual(first.tasks[0].stepIdentity, second.tasks[0].stepIdentity);
 });
+
+test("resource checks are opt-in, skip disabled Steps and never import modules", async t => {
+  const { cwd, run } = await workspace(t, `
+    <comment text="off" disabled="true"><step src="./missing.mjs"/></comment>
+    <scope><comment text="on"><step src="./check #1.mjs"/></comment></scope>`, {
+    "check #1.mjs": 'import { writeFileSync } from "node:fs"; writeFileSync("ran", ""); throw Error("ran");',
+  });
+  const valid = run("validate", file, "--resources");
+  assert.equal(valid.status, 0, valid.stderr);
+  assert.deepEqual((await readdir(cwd)).sort(), [file, "check #1.mjs"].sort());
+  await writeFile(join(cwd, file), '<workflow><step src="missing.mjs"/></workflow>');
+  assert.equal(run("validate", file).status, 0);
+  const missing = run("validate", file, "--resources");
+  assert.equal(missing.status, 1);
+  assert.match(missing.stderr, /ENOENT.*missing.mjs/);
+  assert.equal(run("validate", file, "--resources", "extra").status, 2);
+});
