@@ -45,7 +45,7 @@ function diagnostic(error: unknown) {
 
 // Each link map travels in the same structured clone as its model. Its keys
 // are the actual step objects, even when two XML references share a target.
-type Definition = { workflow: WorkflowNode; links: Map<StepNode, string>; via: string };
+type Definition = { file: string; workflow: WorkflowNode; links: Map<StepNode, string>; via: string };
 
 export async function resolveDependencies({ root }: { root: WorkflowNode }) {
   return walkDefinitions(root, loadWorkflow);
@@ -93,7 +93,7 @@ export async function walkDefinitions(root: WorkflowNode, load: typeof loadWorkf
           const caller = workflow.sourcePath + at(step.location) + " -> ";
           await visit(await load(target), nested, via + caller);
           active.delete(canonical);
-          const file = `child-${definitions.length - 1}.gen.mjs`;
+          const file = definitions.at(-1)!.file;
           dependency = { file, canonical, children: nested };
           completed.set(target, dependency);
         }
@@ -103,7 +103,8 @@ export async function walkDefinitions(root: WorkflowNode, load: typeof loadWorkf
         throw new Error(`${workflow.sourcePath}${at(step.location)} -> ${target}${diagnostic(cause)}`, { cause });
       }
     }
-    definitions.push({ workflow, links, via });
+    const file = workflow === root ? "workflow.gen.mjs" : `child-${definitions.length}.gen.mjs`;
+    definitions.push({ file, workflow, links, via });
   }
   await visit(root, [], "");
   return definitions;
@@ -151,7 +152,7 @@ export function generate({ definitions, contracts }: {
   definitions: Definition[]; contracts: Contracts;
 }): Program {
   const children = new Map<string, GeneratedWorkflow>();
-  for (const [index, { workflow, links, via }] of definitions.entries()) {
+  for (const [index, { file, workflow, links, via }] of definitions.entries()) {
     const child = index < definitions.length - 1;
     try {
       const generated = generateWorkflow(workflow, {
@@ -161,7 +162,7 @@ export function generate({ definitions, contracts }: {
         links, children, child,
       });
       if (!child) return { entry: generated, children, schemas: contracts.schemas };
-      children.set(`child-${index}.gen.mjs`, generated);
+      children.set(file, generated);
     } catch (cause) {
       if (!via) throw cause;
       throw new Error(via + workflow.sourcePath + diagnostic(cause), { cause });

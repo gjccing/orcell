@@ -1,42 +1,57 @@
-// Build-time seed. Internal workflows only reference package-local JS and XML.
-// Reuse the normal parser, structure checks, graph walk and emitter. Do not
-// register XML parents: output lives next to the compiled step modules.
-import { mkdir, writeFile } from "node:fs/promises";
-import { dirname, relative, resolve, sep } from "node:path";
+// Seed the package after tsc. The normal parser, graph walk and emitter need
+// no running Orcell. Package steps live next to the emitted workflows, so
+// neither host resolution hooks nor machine-specific source URLs are needed.
+import { access, mkdir, writeFile } from "node:fs/promises";
+import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { readSource, parse, validateStructure, transform } from "../dist/compiler/steps/source.js";
 import { walkDefinitions } from "../dist/compiler/steps/program.js";
 import { generateWorkflow } from "../dist/compiler/steps/workflow-generator.js";
 
+const local = (parent, file) => relative(parent, file).split(sep).join("/");
+const models = new Map();
+const compiled = new Map();
+
 async function load(sourcePath) {
-  const source = await readSource({ sourcePath });
-  const input = { path: source.path, document: parse(source) };
-  validateStructure(input);
-  return transform(input);
+  if (!models.has(sourcePath)) {
+    const path = local("src", sourcePath);
+    if (path.startsWith("../") || isAbsolute(path)) throw Error(`Non-package workflow: ${path}`);
+    const source = await readSource({ sourcePath });
+    const input = { path: source.path, document: parse(source) };
+    validateStructure(input);
+    models.set(sourcePath, transform(input));
+  }
+  return models.get(sourcePath);
 }
 
-const local = (parent, file) => relative(parent, file).split(sep).join("/");
-const compiled = new Map();
-for (const entry of ["compiler/load", "compiler/emit", "compiler/build", "compiler/validate"]) {
+async function emit(entry) {
   const root = await load(resolve("src", entry + ".xml"));
-  const files = [];
-  for (const { workflow, links } of await walkDefinitions(root, load)) {
+  const files = new Map();
+  for (const { file, workflow, links } of await walkDefinitions(root, load)) {
     const child = workflow !== root;
     const sourcePath = local("src", workflow.sourcePath);
-    const file = sourcePath.replace(/\.xml$/, child ? ".child.mjs" : ".gen.mjs");
-    const parent = dirname(file);
-    const targets = new Map([...links].map(([step, name]) =>
-      [step, local(parent, files.find(f => f.name === name).file)]));
-    if (!compiled.has(file)) {
+    const output = sourcePath.replace(/\.xml$/, child ? ".child.mjs" : ".gen.mjs");
+    const parent = dirname(output);
+    if (!compiled.has(output)) {
       const generated = generateWorkflow({ ...workflow, sourcePath }, {
         runtimeModuleSpecifier: local(parent, "generated-runtime.js"),
         resolveExternalStepModule: step => step.src,
-        links: targets, child,
-        children: new Map(files.map(f => [local(parent, f.file), compiled.get(f.file)])),
+        links: new Map([...links].map(([step, name]) => [step, local(parent, files.get(name))])),
+        child,
+        children: new Map([...files.values()].map(f => [local(parent, f), compiled.get(f)])),
       });
+      for (const { src } of generated.modules.modules) {
+        const step = local("dist", resolve("dist", parent, src));
+        if (!/^\.{1,2}\//.test(src) || step.startsWith("../")) throw Error(`Non-package step: ${src}`);
+        await access(resolve("dist", step));
+      }
       await mkdir(resolve("dist", parent), { recursive: true });
-      await writeFile(resolve("dist", file), generated.entrySource);
-      compiled.set(file, generated);
+      await writeFile(resolve("dist", output), generated.entrySource);
+      compiled.set(output, generated);
     }
-    files.push({ file, name: `child-${files.length}.gen.mjs` });
+    files.set(file, output);
   }
+}
+
+for (const entry of ["compiler/load", "compiler/emit", "compiler/build", "compiler/validate"]) {
+  await emit(entry);
 }
