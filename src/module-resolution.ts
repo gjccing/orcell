@@ -1,5 +1,24 @@
 import { createHash } from "node:crypto";
 import { registerHooks } from "node:module";
+import { pathToFileURL } from "node:url";
+import { getRuntimeContext } from "./runtime/runtime-binding.js";
+
+// The optional parent argument of import.meta.resolve still needs a Node flag.
+// Change only this synchronous lookup and pass through the host's ESM hooks.
+export function resolveFromWorkflow(specifier: string, sourcePath: string): string {
+  const parentURL = pathToFileURL(sourcePath).href;
+  const hook = registerHooks({
+    resolve(request, context, nextResolve) {
+      return nextResolve(request, context.parentURL === import.meta.url
+        ? { ...context, parentURL } : context);
+    },
+  });
+  try {
+    return import.meta.resolve(specifier);
+  } finally {
+    hook.deregister();
+  }
+}
 
 const generatedModuleSources = new Map<string, string>();
 // Keep the source digest for the same lifetime as Node's ESM cache. Never
@@ -13,16 +32,6 @@ export function observeStepSource(url: string): () => string {
 
 const PUBLIC_RUNTIME_URL = new URL("./runtime.js", import.meta.url).href;
 let hooksRegistered = false;
-
-// Only the standalone exec process owns resolution for the whole run.
-// A library host must leave unrelated importers alone.
-export function pinCliRuntime() {
-  return registerHooks({
-    resolve(specifier, context, nextResolve) {
-      return nextResolve(specifier === "orcell/runtime" ? PUBLIC_RUNTIME_URL : specifier, context);
-    },
-  });
-}
 
 export function registerGeneratedModules(
   sourceUrl: string,
@@ -56,18 +65,26 @@ function ensureResolutionHook(): void {
       }
 
       const sourceUrl = generatedModuleSources.get(parentURL);
-      if (sourceUrl === undefined) {
-        return nextResolve(specifier, context);
+      if (sourceUrl !== undefined) {
+        if (specifier === "orcell/runtime") return nextResolve(PUBLIC_RUNTIME_URL, context);
+        return nextResolve(specifier, { ...context, parentURL: sourceUrl });
       }
 
-      if (specifier === "orcell/runtime") {
-        return nextResolve(PUBLIC_RUNTIME_URL, context);
+      // Scope the fallback to this installation’s running tasks, including helpers.
+      if (specifier === "orcell/runtime" && getRuntimeContext()) {
+        let resolved;
+        try {
+          resolved = nextResolve(specifier, context);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ERR_MODULE_NOT_FOUND") throw error;
+          return nextResolve(PUBLIC_RUNTIME_URL, context);
+        }
+        if (resolved.url !== PUBLIC_RUNTIME_URL) {
+          throw new Error(`Conflicting orcell/runtime for ${parentURL}: ${resolved.url} (expected ${PUBLIC_RUNTIME_URL})`);
+        }
+        return resolved;
       }
-
-      return nextResolve(specifier, {
-        ...context,
-        parentURL: sourceUrl,
-      });
+      return nextResolve(specifier, context);
     },
   });
   hooksRegistered = true;

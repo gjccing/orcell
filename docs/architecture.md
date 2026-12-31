@@ -48,7 +48,7 @@ External step functions remain separate from orchestration closures. Each step r
 
 Each build writes an independent artifact directory with one `workflow.gen.mjs` entry. Steps reference external modules through required `src` attributes; the compiler does not generate or copy step files. Executable child index paths still identify nodes regardless of the source filename, and original node IDs remain metadata. External modules follow native ESM import and caching semantics, including shared module state when reused. Workflow identity remains the original XML source path.
 
-Generated-entry expression imports resolve relative to the original XML file URL, not the artifact directory. A shared Node.js `module.registerHooks()` resolve hook remaps registered entry modules. During standalone CLI `exec`, bare `orcell/runtime` imports throughout the Step graph use the executing CLI’s runtime, even across symlinks or other installed versions. Missing exports fail at import. This exception does not cover absolute imports, separate workers or library hosts. External step modules keep their original location, native resolution, and `import.meta.url`.
+The CLI resolves `orcell/runtime` from the original XML location and enters that installation’s compiled CLI in the same process. With no installation it uses its own compiler and runtime. Generated entries reference the compiler’s runtime directly. A Node.js `module.registerHooks()` hook redirects generated expression imports to the XML location. During a running task, a missing bare `orcell/runtime` falls back to its owner, and a conflicting runtime URL fails explicitly. Unrelated library importers retain native resolution. No context is shared across package copies.
 
 ```text
 artifact/

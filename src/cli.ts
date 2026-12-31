@@ -3,7 +3,6 @@ import { syncBuiltinESMExports } from "node:module";
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { assertJsonValue } from "./json-value.js";
-import { pinCliRuntime } from "./module-resolution.js";
 import { replayRunEvents } from "./events.js";
 import {
   buildWorkflow,
@@ -75,7 +74,6 @@ async function exec(path: string, args: string[]): Promise<void> {
   // node:console imports) on stderr for the entire lifetime of user code.
   Object.assign(console, new Console(process.stderr));
   syncBuiltinESMExports();
-  const resolution = pinCliRuntime();
   const handle = startWorkflow(artifact.entryPath, input, {
     captureConsole: true,
     includeValues: values["include-values"],
@@ -105,7 +103,6 @@ async function exec(path: string, args: string[]): Promise<void> {
       process.exitCode = 1;
     }
   } finally {
-    resolution.deregister();
     process.off("SIGINT", cancel);
     process.off("SIGTERM", cancel);
   }
