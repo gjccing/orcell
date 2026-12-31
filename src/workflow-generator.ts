@@ -26,6 +26,7 @@ export type ExternalStepModuleReference = {
 };
 
 export type WorkflowGeneratorOptions = {
+  readonly child?: boolean;
   readonly links?: ReadonlyMap<StepNode, string>;
   readonly runtimeModuleSpecifier: string;
   readonly resolveExternalStepModule: (
@@ -146,7 +147,7 @@ function emitStepDeclarations(
   if (step.source.kind === "workflow") {
     const file = state.options.links?.get(step);
     if (!file) throw new Error(`Unresolved workflow: ${step.source.src}`);
-    state.declarations.push(`import child_${id} from ${JSON.stringify("./" + file)};`);
+    state.declarations.push(`import { runChild as child_${id} } from ${JSON.stringify("./" + file)};`);
   } else {
     state.declarations.push(renderStepModule(state, path));
   }
@@ -213,7 +214,7 @@ function renderStepRegistration(step: StepNode, path: readonly number[]): string
       "      throwIfAborted(signal);",
       "      owner.trace?.input?.(() => input);",
       ...(step.source.kind === "workflow" ? [
-        `      return child_${id}(input, { signal, runtime: runWithoutRuntimeContext });`,
+        `      return child_${id}(input, signal);`,
       ] : [
         `      const stepFunction = await loadStepFunction(module_${id}, owner.trace, ${JSON.stringify(step.source.export ?? "default")});`,
         "      throwIfAborted(signal);",
@@ -325,21 +326,27 @@ function renderEntryModule(
     "",
     state.declarations.join("\n\n"),
     "",
-    "export default async function runWorkflow(",
-    "  supplied = {},",
-    "  { signal, trace, runtime } = {},",
-    ") {",
-    "  if (runtime && runtime !== runWithoutRuntimeContext) {",
-    '    throw new Error("Workflow entry belongs to a different Orcell runtime");',
-    "  }",
-    "  return runWithoutRuntimeContext(async () => {",
-    `    trace?.definition?.(${JSON.stringify(workflow.sourcePath)}, ${JSON.stringify(state.catalog)}, ${JSON.stringify(definitionIdentity)});`,
-    `    const instance = createWorkflowInstance(${JSON.stringify(workflow.sourcePath)}, trace);`,
+    ...(state.options.child ? [
+      "export function runChild(supplied, signal) {",
+      "  return runWithoutRuntimeContext(() => {",
+      `    const instance = createWorkflowInstance(${JSON.stringify(workflow.sourcePath)});`,
+    ] : [
+      "export default async function runWorkflow(",
+      "  supplied = {},",
+      "  { signal, trace, runtime } = {},",
+      ") {",
+      "  if (runtime && runtime !== runWithoutRuntimeContext) {",
+      '    throw new Error("Workflow entry belongs to a different Orcell runtime");',
+      "  }",
+      "  return runWithoutRuntimeContext(async () => {",
+      `    trace?.definition?.(${JSON.stringify(workflow.sourcePath)}, ${JSON.stringify(state.catalog)}, ${JSON.stringify(definitionIdentity)});`,
+      `    const instance = createWorkflowInstance(${JSON.stringify(workflow.sourcePath)}, trace);`,
+    ]),
     "    return instance.lifecycle.run({",
     "      signal,",
     "      async initialize() {",
     "        await bindWorkflowInputs(instance.context, inputs_workflow, supplied);",
-    "        trace?.input?.(() => instance.context.snapshot().input);",
+    state.options.child ? "" : "        trace?.input?.(() => instance.context.snapshot().input);",
     registrations,
     "      },",
     "      resolveOutput() {",

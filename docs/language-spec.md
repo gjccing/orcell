@@ -102,9 +102,9 @@ The supported reference namespaces are `input.name` and `nodes.id` (including su
 
 ### Input timing
 
-- Workflow input is resolved in its own root container at entry, using the external caller's arguments.
+- Workflow input is resolved in its own container at entry, using the caller's arguments.
 - Scope input is evaluated in the parent container immediately before each invocation; its resolved arguments are transferred to a new child context.
-- Step input is evaluated in the current container immediately before each execution and passed as an ordinary input object to its function.
+- Step input is evaluated in the current container immediately before each execution and passed as an ordinary input object to its function or referenced workflow.
 - Input declarations are processed in declaration order. Workflow inputs are written into the workflow context as each one completes, so a later workflow input expression may read an earlier bound input. A later input is not available until it has been bound.
 - Scope and step input expressions are evaluated in declaration order against the source container context. Newly prepared values are not written back to that source context and are not an implicit data source for sibling input expressions.
 - An explicitly supplied invocation argument takes precedence over the corresponding declared expression. When an own property is supplied for that name, the declared expression is not evaluated. A supplied `undefined` own property still counts as provided data. Presence is not determined by truthiness, and prototype-inherited properties are not treated as supplied arguments.
@@ -128,9 +128,11 @@ Container output expressions are evaluated in the container's own data environme
 
 The output phase is independent of where the output elements appear in the XML.
 
-## Step function
+## Step sources
 
-Each step is an ordinary JavaScript function receiving one named input object and returning a value or a promise. The runtime awaits its result. A step does not create a container or a new container context.
+A module step calls an ordinary JavaScript function with one named input object and awaits its result in the owning container.
+
+A workflow step is a task of its owner. Each invocation passes the prepared step inputs as supplied arguments to a fresh workflow instance. Its defaults bind in the child context, which cannot implicitly access caller inputs, node results or runtime bindings. The child output is the task result. Only default execution publishes a named result in the parent. Explicit calls return results through `wait(taskId)` and may run concurrently.
 
 A step requires a non-blank `src`. An explicit relative path (`./` or `../`), absolute path or file URL ending in `.xml` references a workflow. File URLs use the decoded pathname. A workflow reference forbids `export`. Bare specifiers, including names ending in `.xml`, retain module resolution.
 

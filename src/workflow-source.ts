@@ -95,6 +95,7 @@ export async function compileProgram(root: WorkflowNode, resources = false) {
       runtimeModuleSpecifier: new URL("./generated-runtime.js", import.meta.url).href,
       resolveExternalStepModule,
       links,
+      child: workflow !== root,
     });
     if (resources) await checkResources(generated);
     return generated;

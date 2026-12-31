@@ -114,3 +114,72 @@ test("moved artifacts reuse compiled children and preserve each XML module paren
   const pair = ["child", "expr"];
   assert.deepEqual(await runWorkflow(entry), ["root", pair, pair, pair]);
 });
+
+test("three levels bind defaults locally and isolate overrides, same IDs and structured data", async t => {
+  const { build } = await project(t, `<workflow>
+    <input name="job"/><input name="secret">42</input>
+    <step id="x" src="./sub/child.xml"><input name="job">input.job</input></step>
+    <output>[nodes.x, input.job]</output>
+  </workflow>`, {
+    "sub/child.xml": `<workflow>
+      <input name="job">await import("./must-not-run.mjs")</input>
+      <input name="tag">input.job.tag + 1</input>
+      <step id="x" src="../leaf.xml">
+        <input name="data">input.job</input>
+        <input name="tag">input.tag</input>
+      </step>
+      <output>[nodes.x, input.job, Object.hasOwn(input, "secret")]</output>
+    </workflow>`,
+    "leaf.xml": `<workflow>
+      <input name="data"/><input name="tag"/>
+      <step id="x" src="./mutate.mjs"><input name="data">input.data</input></step>
+      <output>[nodes.x, input.tag, input.data]</output>
+    </workflow>`,
+    "mutate.mjs": "export default ({ data }) => { data.tag++; return data; }",
+  });
+  const { entryPath } = await build();
+  const job = { tag: 7 };
+  const result = await runWorkflow(entryPath, { job });
+  assert.deepEqual(result, [[[{ tag: 8 }, 8, job], job, false], job]);
+  result[0][1].tag = -1;
+  assert.equal(result[1].tag, 7);
+  assert.equal(job.tag, 7);
+});
+
+test("parallel calls and repeated runs keep explicit results separate from default results", async t => {
+  const { build } = await project(t, `<workflow>
+    <input name="n"/>
+    <step id="x" src="./child.xml"><input name="n">input.n</input></step>
+    <step id="calls" src="./driver.mjs"/>
+    <output>[nodes.x, nodes.calls]</output>
+  </workflow>`, {
+    "child.xml": `<workflow><input name="n">99</input><step id="x" src="./echo.mjs">
+      <input name="n">input.n</input></step><output>nodes.x</output></workflow>`,
+    "echo.mjs": "export default async data => { await new Promise(setImmediate); return data; }",
+    "driver.mjs": `
+      import { invoke, wait, releaseTask } from "orcell/runtime";
+      export default async () => Promise.all([0, undefined, 2].map(async n => {
+        const id = invoke("x", { n });
+        (await wait(id)).n = -1;
+        const value = await wait(id);
+        releaseTask(id);
+        return value;
+      }));`,
+  });
+  const { entryPath } = await build();
+  await Promise.all([4, 5, 6].map(async n => {
+    assert.deepEqual(await runWorkflow(entryPath, { n }), [{ n }, [{ n: 0 }, { n: undefined }, { n: 2 }]]);
+  }));
+});
+
+test("child input binding rejects unknown and missing names and cannot use the parent runtime", async t => {
+  const { build, dir } = await project(t, '<workflow><step src="./child.xml"><input name="n">1</input></step></workflow>');
+  for (const [body, reason] of [
+    ["", /Unknown|Unexpected|not declared/],
+    ['<input name="n"/><input name="missing"/>', /Missing required input/],
+    ['<input name="n"/><output>(await import("orcell/runtime")).getSignal()</output>', /Runtime context is not available/],
+  ]) {
+    await writeFile(join(dir, "child.xml"), `<workflow>${body}</workflow>`);
+    await assert.rejects(runWorkflow((await build()).entryPath), reason);
+  }
+});
