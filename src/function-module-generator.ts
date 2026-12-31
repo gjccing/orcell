@@ -1,7 +1,5 @@
 import type {
   ExecutableNode,
-  ScopeNode,
-  StepNode,
   WorkflowNode,
 } from "./core-model.js";
 
@@ -43,35 +41,17 @@ function collectModules(
   for (const [index, child] of children.entries()) {
     const childIdentity = [...identityPath, index];
     if (child.kind === "scope") {
-      collectScopeModules(child, childIdentity, sourcePath, modules);
+      collectModules(child.children, childIdentity, sourcePath, modules);
       continue;
     }
 
-    modules.push(createStepModule(child, childIdentity, sourcePath));
+    if (child.source.kind === "external") {
+      modules.push({
+        ...child.source,
+        path: childIdentity,
+        sourcePath,
+        ...(child.id !== undefined && { id: child.id }),
+      });
+    }
   }
-}
-
-function collectScopeModules(
-  scope: ScopeNode,
-  identityPath: readonly number[],
-  sourcePath: string,
-  modules: FunctionModule[],
-): void {
-  collectModules(scope.children, identityPath, sourcePath, modules);
-}
-
-function createStepModule(
-  step: StepNode,
-  path: FunctionModulePath,
-  sourcePath: string,
-): FunctionModule {
-  const external: ExternalFunctionModule = {
-    ...step.source,
-    path,
-    sourcePath,
-  };
-  if (step.id !== undefined) {
-    return { ...external, id: step.id };
-  }
-  return external;
 }

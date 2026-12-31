@@ -18,7 +18,7 @@ The language has five core execution elements and two metadata elements.
 | `description` | logical child of workflow or scope | none | text, CDATA, XML comments |
 | `comment` | any element content except the document root | text (required), type (optional), disabled (optional) | transparent wrapper around parent content; `disabled="true"` omits inner content from execution |
 
-Nested workflows, child steps or scopes inside a step, and other core elements or attributes are not supported. An externally invoked workflow is a separate root execution, not an XML child workflow.
+Nested workflows, child steps or scopes inside a step, and other core elements or attributes are not supported. A step may reference a separate workflow document. Calling the library from JavaScript still starts an independent root run.
 
 User IDs are unique among the direct executable children of their container. Anonymous nodes still execute and receive stable internal identities, but cannot be targeted by user-defined IDs. Input names must be unique within their owner. Output names follow the rules below.
 
@@ -132,7 +132,9 @@ The output phase is independent of where the output elements appear in the XML.
 
 Each step is an ordinary JavaScript function receiving one named input object and returning a value or a promise. The runtime awaits its result. A step does not create a container or a new container context.
 
-A step requires a non-blank `src` referencing an external module. Optional `export` selects one literal own name from the native module namespace and defaults to `default`. No property traversal, expression evaluation, class instantiation, argument adaptation or extra CommonJS export inference occurs. Missing or non-callable targets fail at execution.
+A step requires a non-blank `src`. An explicit relative path (`./` or `../`), absolute path or file URL ending in `.xml` references a workflow. File URLs use the decoded pathname. A workflow reference forbids `export`. Bare specifiers, including names ending in `.xml`, retain module resolution.
+
+For a module step, optional `export` selects one literal own name from the native module namespace and defaults to `default`. No property traversal, expression evaluation, class instantiation, argument adaptation or extra CommonJS export inference occurs. Missing or non-callable targets fail at execution.
 
 Its logical children may contain `input` elements, XML comments and formatting whitespace only. Direct text other than whitespace and direct CDATA are invalid, including inside enabled `comment` wrappers. Disabled comments retain their full XML content without validation or execution.
 

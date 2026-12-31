@@ -1,3 +1,4 @@
+import { isWorkflowReference } from "./core-model.js";
 import type {
   ExecutableNode,
   InputDefinition,
@@ -183,11 +184,13 @@ function transformOutput(element: XmlElement): OutputDefinition {
 }
 
 function transformStepSource(element: XmlElement): StepSource {
+  const src = getAttribute(element, "src")!;
+  if (isWorkflowReference(src)) return { kind: "workflow", src };
   const name = getAttribute(element, "export");
   return {
     kind: "external",
     ...(name !== undefined && { export: name }),
-    src: getAttribute(element, "src")!, // Required by structural validation.
+    src,
   };
 }
 

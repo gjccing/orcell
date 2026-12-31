@@ -1,3 +1,4 @@
+import { isWorkflowReference } from "./core-model.js";
 import {
   COMMENT_ELEMENT,
   DESCRIPTION_ELEMENT,
@@ -26,6 +27,7 @@ export type StructureIssueCode =
   | "multiple-unnamed-outputs"
   | "mixed-outputs"
   | "duplicate-output-name"
+  | "workflow-export"
   | "missing-step-source"
   | "empty-attribute-value"
   | "missing-comment-text"
@@ -277,7 +279,16 @@ function validateStep(element: XmlElement, issues: StructureIssue[]): void {
     validateInput(child, seenInputNames, issues);
   }
 
-  if (getAttribute(element, "src") === undefined) {
+  const src = getAttribute(element, "src");
+  if (src !== undefined && isWorkflowReference(src) && getAttribute(element, "export") !== undefined) {
+    issues.push({
+      code: "workflow-export",
+      message: "Workflow references do not accept export",
+      location: element.location,
+      element: "step",
+    });
+  }
+  if (src === undefined) {
     issues.push({
       code: "missing-step-source",
       message: "step requires a src attribute",

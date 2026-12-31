@@ -1,3 +1,4 @@
+import { isAbsolute } from "node:path";
 import type { SourceLocation, XmlChild } from "./xml-parse.js";
 
 export type InputDefinition = {
@@ -14,7 +15,24 @@ export type OutputDefinition = {
   location?: SourceLocation;
 };
 
+export function isWorkflowReference(src: string): boolean {
+  if (/^file:/i.test(src)) {
+    const url = URL.parse(src);
+    if (!url) return false;
+    try {
+      return decodeURIComponent(url.pathname).endsWith(".xml");
+    } catch {
+      return url.pathname.endsWith(".xml");
+    }
+  }
+  return src.endsWith(".xml") && (isAbsolute(src) || /^\.{1,2}[\\/]/.test(src));
+}
+
 export type StepSource = {
+  kind: "workflow";
+  src: string;
+  export?: never;
+} | {
   kind: "external";
   src: string;
   export?: string;
