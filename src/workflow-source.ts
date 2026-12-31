@@ -73,17 +73,20 @@ export async function compileProgram(root: WorkflowNode, resources = false) {
       try {
         target = /^file:/i.test(target) ? fileURLToPath(new URL(target))
           : resolve(dirname(workflow.sourcePath), target);
-        const path = await realpath(target);
-        if (active.has(path)) {
-          throw new Error(`Circular workflow reference: ${[...active, path].join(" -> ")}`);
+        target = await realpath(target);
+        if (active.has(target)) {
+          throw new Error(`Circular workflow reference: ${[...active, target].join(" -> ")}`);
         }
-        let file = completed.get(path);
+        let file = completed.get(target);
         if (!file) {
-          active.add(path);
-          const child = await compile(await loadWorkflow(path));
-          active.delete(path);
+          if (!(await stat(target)).isFile()) {
+            throw new Error("Workflow source is not a regular file");
+          }
+          active.add(target);
+          const child = await compile(await loadWorkflow(target));
+          active.delete(target);
           file = `child-${children.size}.gen.mjs`;
-          completed.set(path, file);
+          completed.set(target, file);
           children.set(file, child);
         }
         links.set(step, file);

@@ -12,7 +12,7 @@ The language has five core execution elements and two metadata elements.
 | --- | --- | --- | --- |
 | `workflow` | document root only | none | input, scope, step, output, description |
 | `scope` | workflow, scope | id (optional) | input, scope, step, output, description |
-| `step` | workflow, scope | id (optional), src (required), export (optional) | input |
+| `step` | workflow, scope | id (optional), src (required), export (modules only, optional) | input |
 | `input` | workflow, scope, step | name (required) | optional JavaScript expression |
 | `output` | workflow, scope | name (optional) | JavaScript expression |
 | `description` | logical child of workflow or scope | none | text, CDATA, XML comments |
@@ -161,7 +161,7 @@ A step may explicitly import the Orcell Runtime API to perform controlled schedu
 
 Workflow and scope are the only container boundaries. Direct executable children run sequentially by default. The runtime registers direct child definitions before running their default schedule. It may alter the pending schedule through the Runtime API and invoke registered children explicitly. Explicit invocations have separate task identity and result; they do not overwrite the default result referenced by `nodes.id`.
 
-A scope invocation creates a fresh instance and isolated context. A step invocation creates a task/execution record, not a new container context. Every task is managed even if the launching step does not wait for it. Failure is fail-fast; cancellation and resources are managed by the runtime. See the architecture for these semantics.
+Each scope or referenced workflow invocation creates a fresh instance and isolated context. Each step invocation creates a task in the calling container. Every task is managed even if the launching step does not wait for it. Failure is fail-fast; cancellation and resources are managed by the runtime. See the architecture for these semantics.
 
 ## Complete example (calculate.xml)
 

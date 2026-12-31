@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { test } from "node:test";
-import { transformWorkflow } from "../dist/model-transform.js";
-import { parseXml } from "../dist/xml-parse.js";
-import { generateFunctionModules } from "../dist/function-module-generator.js";
-
 import { mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { transformWorkflow } from "../dist/model-transform.js";
+import { parseXml } from "../dist/xml-parse.js";
+import { generateFunctionModules } from "../dist/function-module-generator.js";
 import { replayRunEvents } from "orcell/events";
 import { buildWorkflow, CancellationError, runWorkflow, startWorkflow, validateWorkflow } from "orcell";
 
@@ -70,6 +70,9 @@ test("both validate and build diagnose nested read, parse, structure and express
       });
     }
   }
+  await rm(child);
+  await mkdir(child);
+  await assert.rejects(build(), /child.xml.*not a regular file/);
   assert.deepEqual((await readdir(dir)).sort(), ["root.xml", "sub"]);
 });
 
@@ -349,4 +352,165 @@ test("one definition, ordered sink and replay preserve call sites, instances and
   assert.equal(after.definitionIdentity, snapshot.definitionIdentity);
   const leafId = list => list.find(n => n.src === "../leaf.xml").childDefinitionIdentity;
   assert.notEqual(leafId(after.nodes), leafId(nodes));
+});
+
+test("CLI validation, exec, build and direct Node execution keep the child's host loader and one log", async t => {
+  const { dir, source } = await project(t, `<workflow>
+    <input name="order"/>
+    <step id="process" src="./sub/child.xml"><input name="order">input.order</input></step>
+    <output>nodes.process</output>
+  </workflow>`, {
+    "sub/child.xml": `<workflow>
+      <input name="order"/>
+      <step id="validate" src="pkg.xml"><input name="order">input.order</input></step>
+      <output>nodes.validate</output>
+    </workflow>`,
+    "sub/check.mjs": 'export default ({order}) => order + "!"',
+    "loader.mjs": `
+      import { registerHooks } from "node:module";
+      registerHooks({ resolve(specifier, context, next) {
+        if (specifier !== "pkg.xml") return next(specifier, context);
+        if (!context.parentURL.endsWith("/sub/child.xml")) throw Error("wrong XML parent");
+        return next("./check.mjs", context);
+      }});`,
+  });
+  const cli = fileURLToPath(new URL("../bin/orcell.mjs", import.meta.url));
+  function node(...args) {
+    const result = spawnSync(process.execPath, ["--import=./loader.mjs", ...args], {
+      cwd: dir, encoding: "utf8", timeout: 15000,
+    });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  }
+  node(cli, "validate", source, "--resources");
+  assert.equal(JSON.parse(node(cli, "exec", source, "one")), "one!");
+  const entry = node(cli, "build", source);
+  await rm(source);
+  await rm(join(dir, "sub/child.xml"));
+  assert.equal(JSON.parse(node(entry, "--input", '{"order":"two"}')), "two!");
+  assert.equal(JSON.parse(node(entry, "three")), "three!");
+  const logs = (await readdir(join(dir, ".workflow"))).filter(f => f.endsWith(".jsonl"));
+  assert.equal(logs.length, 3);
+  for (const log of logs) {
+    const snapshot = await replayRunEvents(join(dir, ".workflow", log));
+    assert.equal(snapshot.status, "completed");
+    assert.equal(snapshot.totals.containers.completed, 2);
+  }
+});
+
+test("a child cannot wait, cancel or release a task from its caller", async t => {
+  const { build } = await project(t, `<workflow>
+    <step id="driver" src="./driver.mjs"/>
+    <step id="child" src="./child.xml"><input name="other"/></step>
+    <step id="other" src="./other.mjs"/>
+    <output>nodes.driver</output>
+  </workflow>`, {
+    "driver.mjs": `
+      import { invoke, unschedule, wait, releaseTask } from "orcell/runtime";
+      export default async () => {
+        unschedule("child");
+        unschedule("other");
+        const other = invoke("other");
+        await wait(other);
+        await wait(invoke("child", { other }));
+        const value = await wait(other);
+        releaseTask(other);
+        return value;
+      };`,
+    "other.mjs": "export default () => 123",
+    "child.xml": '<workflow><input name="other"/><step src="./check.mjs"><input name="id">input.other</input></step></workflow>',
+    "check.mjs": `
+      import assert from "node:assert/strict";
+      import { wait, cancel, releaseTask } from "orcell/runtime";
+      export default async ({ id }) => {
+        await assert.rejects(wait(id), /Unknown task id/);
+        await assert.rejects(cancel(id), /Unknown task id/);
+        assert.throws(() => releaseTask(id), /Unknown task id/);
+      };`,
+  });
+  assert.equal(await runWorkflow((await build()).entryPath), 123);
+});
+
+test("JavaScript runWorkflow inside an XML child keeps its own independent run", async t => {
+  const { dir, build } = await project(t, `<workflow>
+    <step id="call" src="./child.xml"/><output>nodes.call</output>
+  </workflow>`, {
+    "child.xml": '<workflow><step id="js" src="./js.mjs"/><output>nodes.js</output></workflow>',
+    "other.xml": "<workflow><output>7</output></workflow>",
+  });
+  const other = await buildWorkflow(join(dir, "other.xml"), dir);
+  await writeFile(join(dir, "js.mjs"), `
+    import { runWorkflow } from ${JSON.stringify(import.meta.resolve("orcell"))};
+    export default async () => {
+      const events = [];
+      const value = await runWorkflow(${JSON.stringify(other.entryPath)}, {}, { onEvent: e => events.push(e) });
+      return [value, events[0].runId, events.at(-1).type];
+    };`);
+  const handle = startWorkflow((await build()).entryPath, {}, { logPath: false });
+  const [value, id, terminal] = await handle.result;
+  assert.equal(value, 7);
+  assert.notEqual(handle.runId, id);
+  assert.equal(terminal, "workflow.completed");
+  assert.equal(handle.getRunSnapshot().totals.containers.completed, 2);
+});
+
+test("repeated child calls drain resources under sink pressure with bounded history", async t => {
+  const { build } = await project(t, `<workflow>
+    <step src="./driver.mjs"/>
+    <step id="child" src="./child.xml"><input name="n"/></step>
+  </workflow>`, {
+    "driver.mjs": `
+      import { invoke, releaseTask, unschedule, wait } from "orcell/runtime";
+      export default async () => {
+        unschedule("child");
+        for (let n = 0; n < 500; n++) {
+          const id = invoke("child", { n });
+          if (await wait(id) !== n) throw Error("mixed child results");
+          releaseTask(id);
+        }
+      };`,
+    "child.xml": `<workflow><input name="n"/><step src="./resource.mjs"/><output>input.n</output></workflow>`,
+    "resource.mjs": `
+      import { bindCallback, getSignal, retain } from "orcell/runtime";
+      export default () => {
+        const signal = getSignal();
+        const release = retain(() => {
+          if (getSignal() !== signal) throw Error("wrong cleanup owner");
+        });
+        setImmediate(bindCallback(release));
+      };`,
+  });
+  let written = 0, releases = 0, lag = 0;
+  const handle = startWorkflow((await build()).entryPath, {}, {
+    logPath: false, historyLimit: 2,
+    eventSink: { async write() { await new Promise(setImmediate); written++; } },
+    onEvent(e) {
+      lag = Math.max(lag, e.sequence - written);
+      if (e.type === "resource.released") releases++;
+    },
+  });
+  await handle.result;
+  const snapshot = handle.getRunSnapshot();
+  assert.equal(snapshot.sequence, written);
+  assert.ok(lag < 128, `sink lag: ${lag}`);
+  assert.equal(releases, 500);
+  assert.equal(snapshot.totals.containers.completed, 501);
+  assert.equal(snapshot.totals.tasks.completed, 1001);
+  assert.equal(snapshot.tasks.length, 2);
+  assert.equal(snapshot.containers.length, 2);
+});
+
+test("a child cleanup error during parent cancellation remains a failure", async t => {
+  const { build } = await project(t, parent, {
+    "sub/child.xml": '<workflow><step src="./job.mjs"/></workflow>',
+    "sub/job.mjs": `
+      import { retain } from "orcell/runtime";
+      export default () => { retain(() => { throw Error("cleanup on abort"); }); };`,
+  });
+  const handle = startWorkflow((await build()).entryPath, {}, {
+    logPath: false,
+    onEvent(e) { if (e.type === "resource.retained") handle.abort("stop"); },
+  });
+  await assert.rejects(handle.result, /cleanup on abort/);
+  assert.equal(handle.getRunSnapshot().status, "failed");
 });
