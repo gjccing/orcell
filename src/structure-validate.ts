@@ -64,8 +64,8 @@ const ALLOWED_ATTRIBUTES: Record<string, ReadonlySet<string>> = {
   workflow: new Set(),
   scope: new Set(["id"]),
   step: new Set(["id", "src", "export"]),
-  input: new Set(["name"]),
-  output: new Set(["name"]),
+  input: new Set(["name", "schema"]),
+  output: new Set(["name", "schema"]),
   description: new Set(),
   comment: new Set(["text", "type", "disabled"]),
 };
@@ -304,6 +304,7 @@ function validateInput(
   issues: StructureIssue[],
 ): void {
   validateKnownAttributes(element, issues);
+  validateNonBlankAttribute(element, "schema", issues);
   validateExpressionContainer(element, issues);
 
   const name = getAttribute(element, "name");
@@ -338,6 +339,7 @@ function validateOutputElement(
 ): void {
   validateKnownAttributes(element, issues);
   validateNonBlankAttribute(element, "name", issues);
+  validateNonBlankAttribute(element, "schema", issues);
   validateExpressionContainer(element, issues);
 
   if (!hasSourceContent(element)) {

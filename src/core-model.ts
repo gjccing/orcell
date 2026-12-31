@@ -3,6 +3,7 @@ import type { SourceLocation, XmlChild } from "./xml-parse.js";
 
 export type InputDefinition = {
   name: string;
+  schema?: string;
   expression?: string;
   metadata?: MetadataNode[];
   location?: SourceLocation;
@@ -10,6 +11,7 @@ export type InputDefinition = {
 
 export type OutputDefinition = {
   name?: string;
+  schema?: string;
   expression: string;
   metadata?: MetadataNode[];
   location?: SourceLocation;

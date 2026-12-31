@@ -346,3 +346,21 @@ test("does not modify the original XmlDocument", () => {
   assert.equal(result.ok, true);
   assert.deepEqual(document, before);
 });
+
+test("preserves optional contracts in the existing input and output positions", () => {
+  const model = assertTransformed(`<workflow>
+    <input name="a" schema="./a.json"/>
+    <scope><input name="b" schema="./b.json">input.a</input>
+      <step src="host"><input name="c" schema="./c.json">input.b</input></step>
+      <output name="d" schema="./d.json">1</output></scope>
+    <output schema="./e.json">2</output>
+  </workflow>`);
+  const [scope] = model.children;
+  assert.deepEqual([model.inputs[0], scope.inputs[0], scope.children[0].inputs[0],
+    scope.outputs[0], model.outputs[0]].map(binding => binding.schema),
+    ["./a.json", "./b.json", "./c.json", "./d.json", "./e.json"]);
+  for (const content of ['<output schema=" ">1</output>', '<input name="a" schema=""/>',
+    '<step src="host"><output schema="./x">1</output></step>', '<scope schema="./x"/>']) {
+    assert.equal(transform(`<workflow>${content}</workflow>`).ok, false);
+  }
+});

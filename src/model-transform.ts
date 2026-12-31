@@ -163,6 +163,8 @@ function transformInput(element: XmlElement): InputDefinition {
     input.expression = expression;
   }
 
+  const schema = getAttribute(element, "schema");
+  if (schema !== undefined) input.schema = schema;
   assignLocation(input, element.location);
   assignMetadata(input, element);
   return input;
@@ -178,6 +180,8 @@ function transformOutput(element: XmlElement): OutputDefinition {
     output.name = name;
   }
 
+  const schema = getAttribute(element, "schema");
+  if (schema !== undefined) output.schema = schema;
   assignLocation(output, element.location);
   assignMetadata(output, element);
   return output;

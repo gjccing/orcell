@@ -13,8 +13,8 @@ The language has five core execution elements and two metadata elements.
 | `workflow` | document root only | none | input, scope, step, output, description |
 | `scope` | workflow, scope | id (optional) | input, scope, step, output, description |
 | `step` | workflow, scope | id (optional), src (required), export (modules only, optional) | input |
-| `input` | workflow, scope, step | name (required) | optional JavaScript expression |
-| `output` | workflow, scope | name (optional) | JavaScript expression |
+| `input` | workflow, scope, step | name (required), schema (optional) | optional JavaScript expression |
+| `output` | workflow, scope | name (optional), schema (optional) | JavaScript expression |
 | `description` | logical child of workflow or scope | none | text, CDATA, XML comments |
 | `comment` | any element content except the document root | text (required), type (optional), disabled (optional) | transparent wrapper around parent content; `disabled="true"` omits inner content from execution |
 
@@ -22,7 +22,7 @@ Nested workflows, child steps or scopes inside a step, and other core elements o
 
 User IDs are unique among the direct executable children of their container. Anonymous nodes still execute and receive stable internal identities, but cannot be targeted by user-defined IDs. Input names must be unique within their owner. Output names follow the rules below.
 
-If `id`, `name`, `export`, or `src` is present, its value must not be empty or whitespace-only. A missing `id` remains valid. A missing output `name` still declares an anonymous output. An output with an explicit empty or whitespace-only `name` is not anonymous. No other character restrictions are defined for these attributes in this phase.
+If `id`, `name`, `export`, `schema`, or `src` is present, its value must not be empty or whitespace-only. A missing `id` remains valid. A missing output `name` still declares an anonymous output. An output with an explicit empty or whitespace-only `name` is not anonymous. No other character restrictions are defined for these attributes in this phase.
 
 Core workflow XML does not support `DOCTYPE`. Processing instructions are not supported, except for the XML declaration and processing instructions inside Disabled Content. XML comments are legal. XML comments are not expression source.
 
@@ -84,6 +84,25 @@ A `comment` may wrap part of an input/output expression. After expansion, the so
 The restored expression is `input.price * 0.9`. XML comments keep their existing ignore semantics. Tag-like text inside CDATA remains ordinary text.
 
 Existing structural rules still apply after expansion, including duplicate IDs and names, illegal parent/child relationships, nested workflows, forbidden step text or CDATA, missing `src`, unknown elements or attributes, `DOCTYPE` and processing instructions. `comment` cannot be used to bypass those rules, except that Disabled Content is omitted before those checks. Original source locations are preserved.
+
+## Data contracts
+
+An input or output may declare `schema="./request.schema.json"`. Each declaration
+validates its own value against a local JSON Schema Draft 2020-12 document.
+Explicit relative paths resolve against the logical absolute XML source path,
+including when it is a symlink. Absolute paths and local file URLs are supported.
+Validation and build check active schemas and their same-document references.
+Artifacts carry their prepared contracts. Cross-document references are unsupported.
+
+A supplied input overrides its expression. Otherwise the expression runs first.
+Validation precedes binding a workflow input, entering a scope or calling a step.
+Each output is checked after evaluation and before its container publishes a result.
+Required and unknown input checks precede expression evaluation. Schema failures
+use the ordinary failure and cleanup path.
+
+Contracted values must be JSON data. Validation preserves the value, its types
+and its properties. Defaults and formats are annotations. Inputs and outputs
+without contracts keep their structured-clone data semantics.
 
 ## Input and output expressions
 
