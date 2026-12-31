@@ -47,6 +47,7 @@ type EventData =
   | (TaskIdentity & { type: "context.node.committed"; nodeId: string })
   | (ContainerInfo & { type: "container.returned" })
   | { type: "workflow.started" }
+  | { type: "container.input"; instanceId: string; input: unknown }
   | { type: "workflow.input"; input: unknown }
   | { type: `workflow.${Terminal}`; durationMs: number }
   | { type: "task.input"; taskId: string; input: unknown }
@@ -177,9 +178,13 @@ export function createTrace(entryPath: string, options: ObservationOptions, moni
   }
 
   function deliver(event: WorkflowEvent) {
+    // Project the same child input (including omission metadata) that replay reads.
+    // Listeners and sinks still receive their structured-clone snapshots.
+    const childInputLine = event.type === "container.input" && stream?.writable && monitor
+      ? serialize(event) : undefined;
     if (monitor) {
       try {
-        monitor.projector.apply(event);
+        monitor.projector.apply(childInputLine === undefined ? event : JSON.parse(childInputLine));
       } catch (error) {
         report(error);
       }
@@ -193,7 +198,7 @@ export function createTrace(entryPath: string, options: ObservationOptions, moni
     }
     if (stream?.writable) {
       try {
-        if (!stream.write(serialize(event) + "\n")) draining = true;
+        if (!stream.write((childInputLine ?? serialize(event)) + "\n")) draining = true;
       } catch (error) {
         report(error);
       }
@@ -306,9 +311,11 @@ export function createTrace(entryPath: string, options: ObservationOptions, moni
     attach(lifecycle: ContainerLifecycle) {
       root = lifecycle;
     },
-    input: includeValues ? (read: () => unknown) => {
+    input: includeValues ? (read: () => unknown, instanceId?: string) => {
       const taskId = getRuntimeContext()?.taskId;
-      const fields = taskId === undefined
+      const fields = instanceId !== undefined
+        ? { type: "container.input" as const, instanceId }
+        : taskId === undefined
         ? { type: "workflow.input" as const }
         : { type: "task.input" as const, taskId };
       try {

@@ -568,3 +568,77 @@ test("cached descendants cannot re-enter the physical XML of a new ancestor", as
     await assert.rejects(run(), /Circular workflow reference: .*shared.xml -> .*next.xml -> .*cached.xml -> .*shared.xml/);
   }
 });
+
+test("effective input belongs to each nested invocation after defaults and overrides bind", async t => {
+  const { dir, build } = await project(t, `<workflow>
+    <input name="root">"root"</input>
+    <step id="driver" src="./driver.mjs"/>
+    <step id="call" src="./child.xml"><input name="label">"default call"</input></step>
+    <output>nodes.driver</output></workflow>`, {
+    "driver.mjs": `
+      import { invoke, wait } from "orcell/runtime";
+      export default () => Promise.all(["one", "two"].map(label => wait(invoke("call", { label }))));`,
+    "child.xml": `<workflow><input name="label"/><input name="options">({ tag: input.label })</input>
+      <step id="leaf" src="./leaf.xml"><input name="options">input.options</input></step>
+      <output>nodes.leaf</output></workflow>`,
+    "leaf.xml": `<workflow><input name="options">({ tag: "unused" })</input><input name="count">2</input>
+      <output>input.options.tag</output></workflow>`,
+  });
+  const { entryPath } = await build();
+  for (const includeValues of [true, false]) {
+    const handle = startWorkflow(entryPath, {}, {
+      includeValues, historyLimit: Infinity, logDirectory: dir,
+      onEvent(e) { if (e.type === "container.input") e.input.options.tag = "observer mutation"; },
+    });
+    assert.deepEqual(await handle.result, ["one", "two"]);
+    const live = handle.getRunSnapshot();
+    assert.deepEqual(await replayRunEvents(handle.logPath), live);
+    const events = live.history.filter(e => e.type === "container.input");
+    const children = live.containers.filter(c => c.parentInstanceId);
+    assert.equal(children.length, 6);
+    assert.equal(events.length, includeValues ? 6 : 0);
+    if (!includeValues) {
+      assert.ok(children.every(c => !Object.hasOwn(c, "input")));
+      continue;
+    }
+    assert.deepEqual(live.history.filter(e => e.type === "workflow.input").map(e => e.input), [{ root: "root" }]);
+    for (const child of children) {
+      const task = live.tasks.find(task => task.taskId === child.taskId);
+      const event = events.find(e => e.instanceId === child.instanceId);
+      assert.deepEqual(event.input, child.input);
+      if (task.nodeId === "call") {
+        assert.deepEqual(child.input, { label: task.input.label, options: { tag: task.input.label } });
+        assert.deepEqual(Object.keys(task.input), ["label"]);
+      } else {
+        const caller = children.find(c => c.instanceId === child.parentInstanceId);
+        assert.deepEqual(task.input, { options: caller.input.options });
+        assert.deepEqual(child.input, { ...task.input, count: 2 });
+      }
+    }
+    // Earlier v2 artifacts emitted the same stream without effective input events.
+    const legacy = live.history.filter(e => e.type !== "container.input").map((e, i) => ({ ...e, sequence: i + 1 }));
+    const path = join(dir, "legacy.jsonl");
+    await writeFile(path, legacy.map(e => JSON.stringify(e)).join("\n") + "\n");
+    const replay = await replayRunEvents(path);
+    assert.equal(replay.status, "completed");
+    assert.ok(replay.containers.every(c => !Object.hasOwn(c, "input")));
+  }
+});
+
+test("non-JSON child defaults retain live event types and replay the container omission", async t => {
+  const { dir, build } = await project(t, '<workflow><step id="child" src="./child.xml"/><output>nodes.child</output></workflow>', {
+    "child.xml": '<workflow><input name="n">1n</input><output>42</output></workflow>',
+  });
+  const errors = [], inputs = [];
+  const handle = startWorkflow((await build()).entryPath, {}, {
+    includeValues: true, historyLimit: Infinity, logDirectory: dir,
+    onLogError(e) { errors.push(e.message); },
+    onEvent(e) { if (e.type === "container.input") inputs.push(e.input); },
+  });
+  assert.equal(await handle.result, 42);
+  assert.deepEqual(inputs, [{ n: 1n }]);
+  assert.deepEqual(errors, ["bigint"]);
+  const live = handle.getRunSnapshot();
+  assert.equal(live.containers.find(c => c.parentInstanceId).inputOmitted, "bigint");
+  assert.deepEqual(await replayRunEvents(handle.logPath), live);
+});

@@ -69,6 +69,8 @@ export type ContainerRecord = Execution & DefinitionInfo & {
   instanceId: string;
   parentInstanceId?: string;
   taskId?: string;
+  input?: unknown;
+  inputOmitted?: string;
   outputStatus?: Execution["status"];
   returned: boolean;
 };
@@ -200,6 +202,12 @@ export class RunStateProjector {
         } else {
           this.containers.finish(e.instanceId, record, e.type.slice(10) as Status, e, this.limit);
         }
+        break;
+      }
+      case "container.input": {
+        const record = this.containers.active.get(e.instanceId);
+        if (record && e.valuesOmitted) record.inputOmitted = e.omissionReason ?? "omitted";
+        else if (record) record.input = e.input;
         break;
       }
       case "task.input":

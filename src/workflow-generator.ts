@@ -369,7 +369,7 @@ function renderEntryModule(
     "      signal,",
     "      async initialize() {",
     "        await bindWorkflowInputs(instance.context, inputs_workflow, supplied);",
-    state.options.child ? "" : "        trace?.input?.(() => instance.context.snapshot().input);",
+    `        trace?.input?.(() => instance.context.snapshot().input${state.options.child ? ", instance.instanceId" : ""});`,
     registrations,
     "      },",
     "      resolveOutput() {",
