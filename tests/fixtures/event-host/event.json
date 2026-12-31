@@ -1,0 +1,3 @@
+{ "type": "object", "required": ["sequence", "kind"], "properties": {
+  "sequence": { "type": "integer" }, "kind": { "enum": ["timer", "scheduler", "watch"] }
+} }

@@ -1,0 +1,5 @@
+<workflow>
+  <input name="event" schema="./event.json"/>
+  <step id="handle" src="./handle.mjs"><input name="event">input.event</input></step>
+  <output schema="./event.json">nodes.handle</output>
+</workflow>

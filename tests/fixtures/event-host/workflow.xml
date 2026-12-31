@@ -1,0 +1,10 @@
+<workflow>
+  <input name="kind"/>
+  <input name="directory"/>
+  <step id="setup" src="./setup.mjs">
+    <input name="kind">input.kind</input>
+    <input name="directory">input.directory</input>
+  </step>
+  <step id="handler" src="./handler.xml"><input name="event"/></step>
+  <output>nodes.setup</output>
+</workflow>
