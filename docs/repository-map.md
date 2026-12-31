@@ -65,3 +65,22 @@ host-loader choices require judgment. The query does not execute analyzed code.
 Deletion, unknown paths and analysis gaps in core source raise the review
 scope. Treat generated or dynamic behavior and the suggested tests as inputs
 to human review.
+
+## Running checks
+
+```sh
+pnpm check:architecture
+pnpm test:file tests/context.test.mjs
+pnpm test:module src/kernel/context.ts
+pnpm test:module observability
+pnpm typecheck
+pnpm test
+```
+
+`test:full` is an explicit spelling of `test`. Test commands build by default.
+Use `--built` after a successful build of the same source when running multiple
+test selections. Runtime tests print counts and the full log path. Failures
+include the runner's case names, errors and stack locations. TypeScript
+assertions (`tests/*.types.ts`) run through `pnpm typecheck`. HTTP acceptance
+needs loopback access. Use both supported Node versions for compatibility,
+major runtime changes, releases or an explicit acceptance requirement.

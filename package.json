@@ -27,7 +27,10 @@
     "review:scope": "node scripts/review-scope.mjs",
     "build": "node --input-type=module -e \"import { rmSync } from 'node:fs'; rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.json && node scripts/bootstrap.mjs",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.types.json",
-    "test": "pnpm run build && node --test tests/*.test.mjs"
+    "test": "node scripts/test-runner.mjs full",
+    "test:full": "node scripts/test-runner.mjs full",
+    "test:file": "node scripts/test-runner.mjs file",
+    "test:module": "node scripts/test-runner.mjs module"
   },
   "engines": {
     "node": ">=22.15.0"
