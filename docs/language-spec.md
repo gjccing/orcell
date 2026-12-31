@@ -140,7 +140,7 @@ For a module step, optional `export` selects one literal own name from the nativ
 
 Its logical children may contain `input` elements, XML comments and formatting whitespace only. Direct text other than whitespace and direct CDATA are invalid, including inside enabled `comment` wrappers. Disabled comments retain their full XML content without validation or execution.
 
-The original XML location is the ESM parent for `src`. Explicit filesystem paths (`./`, `../`, absolute) preserve literal filename characters. File URLs, bare packages, subpaths, package imports and `node:` built-ins use Node.js resolution and host conditions. **Compatibility change:** a bare filename such as `echo.mjs` denotes a package. Use `./echo.mjs` for a sibling file. There is no fallback. Imports inside a Step resolve from that module. External modules are loaded at execution, not validated or copied during build. Module state and caching follow native ESM semantics.
+The logical absolute XML path supplies the parent directory for relative modules, expression imports, package resolution and nested workflow references. This applies equally to entry and referenced workflows reached through symlinks. Explicit filesystem paths (`./`, `../`, absolute) preserve literal filename characters. File URLs, bare packages, subpaths, package imports and `node:` built-ins use Node.js resolution and host conditions. **Compatibility change:** a bare filename such as `echo.mjs` denotes a package. Use `./echo.mjs` for a sibling file. There is no fallback. Imports inside a Step resolve from that module. External modules are loaded at execution, not validated or copied during build. Module state and caching follow native ESM semantics.
 
 ```xml
 <step id="calculate" src="./double.mjs">

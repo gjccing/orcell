@@ -62,34 +62,52 @@ function diagnostic(error: unknown) {
 
 export async function compileProgram(root: WorkflowNode, resources = false) {
   const children = new Map<string, GeneratedWorkflow>();
-  const completed = new Map<string, string>();
+  type Dependency = { canonical: string; file: string; children: Dependency[] };
+  const completed = new Map<string, Dependency>();
   const active = new Set<string>();
 
-  async function compile(workflow: WorkflowNode): Promise<GeneratedWorkflow> {
+  // A previously compiled subtree can contain a symlink to a new caller.
+  function checkCached(node: Dependency, visited: Set<Dependency>, path: string[]) {
+    if (active.has(node.canonical)) {
+      throw new Error(`Circular workflow reference: ${[...active, ...path, node.canonical].join(" -> ")}`);
+    }
+    if (visited.has(node)) return;
+    visited.add(node);
+    path.push(node.canonical);
+    for (const child of node.children) checkCached(child, visited, path);
+    path.pop();
+  }
+
+  async function compile(workflow: WorkflowNode, dependencies: Dependency[]): Promise<GeneratedWorkflow> {
     const links = new Map<StepNode, string>();
     for (const step of references(workflow.children)) {
       if (workflow === root && !active.size) active.add(await realpath(root.sourcePath));
       let target = step.source.src;
       try {
-        target = /^file:/i.test(target) ? fileURLToPath(new URL(target))
+        target = /^file:/i.test(target) ? resolve(fileURLToPath(new URL(target)))
           : resolve(dirname(workflow.sourcePath), target);
-        target = await realpath(target);
-        if (active.has(target)) {
-          throw new Error(`Circular workflow reference: ${[...active, target].join(" -> ")}`);
+        const canonical = await realpath(target);
+        if (active.has(canonical)) {
+          throw new Error(`Circular workflow reference: ${[...active, canonical].join(" -> ")}`);
         }
-        let file = completed.get(target);
-        if (!file) {
+        let dependency = completed.get(target);
+        if (dependency) {
+          checkCached(dependency, new Set(), []);
+        } else {
           if (!(await stat(target)).isFile()) {
             throw new Error("Workflow source is not a regular file");
           }
-          active.add(target);
-          const child = await compile(await loadWorkflow(target));
-          active.delete(target);
-          file = `child-${children.size}.gen.mjs`;
-          completed.set(target, file);
+          active.add(canonical);
+          const nested: Dependency[] = [];
+          const child = await compile(await loadWorkflow(target), nested);
+          active.delete(canonical);
+          const file = `child-${children.size}.gen.mjs`;
+          dependency = { file, canonical, children: nested };
+          completed.set(target, dependency);
           children.set(file, child);
         }
-        links.set(step, file);
+        links.set(step, dependency.file);
+        dependencies.push(dependency);
       } catch (cause) {
         throw new Error(`${workflow.sourcePath}${at(step.location)} -> ${target}${diagnostic(cause)}`, { cause });
       }
@@ -104,7 +122,7 @@ export async function compileProgram(root: WorkflowNode, resources = false) {
     if (resources) await checkResources(generated);
     return generated;
   }
-  return { entry: await compile(root), children };
+  return { entry: await compile(root, []), children };
 }
 
 function resolveExternalStepModule(

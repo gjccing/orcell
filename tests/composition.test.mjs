@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { test } from "node:test";
-import { mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -95,6 +95,7 @@ test("moved artifacts reuse compiled children and preserve each XML module paren
     </workflow>`,
     "x.mjs": 'export default () => "root"',
     "sub/x.mjs": 'export default () => "child"',
+    "expr.mjs": 'export const v = "root expr"',
     "sub/expr.mjs": 'export const v = "expr"',
   });
   const path = join(dir, "sub/child #.xml");
@@ -104,10 +105,11 @@ test("moved artifacts reuse compiled children and preserve each XML module paren
     <step id="a" src="${path}"/>
     <step id="b" src="${pathToFileURL(path)}"/>
     <step id="c" src="./alias.xml"/>
-    <output>[nodes.x, nodes.a, nodes.b, nodes.c]</output>
+    <step id="d" src="./sub/child #.xml"/>
+    <output>[nodes.x, nodes.a, nodes.b, nodes.c, nodes.d]</output>
   </workflow>`);
   const { directory } = await build();
-  assert.deepEqual((await readdir(directory)).sort(), ["child-0.gen.mjs", "workflow.gen.mjs"]);
+  assert.deepEqual((await readdir(directory)).sort(), ["child-0.gen.mjs", "child-1.gen.mjs", "workflow.gen.mjs"]);
   const moved = join(dir, "new #artifact");
   await rename(directory, moved);
   await rm(source);
@@ -116,7 +118,7 @@ test("moved artifacts reuse compiled children and preserve each XML module paren
   assert.doesNotMatch(child, /runCli|parseXml/);
   const entry = join(moved, "workflow.gen.mjs");
   const pair = ["child", "expr"];
-  assert.deepEqual(await runWorkflow(entry), ["root", pair, pair, pair]);
+  assert.deepEqual(await runWorkflow(entry), ["root", pair, pair, ["root", "root expr"], pair]);
 });
 
 test("three levels bind defaults locally and isolate overrides, same IDs and structured data", async t => {
@@ -326,7 +328,7 @@ test("one definition, ordered sink and replay preserve call sites, instances and
   const root = same.find(n => n.sourcePath === source);
   assert.equal(root.definitionIdentity, snapshot.definitionIdentity);
   assert.equal(root.visits, 3);
-  assert.equal(root.childSourcePath, await realpath(join(dir, "sub/child.xml")));
+  assert.equal(root.childSourcePath, join(dir, "sub/child.xml"));
   assert.equal(root.childDefinitionIdentity, nodes.find(n => n.nodeId === "again").childDefinitionIdentity);
   assert.equal(root.childDefinitionIdentity, same.find(n => n.sourcePath === root.childSourcePath).definitionIdentity);
   assert.ok(same.filter(n => n !== root).every(n => n.visits === 4));
@@ -513,4 +515,56 @@ test("a child cleanup error during parent cancellation remains a failure", async
   });
   await assert.rejects(handle.result, /cleanup on abort/);
   assert.equal(handle.getRunSnapshot().status, "failed");
+});
+
+test("symlink entry and child definitions resolve each logical host project's imports and workflows", async t => {
+  const { dir, source, build } = await project(t, `<workflow>
+    <step id="a" src="./a/link.xml"/><step id="b" src="./b/link.xml"/>
+    <output>[nodes.a,nodes.b]</output></workflow>`, {
+    "shared.xml": `<workflow><step id="local" src="./step.mjs"/><step id="pkg" src="fixture-pkg"/>
+      <step id="nested" src="./nested.xml"/>
+      <output>[nodes.local, nodes.pkg, nodes.nested, (await import("./expr.mjs")).value]</output></workflow>`,
+  });
+  const expected = [];
+  const identities = [];
+  for (const host of ["a", "b"]) {
+    const root = join(dir, host);
+    const pkg = join(root, "node_modules/fixture-pkg");
+    const alias = join(root, "link.xml");
+    await mkdir(pkg, { recursive: true });
+    await symlink(join(dir, "shared.xml"), alias);
+    await writeFile(join(pkg, "package.json"), '{"exports":"./index.mjs"}');
+    await writeFile(join(pkg, "index.mjs"), `export default () => "${host}-pkg"`);
+    await writeFile(join(root, "step.mjs"), `export default () => "${host}-step"`);
+    await writeFile(join(root, "nested.xml"), `<workflow><output>"${host}-nested"</output></workflow>`);
+    await writeFile(join(root, "expr.mjs"), `export const value = "${host}-expr"`);
+    const artifact = await buildWorkflow(alias, dir);
+    const direct = startWorkflow(artifact.entryPath, {}, { logPath: false });
+    expected.push(await direct.result);
+    assert.deepEqual(expected.at(-1), ["step", "pkg", "nested", "expr"].map(s => host + "-" + s));
+    identities.push(direct.getRunSnapshot().definitionIdentity);
+  }
+  await validateWorkflow(source, { resources: true });
+  const handle = startWorkflow((await build()).entryPath, {}, { logPath: false });
+  assert.deepEqual(await handle.result, expected);
+  const refs = handle.getRunSnapshot().nodes.filter(n => n.sourcePath === source);
+  assert.deepEqual(refs.map(n => n.childDefinitionIdentity), identities);
+  assert.notEqual(identities[0], identities[1]);
+  assert.deepEqual(refs.map(n => n.childSourcePath), ["a", "b"].map(h => join(dir, h, "link.xml")));
+  await rm(join(dir, "b/step.mjs"));
+  await validateWorkflow(source);
+  await assert.rejects(validateWorkflow(source, { resources: true }), /b\/step.mjs/);
+});
+
+test("cached descendants cannot re-enter the physical XML of a new ancestor", async t => {
+  const { dir, source, build } = await project(t, '<workflow><step src="./cached.xml"/><step src="./sub/link.xml"/></workflow>', {
+    "cached.xml": '<workflow><step src="./shared.xml"/></workflow>',
+    "shared.xml": '<workflow><step src="./next.xml"/></workflow>',
+    "next.xml": "<workflow/>",
+    "sub/next.xml": '<workflow><step src="../cached.xml"/></workflow>',
+  });
+  await symlink(join(dir, "shared.xml"), join(dir, "sub/link.xml"));
+  for (const run of [build, () => validateWorkflow(source)]) {
+    await assert.rejects(run(), /Circular workflow reference: .*shared.xml -> .*next.xml -> .*cached.xml -> .*shared.xml/);
+  }
 });
