@@ -1,4 +1,5 @@
-import { isWorkflowReference } from "./core-model.js";
+import { getAttribute, isBlank } from "./syntax.js";
+import { isWorkflowReference } from "./model.js";
 import type {
   ExecutableNode,
   InputDefinition,
@@ -8,7 +9,7 @@ import type {
   StepNode,
   StepSource,
   WorkflowNode,
-} from "./core-model.js";
+} from "./model.js";
 import {
   DESCRIPTION_ELEMENT,
   collectMetadata,
@@ -17,12 +18,12 @@ import {
 import {
   validateWorkflowStructure,
   type StructureIssue,
-} from "./structure-validate.js";
+} from "./semantics.js";
 import type {
   SourceLocation,
   XmlDocument,
   XmlElement,
-} from "./xml-parse.js";
+} from "./xml.js";
 
 export type ModelTransformResult =
   | {
@@ -52,7 +53,7 @@ export function transformWorkflow(
   };
 }
 
-function transformWorkflowNode(
+export function transformWorkflowNode(
   element: XmlElement,
   sourcePath: string,
 ): WorkflowNode {
@@ -206,14 +207,6 @@ function extractDirectSource(element: XmlElement): string {
     }
   }
   return source;
-}
-
-function getAttribute(element: XmlElement, name: string): string | undefined {
-  return element.attributes.find((attribute) => attribute.name === name)?.value;
-}
-
-function isBlank(value: string): boolean {
-  return /^[ \t\n\r]*$/.test(value);
 }
 
 function assignLocation(

@@ -7,7 +7,7 @@ import type {
   StepNode,
   StepSource,
   WorkflowNode,
-} from "../src/core-model.js";
+} from "../src/language/model.js";
 
 const workflowWithStep: WorkflowNode = {
   kind: "workflow",

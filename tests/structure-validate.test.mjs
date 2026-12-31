@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseXml } from "../dist/xml-parse.js";
-import { validateWorkflowStructure } from "../dist/structure-validate.js";
+import { parseXml } from "../dist/language/xml.js";
+import { validateWorkflowStructure } from "../dist/language/semantics.js";
 
 const COMPLETE_EXAMPLE = `<workflow>
   <input name="number">

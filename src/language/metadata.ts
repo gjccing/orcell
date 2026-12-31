@@ -1,9 +1,11 @@
+import { COMMENT_ELEMENT, DESCRIPTION_ELEMENT, getAttribute } from "./syntax.js";
+export { COMMENT_ELEMENT, DESCRIPTION_ELEMENT } from "./syntax.js";
 import type {
   CommentMetadata,
   DescriptionMetadata,
   MetadataContent,
   MetadataNode,
-} from "./core-model.js";
+} from "./model.js";
 import type {
   SourceLocation,
   XmlAttribute,
@@ -13,10 +15,7 @@ import type {
   XmlElement,
   XmlProcessingInstruction,
   XmlText,
-} from "./xml-parse.js";
-
-export const COMMENT_ELEMENT = "comment";
-export const DESCRIPTION_ELEMENT = "description";
+} from "./xml.js";
 
 export function isCommentElement(child: XmlChild): child is XmlElement {
   return child.type === "element" && child.name === COMMENT_ELEMENT;
@@ -229,10 +228,6 @@ function cloneXmlChild(child: XmlChild): XmlChild {
   };
   assignLocation(cloned, child.location);
   return cloned;
-}
-
-function getAttribute(element: XmlElement, name: string): string | undefined {
-  return element.attributes.find((attribute) => attribute.name === name)?.value;
 }
 
 function assignLocation(

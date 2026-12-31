@@ -7,7 +7,7 @@ import type {
   ScopeNode,
   StepNode,
   WorkflowNode,
-} from "./core-model.js";
+} from "./language/model.js";
 import {
   generateInputBindings,
   generateOutputBindings,

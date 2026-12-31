@@ -1,5 +1,5 @@
 import { isAbsolute } from "node:path";
-import type { SourceLocation, XmlChild } from "./xml-parse.js";
+import type { SourceLocation, XmlChild } from "./xml.js";
 
 export type InputDefinition = {
   name: string;

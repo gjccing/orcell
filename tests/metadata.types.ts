@@ -10,8 +10,8 @@ import type {
   ScopeNode,
   StepNode,
   WorkflowNode,
-} from "../src/core-model.js";
-import type { XmlChild } from "../src/xml-parse.js";
+} from "../src/language/model.js";
+import type { XmlChild } from "../src/language/xml.js";
 
 const description: DescriptionMetadata = {
   kind: "description",

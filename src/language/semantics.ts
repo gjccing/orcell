@@ -1,4 +1,8 @@
-import { isWorkflowReference } from "./core-model.js";
+import {
+  CORE_ELEMENTS, METADATA_ELEMENTS, CONTAINER_CHILDREN, STEP_CHILDREN,
+  ALLOWED_ATTRIBUTES, getAttribute, isBlank,
+} from "./syntax.js";
+import { isWorkflowReference } from "./model.js";
 import {
   COMMENT_ELEMENT,
   DESCRIPTION_ELEMENT,
@@ -10,7 +14,7 @@ import type {
   XmlChild,
   XmlDocument,
   XmlElement,
-} from "./xml-parse.js";
+} from "./xml.js";
 
 export type StructureIssueCode =
   | "root-not-workflow"
@@ -45,29 +49,6 @@ export type StructureIssue = {
 export type StructureValidationResult = {
   ok: boolean;
   issues: StructureIssue[];
-};
-
-const CORE_ELEMENTS = new Set([
-  "workflow",
-  "scope",
-  "step",
-  "input",
-  "output",
-]);
-
-const METADATA_ELEMENTS = new Set([COMMENT_ELEMENT, DESCRIPTION_ELEMENT]);
-
-const CONTAINER_CHILDREN = new Set(["input", "scope", "step", "output"]);
-const STEP_CHILDREN = new Set(["input"]);
-
-const ALLOWED_ATTRIBUTES: Record<string, ReadonlySet<string>> = {
-  workflow: new Set(),
-  scope: new Set(["id"]),
-  step: new Set(["id", "src", "export"]),
-  input: new Set(["name", "schema"]),
-  output: new Set(["name", "schema"]),
-  description: new Set(),
-  comment: new Set(["text", "type", "disabled"]),
 };
 
 export function validateWorkflowStructure(
@@ -702,12 +683,4 @@ function hasSourceContent(element: XmlElement): boolean {
     }
   }
   return false;
-}
-
-function getAttribute(element: XmlElement, name: string): string | undefined {
-  return element.attributes.find((attribute) => attribute.name === name)?.value;
-}
-
-function isBlank(value: string): boolean {
-  return /^[ \t\n\r]*$/.test(value);
 }

@@ -6,8 +6,8 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { generateFunctionModules } from "../dist/function-module-generator.js";
 import { loadStepFunction } from "../dist/runtime/function-loader.js";
-import { parseXml } from "../dist/xml-parse.js";
-import { transformWorkflow } from "../dist/model-transform.js";
+import { parseXml } from "../dist/language/xml.js";
+import { transformWorkflow } from "../dist/language/transform.js";
 
 function step(id, src) {
   return { kind: "step", ...(id === undefined ? {} : { id }), inputs: [], source: { kind: "external", src } };

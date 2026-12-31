@@ -1,4 +1,4 @@
-import type { WorkflowNode } from "../src/core-model.js";
+import type { WorkflowNode } from "../src/language/model.js";
 import type { FunctionModulePlan } from "../src/function-module-generator.js";
 import {
   generateWorkflow,

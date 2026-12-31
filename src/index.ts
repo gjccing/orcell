@@ -5,7 +5,7 @@ import { startEntry, type RunHandle, type WorkflowStartOptions } from "./workflo
 
 export { runWorkflow, type RunHandle, type WorkflowRunOptions, type WorkflowStartOptions } from "./workflow-run.js";
 export { CancellationError } from "./runtime/cancellation.js";
-export { XmlParseError } from "./xml-parse.js";
+export { XmlParseError } from "./language/xml.js";
 export { validateWorkflow, WorkflowStructureError } from "./workflow-source.js";
 export type { WorkflowEvent } from "./runtime/observability.js";
 export type { InputValues };

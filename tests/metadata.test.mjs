@@ -4,9 +4,9 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildWorkflow, runWorkflow, validateWorkflow } from "orcell";
-import { parseXml } from "../dist/xml-parse.js";
-import { validateWorkflowStructure } from "../dist/structure-validate.js";
-import { transformWorkflow } from "../dist/model-transform.js";
+import { parseXml } from "../dist/language/xml.js";
+import { validateWorkflowStructure } from "../dist/language/semantics.js";
+import { transformWorkflow } from "../dist/language/transform.js";
 import { generateFunctionModules } from "../dist/function-module-generator.js";
 
 function validate(xml) {

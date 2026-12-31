@@ -2,12 +2,12 @@ import { access, constants, readFile, realpath, stat } from "node:fs/promises";
 import { isBuiltin } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { dirname, isAbsolute, resolve } from "node:path";
-import type { ExecutableNode, InputDefinition, OutputDefinition, ScopeNode, StepNode, WorkflowNode } from "./core-model.js";
+import type { ExecutableNode, InputDefinition, OutputDefinition, ScopeNode, StepNode, WorkflowNode } from "./language/model.js";
 import { resolveFromWorkflow } from "./module-resolution.js";
-import { transformWorkflow } from "./model-transform.js";
-import type { StructureIssue } from "./structure-validate.js";
+import { transformWorkflow } from "./language/transform.js";
+import type { StructureIssue } from "./language/semantics.js";
 import { generateWorkflow, type ExternalStepModuleReference, type GeneratedWorkflow } from "./workflow-generator.js";
-import { parseXml, XmlParseError, type SourceLocation } from "./xml-parse.js";
+import { parseXml, XmlParseError, type SourceLocation } from "./language/xml.js";
 
 export class WorkflowStructureError extends Error {
   readonly sourcePath: string;

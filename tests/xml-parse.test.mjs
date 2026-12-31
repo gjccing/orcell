@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseXml, XmlParseError } from "../dist/xml-parse.js";
+import { parseXml, XmlParseError } from "../dist/language/xml.js";
 
 const COMPLETE_EXAMPLE = `<workflow>
   <input name="number">

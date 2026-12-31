@@ -1,4 +1,4 @@
-import type { WorkflowNode } from "../src/core-model.js";
+import type { WorkflowNode } from "../src/language/model.js";
 import {
   buildWorkflowArtifact,
   type WorkflowArtifact,

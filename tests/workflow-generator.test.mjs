@@ -6,8 +6,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { generateWorkflow } from "../dist/workflow-generator.js";
-import { parseXml } from "../dist/xml-parse.js";
-import { transformWorkflow } from "../dist/model-transform.js";
+import { parseXml } from "../dist/language/xml.js";
+import { transformWorkflow } from "../dist/language/transform.js";
 import { CancellationError } from "../dist/runtime/cancellation.js";
 
 const RUNTIME_SPECIFIER =

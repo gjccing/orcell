@@ -1,4 +1,4 @@
-import type { InputDefinition, OutputDefinition } from "../src/core-model.js";
+import type { InputDefinition, OutputDefinition } from "../src/language/model.js";
 import {
   generateExpressionEvaluator,
   generateInputBindings,

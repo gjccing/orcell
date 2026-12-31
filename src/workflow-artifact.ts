@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { bindingLabel } from "./runtime/data-contract.js";
-import type { WorkflowNode } from "./core-model.js";
+import type { WorkflowNode } from "./language/model.js";
 import type { GeneratedWorkflow } from "./workflow-generator.js";
 import { compileProgram } from "./workflow-source.js";
 
