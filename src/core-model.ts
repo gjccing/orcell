@@ -17,6 +17,7 @@ export type OutputDefinition = {
 export type StepSource = {
   kind: "external";
   src: string;
+  export?: string;
 };
 
 export type StepNode = {

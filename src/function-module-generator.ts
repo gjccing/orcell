@@ -12,6 +12,7 @@ export type ExternalFunctionModule = {
   readonly path: FunctionModulePath;
   readonly id?: string;
   readonly src: string;
+  readonly export?: string;
   readonly sourcePath: string;
 };
 
@@ -65,9 +66,8 @@ function createStepModule(
   sourcePath: string,
 ): FunctionModule {
   const external: ExternalFunctionModule = {
-    kind: "external",
+    ...step.source,
     path,
-    src: step.source.src,
     sourcePath,
   };
   if (step.id !== undefined) {

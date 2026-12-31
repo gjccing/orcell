@@ -12,7 +12,7 @@ The language has five core execution elements and two metadata elements.
 | --- | --- | --- | --- |
 | `workflow` | document root only | none | input, scope, step, output, description |
 | `scope` | workflow, scope | id (optional) | input, scope, step, output, description |
-| `step` | workflow, scope | id (optional), src (required) | input |
+| `step` | workflow, scope | id (optional), src (required), export (optional) | input |
 | `input` | workflow, scope, step | name (required) | optional JavaScript expression |
 | `output` | workflow, scope | name (optional) | JavaScript expression |
 | `description` | logical child of workflow or scope | none | text, CDATA, XML comments |
@@ -22,7 +22,7 @@ Nested workflows, child steps or scopes inside a step, and other core elements o
 
 User IDs are unique among the direct executable children of their container. Anonymous nodes still execute and receive stable internal identities, but cannot be targeted by user-defined IDs. Input names must be unique within their owner. Output names follow the rules below.
 
-If `id`, `name`, or `src` is present, its value must not be empty or whitespace-only. A missing `id` remains valid. A missing output `name` still declares an anonymous output. An output with an explicit empty or whitespace-only `name` is not anonymous. No other character restrictions are defined for these attributes in this phase.
+If `id`, `name`, `export`, or `src` is present, its value must not be empty or whitespace-only. A missing `id` remains valid. A missing output `name` still declares an anonymous output. An output with an explicit empty or whitespace-only `name` is not anonymous. No other character restrictions are defined for these attributes in this phase.
 
 Core workflow XML does not support `DOCTYPE`. Processing instructions are not supported, except for the XML declaration and processing instructions inside Disabled Content. XML comments are legal. XML comments are not expression source.
 
@@ -132,7 +132,11 @@ The output phase is independent of where the output elements appear in the XML.
 
 Each step is an ordinary JavaScript function receiving one named input object and returning a value or a promise. The runtime awaits its result. A step does not create a container or a new container context.
 
-A step requires a non-blank `src` referencing an external module with a default-exported function. Its logical children may contain `input` elements, XML comments and formatting whitespace only. Direct text other than whitespace and direct CDATA are invalid, including inside enabled `comment` wrappers. Disabled comments retain their full XML content without validation or execution. The original XML location is the ESM parent for `src`. Explicit filesystem paths (`./`, `../`, absolute) preserve literal filename characters. File URLs, bare packages, subpaths, package imports and `node:` built-ins use Node.js resolution and host conditions. **Compatibility change:** a bare filename such as `echo.mjs` denotes a package. Use `./echo.mjs` for a sibling file. There is no fallback. Imports inside a Step resolve from that module. External modules are loaded at execution, not validated or copied during build. Module state and caching follow native ESM semantics.
+A step requires a non-blank `src` referencing an external module. Optional `export` selects one literal own name from the native module namespace and defaults to `default`. No property traversal, expression evaluation, class instantiation, argument adaptation or extra CommonJS export inference occurs. Missing or non-callable targets fail at execution.
+
+Its logical children may contain `input` elements, XML comments and formatting whitespace only. Direct text other than whitespace and direct CDATA are invalid, including inside enabled `comment` wrappers. Disabled comments retain their full XML content without validation or execution.
+
+The original XML location is the ESM parent for `src`. Explicit filesystem paths (`./`, `../`, absolute) preserve literal filename characters. File URLs, bare packages, subpaths, package imports and `node:` built-ins use Node.js resolution and host conditions. **Compatibility change:** a bare filename such as `echo.mjs` denotes a package. Use `./echo.mjs` for a sibling file. There is no fallback. Imports inside a Step resolve from that module. External modules are loaded at execution, not validated or copied during build. Module state and caching follow native ESM semantics.
 
 ```xml
 <step id="calculate" src="./double.mjs">

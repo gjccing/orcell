@@ -61,7 +61,7 @@ const STEP_CHILDREN = new Set(["input"]);
 const ALLOWED_ATTRIBUTES: Record<string, ReadonlySet<string>> = {
   workflow: new Set(),
   scope: new Set(["id"]),
-  step: new Set(["id", "src"]),
+  step: new Set(["id", "src", "export"]),
   input: new Set(["name"]),
   output: new Set(["name"]),
   description: new Set(),
@@ -205,6 +205,7 @@ function validateStep(element: XmlElement, issues: StructureIssue[]): void {
   validateKnownAttributes(element, issues);
   validateNonBlankAttribute(element, "id", issues);
   validateNonBlankAttribute(element, "src", issues);
+  validateNonBlankAttribute(element, "export", issues);
 
   const seenInputNames = new Set<string>();
 

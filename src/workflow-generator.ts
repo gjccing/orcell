@@ -202,7 +202,7 @@ function renderStepRegistration(step: StepNode, path: readonly number[]): string
       `      const input = await prepareInputs(owner.context, inputs_${id}, supplied);`,
       "      throwIfAborted(signal);",
       "      owner.trace?.input?.(() => input);",
-      `      const stepFunction = await loadStepFunction(module_${id}, owner.trace);`,
+      `      const stepFunction = await loadStepFunction(module_${id}, owner.trace, ${JSON.stringify(step.source.export ?? "default")});`,
       "      throwIfAborted(signal);",
       "      return executeStep(stepFunction, input);",
       "    }",

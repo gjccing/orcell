@@ -46,3 +46,34 @@ test("build defers resolution, respects package encapsulation and never guesses 
     { code: "ERR_PACKAGE_PATH_NOT_EXPORTED" });
   await assert.rejects(runWorkflow(await build('<step src="node:crypto"/>')), /must be a function/);
 });
+
+test("named, default and built-in functions receive the usual single input object", async t => {
+  const { build, pkg } = await project(t);
+  await writeFile(join(pkg, "entry.js"), `
+    export async function double({ n }) { return n * 2; }
+    export default () => 6;
+  `);
+  const entry = await build(`
+    <step id="a" src="@org/steps" export="default"/>
+    <step id="b" src="@org/steps" export="double"><input name="n">nodes.a</input></step>
+    <step id="c" src="node:crypto" export="randomUUID"/>
+    <output>[nodes.b, nodes.c]</output>`);
+  const [n, uuid] = await runWorkflow(entry);
+  assert.equal(n, 12);
+  assert.match(uuid, /^[a-f0-9-]{36}$/);
+});
+
+test("export is nonblank, literal, own and callable without constructing a class", async t => {
+  const { source, build } = await project(t);
+  await writeFile(join(source, "local.js"), "export const obj = { f() {} }; export class C {}");
+  const step = name => build(`<step src="./local.js" export="${name}"/>`);
+  for (const name of ["", "  "]) {
+    await assert.rejects(step(name), error => error.issues[0].code === "empty-attribute-value");
+  }
+  for (const name of ["default", "toString", "obj.f", "obj.f()"]) {
+    await assert.rejects(runWorkflow(await step(name)), { message: `Step module is missing export "${name}"` });
+  }
+  for (const name of ["obj", "C"]) {
+    await assert.rejects(runWorkflow(await step(name)), /must be a function callable without new/);
+  }
+});

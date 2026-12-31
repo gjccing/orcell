@@ -183,8 +183,10 @@ function transformOutput(element: XmlElement): OutputDefinition {
 }
 
 function transformStepSource(element: XmlElement): StepSource {
+  const name = getAttribute(element, "export");
   return {
     kind: "external",
+    ...(name !== undefined && { export: name }),
     src: getAttribute(element, "src")!, // Required by structural validation.
   };
 }
