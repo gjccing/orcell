@@ -120,7 +120,9 @@ async function events() {
 }
 
 console.log(process.version);
-for (const release of [false, true]) {
+const verify = process.argv.includes("--verify");
+if (verify) assert.equal(typeof runtime.releaseTask, "function");
+for (const release of verify ? [true] : [false, true]) {
   if (release && !runtime.releaseTask) continue;
   await tasks(20000, 8, release);
   await tasks(2000, 32768, release);
