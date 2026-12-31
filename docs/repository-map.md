@@ -51,3 +51,17 @@ Dependencies cover static imports, re-exports, supported literal loads and URLs,
 and enabled XML step references. Related tests are suggestions from imports,
 test names and integration ownership. Computed paths, generated strings and
 host-loader choices require judgment. The query does not execute analyzed code.
+
+`pnpm review:scope` compares the worktree, index and untracked files with
+`HEAD` by default. Use `--base <ref>` for a wider review or add
+`--head <ref>` to compare two commits.
+
+| Scope | Review and tests |
+| --- | --- |
+| L1 | Review the local diff and run related tests. Documentation-only changes need no runtime suite. |
+| L2 | Review the module and related dependencies. Run relevant regression and integration tests. |
+| L3 | Review affected contracts. Run architecture checks, typecheck, build and the full suite. Add packaging or cross-version acceptance when the change calls for it. |
+
+Deletion, unknown paths and analysis gaps in core source raise the review
+scope. Treat generated or dynamic behavior and the suggested tests as inputs
+to human review.

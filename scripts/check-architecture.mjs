@@ -129,15 +129,15 @@ const stableJson = value => JSON.stringify(value, (_key, item) =>
   item && typeof item === "object" && !Array.isArray(item)
     ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b))) : item, 2);
 
-const packageContract = manifest => ({ exports: manifest.exports, bin: manifest.bin,
+export const packageContract = manifest => ({ exports: manifest.exports, bin: manifest.bin,
   files: manifest.files, type: manifest.type });
-const dependencyContract = manifest => Object.fromEntries(
+export const dependencyContract = manifest => Object.fromEntries(
   ["dependencies", "optionalDependencies", "peerDependencies", "peerDependenciesMeta", "bundledDependencies",
     "bundleDependencies", "overrides", "engines"].map(key => [key, manifest[key]]).concat([["pnpm", manifest.pnpm]]));
 
 function contractFiles(files, manifest, compiler) {
   return new Map([
-    ["public-package.json", stableJson(packageContract(manifest)) + "\n"],
+    ["public-package.json", JSON.stringify(packageContract(manifest), null, 2) + "\n"],
     ["runtime-dependencies.json", stableJson(dependencyContract(manifest)) + "\n"],
     ["pnpm-lock.yaml", files.get("pnpm-lock.yaml") ?? ""],
     ...publicDeclarations(files, manifest, compiler),
