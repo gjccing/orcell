@@ -25,7 +25,9 @@ async function install(t) {
   }));
   await writeFile(join(functions, "math.js"), "export const double = ({ n }) => n * 2;");
   // Use real tarballs from the frozen install so the test needs no registry.
-  const packages = await Promise.all([functions, ".", "node_modules/acorn", "node_modules/@xmldom/xmldom"].map(
+  const installed = execFileSync("pnpm", ["list", "--prod", "--depth", "Infinity", "--parseable"],
+    { encoding: "utf8" }).trim().split(/\r?\n/);
+  const packages = await Promise.all([functions, ...installed].map(
     async path => run("npm", "pack", "--ignore-scripts", "--silent", await realpath(path)),
   ));
   run("npm", "install", "--offline", "--ignore-scripts", "--no-audit", "--no-fund", ...packages);
@@ -52,7 +54,7 @@ async function acceptance(cwd) {
   const files = {
     "workflow.xml": `<workflow>
       <description>Ordinary host project</description>
-      <input name="data"/>
+      <input name="data" schema="./data.json"/>
       <comment text="skip" disabled="true"><step src="not-installed"/></comment>
       <comment text="enabled">
         <step id="a" src="./local.js"><input name="data">input.data</input></step>
@@ -63,6 +65,9 @@ async function acceptance(cwd) {
       <step src="host-control"><input name="mode">input.data.mode</input></step>
       <output>[nodes.c, input.data.n, nodes.uuid.length]</output>
     </workflow>`,
+    "data.json": JSON.stringify({ type: "object", required: ["n", "mode"], properties: {
+      n: { type: "integer" }, mode: { type: "string", minLength: 1 },
+    } }),
     "local.js": `
       import { writeFileSync } from "node:fs";
       import { getSignal } from "orcell/runtime";
