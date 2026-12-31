@@ -1,45 +1,13 @@
-import { access, constants, readFile, realpath, stat } from "node:fs/promises";
+import { access, constants, realpath, stat } from "node:fs/promises";
 import { isBuiltin } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { dirname, isAbsolute, resolve } from "node:path";
-import type { ExecutableNode, InputDefinition, OutputDefinition, ScopeNode, StepNode, WorkflowNode } from "./language/model.js";
-import { resolveFromWorkflow } from "./module-resolution.js";
-import { transformWorkflow } from "./language/transform.js";
-import type { StructureIssue } from "./language/semantics.js";
+import type { ExecutableNode, InputDefinition, OutputDefinition, ScopeNode, StepNode, WorkflowNode } from "../../language/model.js";
+import { resolveFromWorkflow } from "../../module-resolution.js";
+import { loadWorkflow } from "../index.js";
+import { WorkflowStructureError } from "./source.js";
 import { generateWorkflow, type ExternalStepModuleReference, type GeneratedWorkflow } from "./workflow-generator.js";
-import { parseXml, XmlParseError, type SourceLocation } from "./language/xml.js";
-
-export class WorkflowStructureError extends Error {
-  readonly sourcePath: string;
-  readonly issues: readonly StructureIssue[];
-
-  constructor(sourcePath: string, issues: readonly StructureIssue[]) {
-    super(`Workflow structure validation failed: ${sourcePath}`);
-    this.name = "WorkflowStructureError";
-    this.sourcePath = sourcePath;
-    this.issues = issues;
-  }
-}
-
-export async function loadWorkflow(sourcePath: string): Promise<WorkflowNode> {
-  const absoluteSourcePath = resolve(sourcePath);
-  const xml = await readFile(absoluteSourcePath, "utf8");
-  const document = parseXml(xml);
-  const transformed = transformWorkflow(document, absoluteSourcePath);
-  if (!transformed.ok) {
-    throw new WorkflowStructureError(absoluteSourcePath, transformed.issues);
-  }
-
-  return transformed.model;
-}
-
-/** Static by default. Neither mode imports steps or writes an artifact. */
-export async function validateWorkflow(
-  sourcePath: string,
-  { resources = false }: { resources?: boolean } = {},
-): Promise<void> {
-  await compileProgram(await loadWorkflow(sourcePath), resources);
-}
+import { XmlParseError, type SourceLocation } from "../../language/xml.js";
 
 function* references(children: ExecutableNode[]): Generator<StepNode> {
   for (const child of children) {
@@ -75,13 +43,19 @@ function diagnostic(error: unknown) {
   return `${location}: ${error instanceof Error ? error.message : String(error)}`;
 }
 
-export async function compileProgram(root: WorkflowNode, resources = false) {
-  const children = new Map<string, GeneratedWorkflow>();
+// Each link map travels in the same structured clone as its model. Its keys
+// are the actual step objects, even when two XML references share a target.
+type Definition = { workflow: WorkflowNode; links: Map<StepNode, string>; via: string };
+
+export async function resolveDependencies({ root }: { root: WorkflowNode }) {
+  return walkDefinitions(root, loadWorkflow);
+}
+
+export async function walkDefinitions(root: WorkflowNode, load: typeof loadWorkflow) {
+  const definitions: Definition[] = [];
   type Dependency = { canonical: string; file: string; children: Dependency[] };
   const completed = new Map<string, Dependency>();
   const active = new Set<string>();
-  const schemaCache = new Map<string, string>();
-  const schemas = new Map<string, string>();
 
   // A previously compiled subtree can contain a symlink to a new caller.
   function checkCached(node: Dependency, visited: Set<Dependency>, path: string[]) {
@@ -95,7 +69,7 @@ export async function compileProgram(root: WorkflowNode, resources = false) {
     path.pop();
   }
 
-  async function compile(workflow: WorkflowNode, dependencies: Dependency[]): Promise<GeneratedWorkflow> {
+  async function visit(workflow: WorkflowNode, dependencies: Dependency[], via: string) {
     const links = new Map<StepNode, string>();
     for (const step of references(workflow.children)) {
       if (workflow === root && !active.size) active.add(await realpath(root.sourcePath));
@@ -116,12 +90,12 @@ export async function compileProgram(root: WorkflowNode, resources = false) {
           }
           active.add(canonical);
           const nested: Dependency[] = [];
-          const child = await compile(await loadWorkflow(target), nested);
+          const caller = workflow.sourcePath + at(step.location) + " -> ";
+          await visit(await load(target), nested, via + caller);
           active.delete(canonical);
-          const file = `child-${children.size}.gen.mjs`;
+          const file = `child-${definitions.length - 1}.gen.mjs`;
           dependency = { file, canonical, children: nested };
           completed.set(target, dependency);
-          children.set(file, child);
         }
         links.set(step, dependency.file);
         dependencies.push(dependency);
@@ -129,6 +103,17 @@ export async function compileProgram(root: WorkflowNode, resources = false) {
         throw new Error(`${workflow.sourcePath}${at(step.location)} -> ${target}${diagnostic(cause)}`, { cause });
       }
     }
+    definitions.push({ workflow, links, via });
+  }
+  await visit(root, [], "");
+  return definitions;
+}
+
+export async function resolveSchemas({ definitions }: { definitions: Definition[] }) {
+  const schemaCache = new Map<string, string>();
+  const schemas = new Map<string, string>();
+  const bindings = [];
+  for (const { workflow, via } of definitions) {
     const contracts = new Map<string, string>();
     for (const binding of dataBindings(workflow)) {
       const src = binding.schema;
@@ -147,21 +132,57 @@ export async function compileProgram(root: WorkflowNode, resources = false) {
         }
         contracts.set(src, digest);
       } catch (cause) {
-        throw new Error(`${workflow.sourcePath}${at(binding.location)} schema ${src}${diagnostic(cause)}`, { cause });
+        throw new Error(`${via}${workflow.sourcePath}${at(binding.location)} schema ${src}${diagnostic(cause)}`, { cause });
       }
     }
-    const generated = generateWorkflow(workflow, {
-      runtimeModuleSpecifier: new URL("./generated-runtime.js", import.meta.url).href,
-      resolveExternalStepModule,
-      contracts,
-      links,
-      children,
-      child: workflow !== root,
-    });
-    if (resources) await checkResources(generated);
-    return generated;
+    bindings.push(contracts);
   }
-  return { entry: await compile(root, []), children, schemas };
+  return { bindings, schemas };
+}
+
+type Contracts = Awaited<ReturnType<typeof resolveSchemas>>;
+export type Program = {
+  entry: GeneratedWorkflow;
+  children: Map<string, GeneratedWorkflow>;
+  schemas: Map<string, string>;
+};
+
+export function generate({ definitions, contracts }: {
+  definitions: Definition[]; contracts: Contracts;
+}): Program {
+  const children = new Map<string, GeneratedWorkflow>();
+  for (const [index, { workflow, links, via }] of definitions.entries()) {
+    const child = index < definitions.length - 1;
+    try {
+      const generated = generateWorkflow(workflow, {
+        runtimeModuleSpecifier: new URL("../../generated-runtime.js", import.meta.url).href,
+        resolveExternalStepModule,
+        contracts: contracts.bindings[index],
+        links, children, child,
+      });
+      if (!child) return { entry: generated, children, schemas: contracts.schemas };
+      children.set(`child-${index}.gen.mjs`, generated);
+    } catch (cause) {
+      if (!via) throw cause;
+      throw new Error(via + workflow.sourcePath + diagnostic(cause), { cause });
+    }
+  }
+  throw new Error("Missing workflow root");
+}
+
+export async function validateResources({ definitions, program, resources }: {
+  definitions: Definition[]; program: Program; resources: boolean;
+}) {
+  if (!resources) return;
+  for (const [index, generated] of [...program.children.values(), program.entry].entries()) {
+    try {
+      await checkResources(generated);
+    } catch (cause) {
+      const { via, workflow } = definitions[index];
+      if (!via) throw cause;
+      throw new Error(via + workflow.sourcePath + diagnostic(cause), { cause });
+    }
+  }
 }
 
 function resolveExternalStepModule(

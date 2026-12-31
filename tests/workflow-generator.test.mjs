@@ -5,7 +5,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { generateWorkflow } from "../dist/workflow-generator.js";
+import { generateWorkflow } from "../dist/compiler/steps/workflow-generator.js";
 import { parseXml } from "../dist/language/xml.js";
 import { transformWorkflow } from "../dist/language/transform.js";
 import { CancellationError } from "../dist/kernel/cancellation.js";

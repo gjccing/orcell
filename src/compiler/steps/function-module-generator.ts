@@ -1,7 +1,7 @@
 import type {
   ExecutableNode,
   WorkflowNode,
-} from "./language/model.js";
+} from "../../language/model.js";
 
 export type FunctionModulePath = readonly number[];
 

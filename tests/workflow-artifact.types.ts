@@ -2,7 +2,7 @@ import type { WorkflowNode } from "../src/language/model.js";
 import {
   buildWorkflowArtifact,
   type WorkflowArtifact,
-} from "../src/workflow-artifact.js";
+} from "../src/compiler/index.js";
 
 const workflow: WorkflowNode = {
   kind: "workflow",

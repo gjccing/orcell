@@ -4,7 +4,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { generateFunctionModules } from "../dist/function-module-generator.js";
+import { generateFunctionModules } from "../dist/compiler/steps/function-module-generator.js";
 import { loadStepFunction } from "../dist/kernel/function-loader.js";
 import { parseXml } from "../dist/language/xml.js";
 import { transformWorkflow } from "../dist/language/transform.js";

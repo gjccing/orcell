@@ -7,7 +7,7 @@ import { buildWorkflow, runWorkflow, validateWorkflow } from "orcell";
 import { parseXml } from "../dist/language/xml.js";
 import { validateWorkflowStructure } from "../dist/language/semantics.js";
 import { transformWorkflow } from "../dist/language/transform.js";
-import { generateFunctionModules } from "../dist/function-module-generator.js";
+import { generateFunctionModules } from "../dist/compiler/steps/function-module-generator.js";
 
 function validate(xml) {
   return validateWorkflowStructure(parseXml(xml));

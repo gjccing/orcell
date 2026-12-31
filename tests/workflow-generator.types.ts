@@ -1,11 +1,11 @@
 import type { WorkflowNode } from "../src/language/model.js";
-import type { FunctionModulePlan } from "../src/function-module-generator.js";
+import type { FunctionModulePlan } from "../src/compiler/steps/function-module-generator.js";
 import {
   generateWorkflow,
   type ExternalStepModuleReference,
   type GeneratedWorkflow,
   type WorkflowGeneratorOptions,
-} from "../src/workflow-generator.js";
+} from "../src/compiler/steps/workflow-generator.js";
 
 const workflow: WorkflowNode = {
   kind: "workflow",

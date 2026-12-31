@@ -3,7 +3,7 @@ import {
   generateExpressionEvaluator,
   generateInputBindings,
   generateOutputBindings,
-} from "../src/expression-generator.js";
+} from "../src/compiler/steps/expression-generator.js";
 
 const inputs: readonly InputDefinition[] = [
   { name: "count", expression: "input.count + 1" },

@@ -1,0 +1,11 @@
+<workflow>
+  <input name="sourcePath"/>
+  <input name="resources">false</input>
+  <step id="model" src="./load.xml">
+    <input name="sourcePath">input.sourcePath</input>
+  </step>
+  <step src="./compile.xml">
+    <input name="workflow">nodes.model</input>
+    <input name="resources">input.resources</input>
+  </step>
+</workflow>

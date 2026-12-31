@@ -1,8 +1,8 @@
 import type { Expression } from "acorn";
-import { bindingLabel } from "./kernel/data-contract.js";
-import { assertValidExpression, wrapExpression } from "./language/expression.js";
-import type { SourceLocation } from "./language/xml.js";
-import type { InputDefinition, OutputDefinition } from "./language/model.js";
+import { bindingLabel } from "../../kernel/data-contract.js";
+import { assertValidExpression, wrapExpression } from "../../language/expression.js";
+import type { SourceLocation } from "../../language/xml.js";
+import type { InputDefinition, OutputDefinition } from "../../language/model.js";
 
 export function generateExpressionEvaluator(expression: string): string {
   assertValidExpression(expression);

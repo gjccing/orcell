@@ -17,7 +17,7 @@ import {
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { buildWorkflowArtifact } from "../dist/workflow-artifact.js";
+import { buildWorkflowArtifact } from "../dist/compiler/index.js";
 
 let fixtureSequence = 0;
 function fixtureStep(sourcePath, id, code, inputs = []) {

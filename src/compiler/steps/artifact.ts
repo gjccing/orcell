@@ -1,10 +1,10 @@
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { bindingLabel } from "./kernel/data-contract.js";
-import type { WorkflowNode } from "./language/model.js";
+import { bindingLabel } from "../../kernel/data-contract.js";
+import type { WorkflowNode } from "../../language/model.js";
 import type { GeneratedWorkflow } from "./workflow-generator.js";
-import { compileProgram } from "./workflow-source.js";
+import type { Program } from "./program.js";
 
 export type WorkflowArtifact = {
   readonly sourcePath: string;
@@ -14,15 +14,14 @@ export type WorkflowArtifact = {
 };
 
 const ENTRY_FILENAME = "workflow.gen.mjs";
-const MODULE_RESOLUTION_URL = new URL("./module-resolution.js", import.meta.url)
+const MODULE_RESOLUTION_URL = new URL("../../module-resolution.js", import.meta.url)
   .href;
 
-export async function buildWorkflowArtifact(
-  workflow: WorkflowNode,
-  outputDirectory: string,
-): Promise<WorkflowArtifact> {
-  const { entry, children, schemas } = await compileProgram(workflow);
-
+export async function writeArtifact({
+  inputs, program: { entry, children, schemas }, outputDirectory,
+}: {
+  inputs: WorkflowNode["inputs"]; program: Program; outputDirectory: string;
+}): Promise<WorkflowArtifact> {
   const parentDirectory = resolve(outputDirectory);
   await mkdir(parentDirectory, { recursive: true });
   const directory = await mkdtemp(join(parentDirectory, "artifact-"));
@@ -30,9 +29,9 @@ export async function buildWorkflowArtifact(
   try {
     const entryPath = resolve(directory, ENTRY_FILENAME);
     const entryUrl = pathToFileURL(entryPath).href;
-    const contractedInputs = workflow.inputs.filter(input => input.schema !== undefined);
+    const contractedInputs = inputs.filter(input => input.schema !== undefined);
     if (contractedInputs.length) {
-      const labels = contractedInputs.map(input => [input.name, bindingLabel(workflow.sourcePath, "input", input)]);
+      const labels = contractedInputs.map(input => [input.name, bindingLabel(entry.sourcePath, "input", input)]);
       await writeFile(entryPath + ".inputs.json", JSON.stringify(labels));
     }
     for (const [digest, module] of schemas) {
@@ -41,10 +40,10 @@ export async function buildWorkflowArtifact(
     for (const [file, child] of children) {
       await writeFile(join(directory, file), attachArtifactRegistration(child));
     }
-    await writeFile(entryPath, attachArtifactRegistration(entry, workflow.inputs.map(i => i.name)));
+    await writeFile(entryPath, attachArtifactRegistration(entry, inputs.map(i => i.name)));
 
     return {
-      sourcePath: workflow.sourcePath,
+      sourcePath: entry.sourcePath,
       directory,
       entryPath,
       entryUrl,
@@ -67,7 +66,7 @@ ${entrySource}`;
   if (!inputNames) return module;
   return `${module}
 if (isMain(import.meta)) {
-  const { runCli } = await import(${JSON.stringify(new URL("./cli.js", import.meta.url).href)});
+  const { runCli } = await import(${JSON.stringify(new URL("../../cli.js", import.meta.url).href)});
   await runCli({ url: import.meta.url, names: ${JSON.stringify(inputNames)}, run: runWorkflow });
 }
 `;

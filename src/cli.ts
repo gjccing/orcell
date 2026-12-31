@@ -13,8 +13,7 @@ import {
   XmlParseError,
   type InputValues,
 } from "./index.js";
-import { buildWorkflowArtifact } from "./workflow-artifact.js";
-import { loadWorkflow } from "./workflow-source.js";
+import { buildWorkflowArtifact, loadWorkflow } from "./compiler/index.js";
 
 const usage = `Usage: orcell validate <workflow.xml> [--resources]
        orcell build <workflow.xml>

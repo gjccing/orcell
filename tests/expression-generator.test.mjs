@@ -8,7 +8,7 @@ import {
   generateExpressionEvaluator,
   generateInputBindings,
   generateOutputBindings,
-} from "../dist/expression-generator.js";
+} from "../dist/compiler/steps/expression-generator.js";
 import { createContext } from "../dist/kernel/context.js";
 import { evaluateExpression } from "../dist/kernel/expression-evaluator.js";
 import {

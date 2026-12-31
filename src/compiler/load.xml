@@ -1,0 +1,18 @@
+<workflow>
+  <input name="sourcePath"/>
+  <step id="source" src="./steps/source.js" export="readSource">
+    <input name="sourcePath">input.sourcePath</input>
+  </step>
+  <step id="document" src="./steps/source.js" export="parse">
+    <input name="xml">nodes.source.xml</input>
+  </step>
+  <step src="./steps/source.js" export="validateStructure">
+    <input name="document">nodes.document</input>
+    <input name="path">nodes.source.path</input>
+  </step>
+  <step id="model" src="./steps/source.js" export="transform">
+    <input name="document">nodes.document</input>
+    <input name="path">nodes.source.path</input>
+  </step>
+  <output>nodes.model</output>
+</workflow>

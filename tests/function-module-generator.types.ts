@@ -5,7 +5,7 @@ import {
   type FunctionModule,
   type FunctionModulePath,
   type FunctionModulePlan,
-} from "../src/function-module-generator.js";
+} from "../src/compiler/steps/function-module-generator.js";
 
 const workflow: WorkflowNode = {
   kind: "workflow",

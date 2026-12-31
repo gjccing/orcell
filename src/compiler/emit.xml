@@ -1,0 +1,13 @@
+<workflow>
+  <input name="workflow"/>
+  <input name="outputDirectory"/>
+  <step id="program" src="./compile.xml">
+    <input name="workflow">input.workflow</input>
+  </step>
+  <step id="artifact" src="./steps/artifact.js" export="writeArtifact">
+    <input name="inputs">input.workflow.inputs</input>
+    <input name="program">nodes.program</input>
+    <input name="outputDirectory">input.outputDirectory</input>
+  </step>
+  <output>nodes.artifact</output>
+</workflow>

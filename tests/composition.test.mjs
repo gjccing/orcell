@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { transformWorkflow } from "../dist/language/transform.js";
 import { parseXml } from "../dist/language/xml.js";
-import { generateFunctionModules } from "../dist/function-module-generator.js";
+import { generateFunctionModules } from "../dist/compiler/steps/function-module-generator.js";
 import { replayRunEvents } from "orcell/events";
 import { buildWorkflow, CancellationError, runWorkflow, startWorkflow, validateWorkflow } from "orcell";
 

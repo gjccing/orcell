@@ -1,0 +1,12 @@
+<workflow>
+  <input name="sourcePath"/>
+  <input name="outputDirectory"/>
+  <step id="model" src="./load.xml">
+    <input name="sourcePath">input.sourcePath</input>
+  </step>
+  <step id="artifact" src="./emit.xml">
+    <input name="workflow">nodes.model</input>
+    <input name="outputDirectory">input.outputDirectory</input>
+  </step>
+  <output>nodes.artifact</output>
+</workflow>

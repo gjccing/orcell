@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { NodeInfo } from "./kernel/observability.js";
+import type { NodeInfo } from "../../kernel/observability.js";
 import type {
   ExecutableNode,
   InputDefinition,
@@ -7,7 +7,7 @@ import type {
   ScopeNode,
   StepNode,
   WorkflowNode,
-} from "./language/model.js";
+} from "../../language/model.js";
 import {
   generateInputBindings,
   generateOutputBindings,
