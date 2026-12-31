@@ -25,6 +25,10 @@ test("relocated compiler executes the changed XML and has no native fallback", a
   }
   await edit("compiler/build", "nodes.artifact</output>", "nodes.artifact.sourcePath</output>");
   await edit("compiler/validate", "input.resources", "true");
+  await edit("cli/validate", "Valid workflow", "Checked by XML");
+  await edit("cli/build", "nodes.artifact.entryPath", '"built by XML"');
+  await edit("cli/exec", "nodes.result</output>", '"42"</output>');
+  await edit("cli/status", "nodes.snapshot</output>", "nodes.snapshot.status</output>");
   const built = run("scripts/bootstrap.mjs");
   assert.equal(built.status, 0, built.stderr);
   for (const file of await readdir(join(cwd, "dist"), { recursive: true })) {
@@ -42,6 +46,22 @@ test("relocated compiler executes the changed XML and has no native fallback", a
   const validate = library('await validateWorkflow("test.xml")');
   assert.equal(validate.status, 1);
   assert.match(validate.stderr, /ENOENT.*absent.js/);
+  await writeFile(join(cwd, "ok.xml"), "<workflow><output>7</output></workflow>");
+  const cli = (cmd, file = "ok.xml") => {
+    const result = run("bin/orcell.mjs", cmd, file);
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  assert.equal(cli("validate"), "Checked by XML: " + join(cwd, "ok.xml"));
+  assert.equal(cli("build"), "built by XML");
+  assert.equal(cli("exec"), "42");
+  const logs = (await readdir(join(cwd, ".workflow"))).filter(f => f.endsWith(".jsonl"));
+  assert.equal(logs.length, 1);
+  const log = join(cwd, ".workflow", logs[0]);
+  assert.equal(cli("status", log), "completed");
+  const events = (await readFile(log, "utf8")).trim().split("\n").map(line => JSON.parse(line));
+  assert.equal(new Set(events.map(e => e.runId)).size, 1);
+  assert.ok(!events.some(e => e.type === "task.started"));
   await rm(join(cwd, "dist/compiler/build.gen.mjs"));
   const missing = library('await buildWorkflow("test.xml", "out")');
   assert.equal(missing.status, 1);

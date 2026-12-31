@@ -1,0 +1,8 @@
+<workflow>
+  <input name="sourcePath"/>
+  <step id="artifact" src="../compiler/build.xml">
+    <input name="sourcePath">input.sourcePath</input>
+    <input name="outputDirectory">".workflow"</input>
+  </step>
+  <output>nodes.artifact.entryPath</output>
+</workflow>

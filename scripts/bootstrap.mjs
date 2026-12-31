@@ -52,6 +52,9 @@ async function emit(entry) {
   }
 }
 
-for (const entry of ["compiler/load", "compiler/emit", "compiler/build", "compiler/validate"]) {
+for (const entry of [
+  "compiler/load", "compiler/emit", "compiler/build", "compiler/validate",
+  "cli/build", "cli/validate", "cli/exec", "cli/status",
+]) {
   await emit(entry);
 }

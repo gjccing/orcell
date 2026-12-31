@@ -1,0 +1,9 @@
+<workflow>
+  <input name="file"/>
+  <input name="runId"/>
+  <step id="snapshot" src="./steps.js" export="replay">
+    <input name="file">input.file</input>
+    <input name="runId">input.runId</input>
+  </step>
+  <output>nodes.snapshot</output>
+</workflow>
