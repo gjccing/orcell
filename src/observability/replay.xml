@@ -1,0 +1,15 @@
+<workflow>
+  <input name="path"/>
+  <input name="runId"/>
+  <input name="limit">Infinity</input>
+  <step id="snapshot" src="./steps.js" export="projectLog">
+    <input name="path">input.path</input>
+    <input name="runId">input.runId</input>
+    <input name="limit">input.limit</input>
+  </step>
+  <step src="./steps.js" export="requireSelection">
+    <input name="runId">input.runId</input>
+    <input name="sequence">nodes.snapshot.sequence</input>
+  </step>
+  <output>nodes.snapshot.terminal ? nodes.snapshot : { ...nodes.snapshot, status: "unknown" }</output>
+</workflow>

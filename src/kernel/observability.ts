@@ -2,7 +2,6 @@ import { assertJsonValue } from "./json-value.js";
 import type { ResourceOutcome } from "./resource-registry.js";
 import { captureConsole, type ConsoleLevel } from "./console-events.js";
 import { randomUUID } from "node:crypto";
-import type { RunStateProjector } from "../events.js";
 import { dirname } from "node:path";
 import { mkdirSync, createWriteStream, type WriteStream } from "node:fs";
 import { finished } from "node:stream/promises";
@@ -94,7 +93,7 @@ function message(error: unknown): string {
 
 export type RunMonitor = {
   runId: string;
-  projector: RunStateProjector;
+  projector: { apply(event: WorkflowEvent): void };
   listeners: Set<NonNullable<ObservationOptions["onEvent"]>>;
   autoPath: boolean;
 };

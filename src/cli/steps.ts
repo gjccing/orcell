@@ -3,7 +3,6 @@ import { syncBuiltinESMExports } from "node:module";
 import { startEntry, type EntryFunction } from "../workflow-run.js";
 import type { InputValues } from "../kernel/input-output.js";
 import { assertJsonValue } from "../kernel/json-value.js";
-import { replayRunEvents } from "../events.js";
 
 export class UsageError extends Error {}
 
@@ -69,8 +68,4 @@ export async function execute({ entryPath, input, includeValues }: {
     process.off("SIGINT", cancel);
     process.off("SIGTERM", cancel);
   }
-}
-
-export function replay({ file, runId }: { file: string; runId?: string }) {
-  return replayRunEvents(file, { runId });
 }
