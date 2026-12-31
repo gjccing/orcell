@@ -36,6 +36,14 @@ export type EntryFunction = (
   options: { signal?: AbortSignal; trace?: Trace; runtime: typeof runWithoutRuntimeContext },
 ) => Promise<unknown>;
 
+// A retained unsubscribe function must not keep a finished run or listener alive.
+function unsubscribeFrom(listeners: RunMonitor["listeners"], ref: WeakRef<NonNullable<ObservationOptions["onEvent"]>>) {
+  return () => {
+    const listener = ref.deref();
+    if (listener) listeners.delete(listener);
+  };
+}
+
 export function startEntry(
   entryPath: string,
   supplied: InputValues,
@@ -73,8 +81,9 @@ export function startEntry(
       return snapshot;
     },
     subscribe(listener) {
-      if (!done) listeners.add(listener);
-      return () => { listeners.delete(listener); };
+      if (done) return () => {};
+      listeners.add(listener);
+      return unsubscribeFrom(listeners, new WeakRef(listener));
     },
     abort(reason) {
       if (!done && !projector.isTerminal()) controller.abort(reason);

@@ -50,6 +50,7 @@ export type Task = {
   getStatus(): TaskStatus;
   snapshot(): TaskSnapshot;
 
+  backpressure?(): Promise<void> | undefined;
   recordCommit?(nodeId: string): void;
   start(): void;
   complete(result: unknown): void;
@@ -93,6 +94,7 @@ export function createTask(
   const task: Task = {
     taskId: identity.taskId,
     signal: controller.signal,
+    ...(trace && { backpressure: trace.backpressure }),
     ...(observation && { recordCommit: observation.committed }),
     getStatus() {
       return status;
@@ -144,6 +146,7 @@ export function createTask(
       }
 
       cancellation = toCancellationError(reason);
+      trace?.unblock();
       if (status === "pending") {
         status = "cancelled";
         settle();

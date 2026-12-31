@@ -91,6 +91,9 @@ export type RunMonitor = {
   autoPath: boolean;
 };
 
+// Cooperative watermark for serial sink writes, independent of snapshot history.
+const sinkWatermark = 64;
+
 export function createTrace(entryPath: string, options: ObservationOptions, monitor?: RunMonitor) {
   const { onEvent, logPath, includeValues, onLogError, eventSink } = options;
   if (!monitor && !onEvent && !eventSink && logPath === undefined) return undefined;
@@ -101,10 +104,31 @@ export function createTrace(entryPath: string, options: ObservationOptions, moni
   const stepSources = new Map<string, string>();
   let sequence = 0;
   let pending = Promise.resolve();
+  let queued = 0;
+  let draining = false;
+  let paused: Promise<void> | undefined;
+  let resume: (() => void) | undefined;
   let stream: WriteStream | undefined;
   let flushed: Promise<void> | undefined;
   let root: ContainerLifecycle | undefined;
   let rootCancellation: Extract<TaskOutcome, { status: "cancelled" }> | undefined;
+
+  // Share one pause across producers. A synchronous burst can overshoot the
+  // watermark. Never gate cancellation, disposal or event delivery itself.
+  function backpressure() {
+    if (!draining && queued < sinkWatermark) return;
+    return paused ??= new Promise<void>(resolve => { resume = resolve; });
+  }
+
+  function unblock() {
+    resume?.();
+    paused = resume = undefined;
+  }
+
+  function drained() {
+    draining = false;
+    if (queued < sinkWatermark) unblock();
+  }
 
   function report(error: unknown) {
     try {
@@ -122,7 +146,11 @@ export function createTrace(entryPath: string, options: ObservationOptions, moni
     try {
       if (monitor?.autoPath) mkdirSync(dirname(logPath), { recursive: true });
       stream = createWriteStream(logPath, { flags: "a", mode: 0o600 });
-      flushed = finished(stream).catch(report);
+      stream.on("drain", drained);
+      flushed = finished(stream, { cleanup: true }).catch(report).finally(() => {
+        stream?.off("drain", drained);
+        drained();
+      });
     } catch (error) {
       report(error);
     }
@@ -158,7 +186,7 @@ export function createTrace(entryPath: string, options: ObservationOptions, moni
     }
     if (stream?.writable) {
       try {
-        stream.write(serialize(event) + "\n");
+        if (!stream.write(serialize(event) + "\n")) draining = true;
       } catch (error) {
         report(error);
       }
@@ -166,7 +194,12 @@ export function createTrace(entryPath: string, options: ObservationOptions, moni
     if (eventSink) {
       try {
         const copy = structuredClone(event);
-        pending = pending.then(() => eventSink.write(copy)).catch(report);
+        queued++;
+        pending = pending.then(async () => {
+          try { await eventSink.write(copy); } catch (error) { report(error); }
+          queued--;
+          if (!draining && queued < sinkWatermark) unblock();
+        });
       } catch (error) {
         report(error);
       }
@@ -217,6 +250,7 @@ export function createTrace(entryPath: string, options: ObservationOptions, moni
 
   emit({ type: "workflow.started" });
   return {
+    backpressure, unblock,
     definition(sourcePath: string, nodes: NodeInfo[], definitionIdentity: string) {
       emit({ type: "workflow.definition", sourcePath, definitionIdentity, programIdentity: definitionIdentity, nodes, nodeVersion: process.version, pid: process.pid });
     },
@@ -227,7 +261,11 @@ export function createTrace(entryPath: string, options: ObservationOptions, moni
       let outputStart = 0;
       emit({ ...fields, type: "container.started" });
       return {
-        draining() { emit({ ...fields, type: "container.draining" }); },
+        backpressure,
+        draining() {
+          unblock();
+          emit({ ...fields, type: "container.draining" });
+        },
         outputStart() {
           outputStart = performance.now();
           emit({ ...fields, type: "output.started" });
@@ -307,6 +345,7 @@ export function createTrace(entryPath: string, options: ObservationOptions, moni
     finish(outcome: Exclude<TaskOutcome, { status: "cancelled" }>) {
       recording?.close();
       const status = root?.getStatus() === "cancelled" ? "cancelled" : outcome.status;
+      root = undefined;
       emit({ type: `workflow.${status}`, durationMs: performance.now() - start },
         status === "cancelled" ? rootCancellation : outcome);
     },

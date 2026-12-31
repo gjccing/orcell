@@ -95,7 +95,9 @@ export function createResourceRegistry(trace?: ContainerTrace): ResourceRegistry
 
     record.observation?.end(outcome);
     resources.delete(record);
-    record.resolve(outcome);
+    const pause = !admissionClosed && trace?.backpressure();
+    if (pause) void pause.then(() => record.resolve(outcome));
+    else record.resolve(outcome);
     notifyChange();
   }
 

@@ -163,6 +163,8 @@ async function executeTask(
   publishDefaultResult: boolean,
   getOwner?: () => RuntimeOwner,
 ): Promise<void> {
+  const pause = !task.signal.aborted && task.backpressure?.();
+  if (pause) await pause;
   if (task.getStatus() === "cancelled") {
     return;
   }

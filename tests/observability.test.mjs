@@ -566,3 +566,105 @@ test("an already imported Step with unobserved source is explicitly unavailable"
   await handle.result;
   assert.equal(handle.getRunSnapshot().tasks[0].stepIdentity, "unavailable");
 });
+
+test("slow serial writes preserve sequence, bounded history, flush and JSONL replay", async t => {
+  const { entry, logPath } = await fixture(t, `
+    <step id="driver" src="./driver.mjs"/>
+    <step id="work" src="./work.mjs"/>
+    <output>nodes.driver</output>`, {
+    "driver.mjs": `import { invoke, wait, releaseTask, unschedule } from "orcell/runtime";
+      export default async () => {
+        unschedule("work");
+        for (let i = 0; i < 2000; i++) {
+          const id = invoke("work");
+          await wait(id);
+          releaseTask(id);
+        }
+        return 42;
+      }`,
+    "work.mjs": 'export default () => "x".repeat(1024);',
+  });
+  let written = 0, lag = 0;
+  const errors = [], end = [];
+  const handle = startWorkflow(entry, {}, {
+    logPath, historyLimit: 3, includeValues: true,
+    onEvent(e) { lag = Math.max(lag, e.sequence - written); },
+    onLogError(error) { errors.push(error.message); },
+    eventSink: {
+      async write(e) {
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(e.sequence, ++written);
+        if (written === 120) throw new Error("one write failed");
+        if (e.type === "workflow.completed") end.push(e.type);
+      },
+      flush() { end.push("flush"); },
+      close() { end.push("close"); },
+    },
+  });
+  assert.equal(await handle.result, 42);
+  assert.deepEqual(errors, ["one write failed"]);
+  assert.deepEqual(end, ["workflow.completed", "flush", "close"]);
+  assert.ok(lag < 100, `peak backlog ${lag}`);
+  const live = handle.getRunSnapshot();
+  assert.equal(live.totals.tasks.completed, 2001);
+  assert.equal(live.tasks.length, 3);
+  assert.equal(live.history.length, 3);
+  assert.equal(live.sequence, written);
+  assert.deepEqual(await replayRunEvents(logPath, { limit: 3 }), live);
+});
+
+test("a blocked sink cannot prevent abort and resource disposal before final flush", async t => {
+  const { entry } = await fixture(t, '<step src="./setup.mjs"/>', {
+    "setup.mjs": `import { retain, getSignal } from "orcell/runtime";
+      export default async () => {
+        retain(() => {});
+        for (let i = 0; i < 500 && !getSignal().aborted; i++) await retain(() => {})();
+      }`,
+  });
+  const gate = Promise.withResolvers();
+  const ready = Promise.withResolvers();
+  const cleaned = Promise.withResolvers();
+  let released = 0;
+  const handle = startWorkflow(entry, {}, {
+    logPath: false, historyLimit: 0,
+    eventSink: { write: () => gate.promise },
+    onEvent(e) {
+      if (e.sequence === 64) ready.resolve();
+      if (e.type === "resource.released") {
+        released++;
+        if (e.resourceId === 0) cleaned.resolve();
+      }
+    },
+  });
+  try {
+    await ready.promise;
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(released > 0 && released < 500);
+    handle.abort("stop");
+    await cleaned.promise;
+  } finally {
+    gate.resolve();
+  }
+  await assert.rejects(handle.result, CancellationError);
+  assert.equal(handle.getRunSnapshot().terminal.type, "workflow.cancelled");
+});
+
+test("JSONL open failure unblocks a producer already over the stream watermark", async t => {
+  const { startEntry } = await import("../dist/workflow-run.js");
+  const { createWorkflowInstance } = await import("../dist/runtime/container-instance.js");
+  const { dir } = await fixture(t);
+  const errors = [];
+  const handle = startEntry("stream.xml", {}, {
+    logPath: join(dir, "missing", "run.jsonl"), includeValues: true,
+    onLogError: error => errors.push(error.code),
+  }, async (_, { trace }) => {
+    const owner = createWorkflowInstance("stream.xml", trace);
+    trace.input(() => "x".repeat(1024 * 1024));
+    owner.registry.register({ key: "work", kind: "step", execute: () => 1 });
+    await Promise.resolve();
+    return owner.lifecycle.run({ resolveOutput: () => 42 });
+  });
+  assert.equal(await handle.result, 42);
+  assert.deepEqual(errors, ["ENOENT"]);
+  assert.equal(handle.getRunSnapshot().totals.tasks.completed, 1);
+});
