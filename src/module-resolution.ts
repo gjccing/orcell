@@ -49,16 +49,27 @@ function ensureResolutionHook(): void {
     return;
   }
 
+  // On older Node versions, a synchronous load hook rejects the empty
+  // CommonJS source that an async host loader may legitimately return.
+  // Leave loading entirely to preloaded hosts there, reporting opaque sources.
+  const preloaded = /(?:^|\s)(?:--(?:experimental-)?loader|--import|--require|-r)(?:=|\s|$)/.test(
+    [process.env.NODE_OPTIONS, ...process.execArgv].join(" "),
+  );
+  if (!preloaded || Number(process.versions.node.split(".")[0]) >= 24) {
+    registerHooks({
+      load(url, context, nextLoad) {
+        const loaded = nextLoad(url, context);
+        const source = loaded.source;
+        if (stepSources.has(url) && source != null) {
+          const bytes = source instanceof ArrayBuffer ? new Uint8Array(source) : source;
+          stepSources.set(url, createHash("sha256").update(bytes).digest("hex"));
+        }
+        return loaded;
+      },
+    });
+  }
+
   registerHooks({
-    load(url, context, nextLoad) {
-      const loaded = nextLoad(url, context);
-      const source = loaded.source;
-      if (stepSources.has(url) && source != null) {
-        const bytes = source instanceof ArrayBuffer ? new Uint8Array(source) : source;
-        stepSources.set(url, createHash("sha256").update(bytes).digest("hex"));
-      }
-      return loaded;
-    },
     resolve(specifier, context, nextResolve) {
       const parentURL = context.parentURL;
       if (parentURL === undefined) {

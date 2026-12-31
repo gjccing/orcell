@@ -99,3 +99,15 @@ test("resource checks honor a host-resolved local file without loading it", asyn
   const result = run("validate", options, "--resources");
   assert.equal(result.status, 0, result.stderr);
 });
+
+test("async host loaders can delegate CommonJS loading to Node", async t => {
+  const run = await host(t, {
+    "preload.mjs": 'import { register } from "node:module"; register("./async.mjs", import.meta.url);',
+    "async.mjs": "export async function load(url, context, next) { return next(url, context); }",
+    "workflow.xml": '<workflow><step id="c" src="./step.cjs"/><output>nodes.c</output></workflow>',
+    "step.cjs": "module.exports = () => 42;",
+  });
+  const result = run("exec", "--import=./preload.mjs");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "42\n");
+});

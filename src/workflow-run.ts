@@ -33,7 +33,7 @@ export type WorkflowStartOptions = Omit<WorkflowRunOptions, "logPath"> & {
 
 export type EntryFunction = (
   supplied: InputValues,
-  options: { signal?: AbortSignal; trace?: Trace },
+  options: { signal?: AbortSignal; trace?: Trace; runtime: typeof runWithoutRuntimeContext },
 ) => Promise<unknown>;
 
 export function startEntry(
@@ -103,12 +103,13 @@ async function executeWorkflow(
     const trace = createTrace(path, options, monitor);
     try {
       const input = snapshotInputValues(supplied);
-      const run = entry ?? (await import(pathToFileURL(path).href)).default;
+      const run: EntryFunction = entry ?? (await import(pathToFileURL(path).href)).default;
       if (typeof run !== "function") {
         throw new Error("Workflow entry default export must be a function");
       }
 
       const result = await run(input, {
+        runtime: runWithoutRuntimeContext,
         ...(signal && { signal }),
         ...(trace && { trace }),
       });
