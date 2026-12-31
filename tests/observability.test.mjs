@@ -477,3 +477,37 @@ test("a failed auto log directory and throwing listeners leave live results inta
   assert.ok(errors.includes("broken subscriber"));
   assert.equal(await readFile(file, "utf8"), "keep");
 });
+
+test("non-JSON input and output are marked across JSONL and replay without mutating live data", async t => {
+  const { entry, logPath, read } = await fixture(t, `
+    <input name="data"/>
+    <step id="echo" src="echo.mjs"><input name="data">input.data</input></step>
+    <output>nodes.echo</output>`, { "echo.mjs": "export default ({data}) => data" });
+  const shared = {};
+  const cycle = {};
+  cycle.self = cycle;
+  for (const data of [9n, new Map([[1, 2]]), new Set([3]), new Date(123), undefined,
+    NaN, Infinity, -Infinity, -0, cycle, [shared, shared], new Array(1), new Uint8Array(4)]) {
+    await writeFile(logPath, "");
+    const errors = [];
+    const handle = startWorkflow(entry, { data }, {
+      logPath, includeValues: true, onLogError: e => errors.push(e),
+    });
+    assert.deepEqual(await handle.result, data);
+    assert.deepEqual(handle.getRunSnapshot().terminal.output, data);
+    const events = await read();
+    const omitted = events.filter(e => e.valuesOmitted);
+    assert.equal(errors.length, 4);
+    assert.deepEqual(omitted.map(e => e.type),
+      ["workflow.input", "task.input", "task.completed", "workflow.completed"]);
+    for (const event of omitted) {
+      assert.ok(event.omissionReason);
+      assert.ok(!("input" in event || "output" in event));
+    }
+    const replay = await replayRunEvents(logPath);
+    assert.deepEqual(replay.history, events);
+    assert.equal(replay.tasks[0].inputOmitted, omitted[1].omissionReason);
+    assert.equal(replay.tasks[0].outputOmitted, omitted[2].omissionReason);
+    assert.equal(replay.terminal.valuesOmitted, true);
+  }
+});

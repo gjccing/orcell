@@ -60,6 +60,8 @@ export type TaskRecord = TaskIdentity & Execution & {
   committed: boolean;
   input?: unknown;
   output?: unknown;
+  inputOmitted?: string;
+  outputOmitted?: string;
 };
 
 export type ContainerRecord = Execution & {
@@ -200,7 +202,10 @@ export class RunStateProjector {
       case "task.input":
       case "context.node.committed": {
         const record = this.tasks.active.get(e.taskId);
-        if (record && e.type === "task.input") record.input = e.input;
+        if (record && e.type === "task.input") {
+          if (e.valuesOmitted) record.inputOmitted = e.omissionReason ?? "omitted";
+          else record.input = e.input;
+        }
         if (record && e.type === "context.node.committed") record.committed = true;
         break;
       }
@@ -250,7 +255,8 @@ export class RunStateProjector {
             node.failedTaskId = e.taskId;
             node.firstError = e.error;
           }
-          if ("output" in e) record.output = e.output;
+          if (e.valuesOmitted) record.outputOmitted = e.omissionReason ?? "omitted";
+          else if ("output" in e) record.output = e.output;
           this.tasks.finish(e.taskId, record, status, e, this.limit);
         }
         // Fail-fast shutdown can cancel siblings after the original failure.

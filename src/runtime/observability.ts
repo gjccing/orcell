@@ -1,3 +1,4 @@
+import { assertJsonValue } from "../json-value.js";
 import type { ResourceOutcome } from "./resource-registry.js";
 import { captureConsole, type ConsoleLevel } from "./console-events.js";
 import { randomUUID } from "node:crypto";
@@ -56,6 +57,7 @@ export type WorkflowEvent = Readonly<EventData & {
   error?: string;
   reason?: string;
   valuesOmitted?: boolean;
+  omissionReason?: string;
 }>;
 
 export type EventSink = {
@@ -126,13 +128,13 @@ export function createTrace(entryPath: string, options: ObservationOptions, moni
 
   function serialize(event: WorkflowEvent): string {
     try {
+      if ("input" in event && !event.valuesOmitted) assertJsonValue(event.input);
+      if ("output" in event) assertJsonValue(event.output);
       return JSON.stringify(event);
     } catch (error) {
-      // Structured-cloneable data can contain cycles or BigInt. Preserve the
-      // event and its correlation fields even when JSON cannot encode values.
       report(error);
       return JSON.stringify({
-        ...event, input: undefined, output: undefined, valuesOmitted: true,
+        ...event, input: undefined, output: undefined, valuesOmitted: true, omissionReason: message(error),
       });
     }
   }
@@ -176,7 +178,7 @@ export function createTrace(entryPath: string, options: ObservationOptions, moni
     }
   }
 
-  function emit(data: EventData, outcome?: TaskOutcome) {
+  function emit(data: EventData & Pick<WorkflowEvent, "valuesOmitted" | "omissionReason">, outcome?: TaskOutcome) {
     const metadata = {
       schemaVersion: 2 as const,
       runId,
@@ -203,7 +205,7 @@ export function createTrace(entryPath: string, options: ObservationOptions, moni
           deliver({ ...metadata, output: structuredClone(outcome.result) });
         } catch (error) {
           report(error);
-          deliver(metadata);
+          deliver({ ...metadata, valuesOmitted: true, omissionReason: message(error) });
         }
       } else {
         deliver(metadata);
@@ -258,13 +260,14 @@ export function createTrace(entryPath: string, options: ObservationOptions, moni
       root = lifecycle;
     },
     input: includeValues ? (read: () => unknown) => {
+      const taskId = getRuntimeContext()?.taskId;
+      const fields = taskId === undefined
+        ? { type: "workflow.input" as const }
+        : { type: "task.input" as const, taskId };
       try {
-        const taskId = getRuntimeContext()?.taskId;
-        const input = structuredClone(read());
-        emit(taskId === undefined
-          ? { type: "workflow.input", input }
-          : { type: "task.input", taskId, input });
+        emit({ ...fields, input: structuredClone(read()) });
       } catch (error) {
+        emit({ ...fields, input: undefined, valuesOmitted: true, omissionReason: message(error) });
         runWithoutRuntimeContext(() => queueMicrotask(() => report(error)));
       }
     } : undefined,

@@ -215,3 +215,16 @@ test("exec distinguishes omitted results from user data and workflow failure", a
     $orcell: "value", value: { $orcell: "omitted" },
   });
 });
+
+test("exec and status agree on unsupported nested values without a false failure", async t => {
+  const { run } = await workspace(t, '<output>({ x: [new Date(0)] })</output>');
+  const result = run("exec", file, "--include-values");
+  assert.equal(result.status, 0, result.stderr);
+  const value = JSON.parse(result.stdout);
+  assert.equal(value.$orcell, "omitted");
+  assert.match(value.reason, /Date/);
+  const { terminal } = JSON.parse(run("status", logPath(result.stderr)).stdout);
+  assert.equal(terminal.type, "workflow.completed");
+  assert.equal(terminal.valuesOmitted, true);
+  assert.equal(terminal.omissionReason, value.reason);
+});

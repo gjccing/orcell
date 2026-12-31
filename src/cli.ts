@@ -2,6 +2,7 @@ import { Console } from "node:console";
 import { syncBuiltinESMExports } from "node:module";
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { assertJsonValue } from "./json-value.js";
 import { pinCliRuntime } from "./module-resolution.js";
 import { replayRunEvents } from "./events.js";
 import {
@@ -48,13 +49,13 @@ function parseInputs(json: string | undefined, args: string[], names: string[]):
 
 function encodeResult(value: unknown): string {
   try {
-    if (value === undefined) throw new TypeError("undefined");
+    assertJsonValue(value);
     if (value && typeof value === "object" && Object.hasOwn(value, "$orcell")) {
       return JSON.stringify({ $orcell: "value", value });
     }
     return JSON.stringify(value);
   } catch (error) {
-    return JSON.stringify({ $orcell: "omitted", reason: String(error) });
+    return JSON.stringify({ $orcell: "omitted", reason: error instanceof Error ? error.message : String(error) });
   }
 }
 
