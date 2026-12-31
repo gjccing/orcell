@@ -20,7 +20,7 @@ export async function buildWorkflowArtifact(
   workflow: WorkflowNode,
   outputDirectory: string,
 ): Promise<WorkflowArtifact> {
-  const { entry, children } = await compileProgram(workflow);
+  const { entry, children, schemas } = await compileProgram(workflow);
 
   const parentDirectory = resolve(outputDirectory);
   await mkdir(parentDirectory, { recursive: true });
@@ -29,6 +29,9 @@ export async function buildWorkflowArtifact(
   try {
     const entryPath = resolve(directory, ENTRY_FILENAME);
     const entryUrl = pathToFileURL(entryPath).href;
+    for (const [digest, module] of schemas) {
+      await writeFile(join(directory, `schema-${digest}.gen.mjs`), module);
+    }
     for (const [file, child] of children) {
       await writeFile(join(directory, file), attachArtifactRegistration(child));
     }

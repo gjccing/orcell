@@ -26,6 +26,7 @@ export type ExternalStepModuleReference = {
 };
 
 export type WorkflowGeneratorOptions = {
+  readonly contracts?: ReadonlyMap<string, string>;
   readonly child?: boolean;
   readonly children?: ReadonlyMap<string, GeneratedWorkflow>;
   readonly links?: ReadonlyMap<StepNode, string>;
@@ -59,12 +60,15 @@ export function generateWorkflow(
   assertOptions(options);
 
   const modules = generateFunctionModules(workflow);
+  const identity = createHash("sha256").update(JSON.stringify(workflow));
+  for (const contract of options.contracts ?? []) identity.update(JSON.stringify(contract));
   const state: GenerationState = {
-    definitionIdentity: createHash("sha256").update(JSON.stringify(workflow)).digest("hex"),
+    definitionIdentity: identity.digest("hex"),
     sourcePath: workflow.sourcePath,
     modulesByPath: indexModules(modules),
     options,
-    declarations: [],
+    declarations: [...new Set(options.contracts?.values())].map(digest =>
+      `import schema_${digest} from "./schema-${digest}.gen.mjs";`),
     catalog: [],
   };
 

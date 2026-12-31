@@ -4,8 +4,13 @@
   "private": true,
   "description": "Orcell",
   "type": "module",
-  "files": ["bin", "dist"],
-  "bin": { "orcell": "./bin/orcell.mjs" },
+  "files": [
+    "bin",
+    "dist"
+  ],
+  "bin": {
+    "orcell": "./bin/orcell.mjs"
+  },
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -35,6 +40,7 @@
   },
   "dependencies": {
     "@xmldom/xmldom": "^0.9.12",
-    "acorn": "^8.19.2"
+    "acorn": "^8.19.2",
+    "ajv": "^8.21.0"
   }
 }

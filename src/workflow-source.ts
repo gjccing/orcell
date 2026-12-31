@@ -2,7 +2,7 @@ import { access, constants, readFile, realpath, stat } from "node:fs/promises";
 import { isBuiltin } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { dirname, isAbsolute, resolve } from "node:path";
-import type { ExecutableNode, StepNode, WorkflowNode } from "./core-model.js";
+import type { ExecutableNode, InputDefinition, OutputDefinition, ScopeNode, StepNode, WorkflowNode } from "./core-model.js";
 import { resolveFromWorkflow } from "./module-resolution.js";
 import { transformWorkflow } from "./model-transform.js";
 import type { StructureIssue } from "./structure-validate.js";
@@ -48,6 +48,21 @@ function* references(children: ExecutableNode[]): Generator<StepNode> {
   }
 }
 
+function* dataBindings(
+  node: WorkflowNode | ScopeNode | StepNode,
+): Generator<InputDefinition | OutputDefinition> {
+  yield* node.inputs;
+  if (node.kind === "step") return;
+  yield* node.outputs;
+  for (const child of node.children) yield* dataBindings(child);
+}
+
+function schemaPath(src: string, sourcePath: string) {
+  if (/^file:/i.test(src)) return fileURLToPath(new URL(src));
+  if (isAbsolute(src) || /^\.{1,2}[\\/]/.test(src)) return resolve(dirname(sourcePath), src);
+  throw new Error("Expected an explicit local schema path or file URL");
+}
+
 function at(location?: SourceLocation) {
   return location ? `:${location.line}:${location.column}` : "";
 }
@@ -65,6 +80,8 @@ export async function compileProgram(root: WorkflowNode, resources = false) {
   type Dependency = { canonical: string; file: string; children: Dependency[] };
   const completed = new Map<string, Dependency>();
   const active = new Set<string>();
+  const schemaCache = new Map<string, string>();
+  const schemas = new Map<string, string>();
 
   // A previously compiled subtree can contain a symlink to a new caller.
   function checkCached(node: Dependency, visited: Set<Dependency>, path: string[]) {
@@ -112,9 +129,29 @@ export async function compileProgram(root: WorkflowNode, resources = false) {
         throw new Error(`${workflow.sourcePath}${at(step.location)} -> ${target}${diagnostic(cause)}`, { cause });
       }
     }
+    const contracts = new Map<string, string>();
+    for (const binding of dataBindings(workflow)) {
+      const src = binding.schema;
+      if (src === undefined || contracts.has(src)) continue;
+      try {
+        const path = schemaPath(src, workflow.sourcePath);
+        let digest = schemaCache.get(path);
+        if (!digest) {
+          const { compileSchema } = await import("./schema-compiler.js");
+          const compiled = await compileSchema(path);
+          digest = compiled.digest;
+          schemas.set(digest, compiled.module);
+          schemaCache.set(path, digest);
+        }
+        contracts.set(src, digest);
+      } catch (cause) {
+        throw new Error(`${workflow.sourcePath}${at(binding.location)} schema ${src}${diagnostic(cause)}`, { cause });
+      }
+    }
     const generated = generateWorkflow(workflow, {
       runtimeModuleSpecifier: new URL("./generated-runtime.js", import.meta.url).href,
       resolveExternalStepModule,
+      contracts,
       links,
       children,
       child: workflow !== root,
@@ -122,7 +159,7 @@ export async function compileProgram(root: WorkflowNode, resources = false) {
     if (resources) await checkResources(generated);
     return generated;
   }
-  return { entry: await compile(root, []), children };
+  return { entry: await compile(root, []), children, schemas };
 }
 
 function resolveExternalStepModule(
