@@ -58,6 +58,21 @@ artifact/
   child-0.gen.mjs  (when referenced)
 ```
 
+### Compiled data contracts
+
+The compiler resolves each enabled schema relative to its declaring XML's logical
+path and prepares it once per resolved path per build. Ajv 8 checks the 2020-12
+meta-schema and emits standalone modules. Equal source digests share an artifact
+module, including across child definitions. Validators run synchronously and
+inspect only the bound value. A schema-free program never loads the Ajv compiler.
+The generated modules resolve any Ajv runtime helpers from the compiler installation.
+
+For an entry with contracted inputs, the artifact includes a small input-label
+index. The host reads it before its first synchronous copy of caller arguments
+so structured cloning cannot erase a non-JSON prototype or field before the
+binding diagnoses it. Explicit invocations use labels on the registered node.
+A failed capture is reported when that binding is reached, after argument preflight.
+
 ## Container and task model
 
 The entry workflow owns the root container. Every scope or referenced workflow invocation creates a fresh container with the same lifecycle implementation. A workflow step forwards its task signal and awaits the entire child lifecycle, including background work and resource cleanup. Child execution and cleanup failures propagate through the calling task. The child starts with the caller's runtime binding cleared. Each child task receives its own owner's binding.
@@ -123,6 +138,30 @@ MVP failure policy is fail-fast. Any unhandled failure in a step, scope, input/o
 
 JavaScript cancellation is cooperative in one process. A runtime must not claim that an arbitrary promise or CPU-bound function is forcibly terminated merely by sending a cancellation signal. Worker/process termination, cross-process transport, exact cleanup timeout/failure precedence, and durable execution are not part of the Phase 1 interface decisions.
 
+### External event ownership
+
+A setup step can remove a handler from the default schedule with `unschedule`,
+bind an external callback with `bindCallback`, and `retain` its cleanup before
+returning. The resource registry keeps the owner running after setup completes.
+The callback restores the original task binding. While its owner is running it
+can `invoke` a fresh handler, `wait` for the isolated result and `releaseTask`
+in a finally block. Each workflow handler creates a child context and task registry.
+The setup task's `getSignal` identifies that task. Long-lived host listeners
+must use the retained cleanup for container shutdown.
+
+Closing stops invocation admission before cancelling outstanding work and
+disposing resources. `cancel` requests cancellation of a specific owned task
+and waits for settlement. Handlers observe their own signal. The container
+waits for cooperative task completion and registered asynchronous cleanup.
+A host callback is outside the managed task list, so the host owns any pending
+I/O and promise handling around invocation. Unreleased terminal outcomes remain
+available for repeated waits until owner termination.
+
+The host defines request parsing, responses, timer intervals, scheduling and
+file-event filtering. The core supplies binding, task identity, cancellation,
+result release and lifecycle events. A future macro could express the repeated
+setup, dispatch and release sequence using these operations.
+
 ## Current host and observability contracts
 
 These are implementation constraints for development, not user-facing reference guides. Public signatures and regression tests remain in `src/` and `tests/`.
@@ -131,7 +170,7 @@ These are implementation constraints for development, not user-facing reference 
 - CLI `validate` checks XML, structure and expressions without executing Step modules. Optional `validate <workflow.xml> --resources` or `validateWorkflow(path, { resources: true })` resolves enabled Step references from the XML under host ESM conditions. Built-ins must exist and file targets must be readable regular files. Other loader URLs are reported as unverifiable. It does not import modules or check their syntax, dependencies or exports. Files may change before execution. `exec` builds and runs; positional inputs are strings and named `--input` arguments are JSON. `status` replays JSONL. Current exit codes: success 0, error 1, invalid usage 2, cooperative cancellation 130. SIGINT/SIGTERM request cooperative cancellation. CLI `exec` reserves stdout for a single JSON result line, including quoted strings. Standard console methods and the log path go to stderr. Direct stream writes and subprocesses remain the caller’s responsibility. A failed run writes no result. Only a cancelled terminal event maps to 130. Output delivery failures after completion report `ORCELL_OUTPUT_ERROR` on stderr and exit 1 without changing the workflow outcome.
 - The host executes trusted JavaScript with process permissions. Context isolation is not sandboxing; process globals and native ESM module state are shared.
 - `startWorkflow()` returns a `RunHandle` immediately and logs to `.workflow/` by default. `runWorkflow()` does not log by default. Explicit `logPath` takes precedence over `logDirectory`; `logPath: false` disables file logs. The host waits for file closure and reports logging errors separately from the workflow outcome.
-- Events use schema v2, unique run IDs, increasing sequences and UTC timestamps. Task IDs distinguish repeated invocations; node keys identify static nodes. `workflow.definition` includes source positions and `definitionIdentity`, the SHA-256 of the JSON compiled model including source path. Legacy `programIdentity` remains an alias for that definition only. One root definition event catalogs all reachable nodes with their source path, location and owning definition identity. Root keys retain their index paths. Child keys prefix local paths with the owning definition identity. Each XML call site records its `src`, child source path and child definition identity. Repeated calls share static nodes. A child container links its instance and definition to the parent instance and calling task, using the root trace, sequence and sink. Only the root attaches its lifecycle and emits workflow-level events. Module steps record their `src` and effective `export` (defaulting to `default`). Replay preserves missing export names in older logs. Compare each executed Step’s terminal task `stepIdentity` separately. It hashes the direct module source returned by the Node load hook (SHA-256), retaining the digest across ESM cache hits. A preloaded or opaque module may report `unavailable`. Node 22/23 and Node 24 through 24.3 with startup preload or loader flags skips the source observer because synchronous hooks can reject the empty CommonJS source returned by asynchronous loaders. No Step identity is promised before a load attempt or for older artifacts/logs. These identifiers exclude transitive imports, other loader transformations, environment, inputs and runtime versions. Equality cannot prove complete program equivalence.
+- Events use schema v2, unique run IDs, increasing sequences and UTC timestamps. Task IDs distinguish repeated invocations; node keys identify static nodes. `workflow.definition` includes source positions and `definitionIdentity`, the SHA-256 of the JSON compiled model including source path and, when present, its local schema references and source digests. Legacy `programIdentity` remains an alias for that definition only. One root definition event catalogs all reachable nodes with their source path, location and owning definition identity. Root keys retain their index paths. Child keys prefix local paths with the owning definition identity. Each XML call site records its `src`, child source path and child definition identity. Repeated calls share static nodes. A child container links its instance and definition to the parent instance and calling task, using the root trace, sequence and sink. Only the root attaches its lifecycle and emits workflow-level events. Module steps record their `src` and effective `export` (defaulting to `default`). Replay preserves missing export names in older logs. Compare each executed Step’s terminal task `stepIdentity` separately. It hashes the direct module source returned by the Node load hook (SHA-256), retaining the digest across ESM cache hits. A preloaded or opaque module may report `unavailable`. Node 22/23 and Node 24 through 24.3 with startup preload or loader flags skips the source observer because synchronous hooks can reject the empty CommonJS source returned by asynchronous loaders. No Step identity is promised before a load attempt or for older artifacts/logs. These identifiers exclude transitive imports, other loader transformations, environment, inputs and runtime versions. Equality cannot prove complete program equivalence.
 - After a referenced workflow binds its supplied inputs and defaults, schema v2 can emit `container.input` with the child's `instanceId` and effective input. The calling task's `task.input` contains the prepared step arguments. The projector attaches effective input to the container record. With JSONL enabled, the live container record and replay use the same persisted input or `inputOmitted` reason. Older logs leave these optional fields absent.
 - Value snapshots are opt-in (`includeValues`). Runtime values and live events retain structured-clone types. CLI results and JSONL accept JSON trees of null, booleans, strings, finite numbers except negative zero, dense arrays and plain records. A non-JSON member (including undefined, BigInt, Map, Set, Date, cycles and aliases) omits the whole affected value. A completed CLI run still exits 0 and returns `{"$orcell":"omitted","reason":"…"}`. Data with an own top-level `$orcell` key is escaped as `{"$orcell":"value","value":…}`. JSONL keeps event metadata, `valuesOmitted: true` and `omissionReason`, and reports the encoding error. Replay preserves these markers and projects task `inputOmitted` or `outputOmitted`. Older logs cannot recover lost types. Console capture is independent, preserves terminal output and uses Node console diagnostics within the task binding (including bound callbacks), not direct streams or subprocess output. Log data and errors can contain secrets.
 - Event snapshots are isolated from execution and subscriptions start delivery in order outside the task binding. Subscriber promises do not block execution; `eventSink` writes, flush and close are awaited. Sinks must settle independently of the workflow. When JSONL signals backpressure or serial sink writes accumulate, producers can pause before starting managed tasks and after resource cleanup. Cancellation and draining wake paused producers. Delivery stays ordered and terminal flush waits for pending writes. This is cooperative flow control. Synchronous bursts, concurrent producers, individual large values and promises owned by subscribers have no fixed memory bound. A sink that never settles can prevent progress or final flush.
