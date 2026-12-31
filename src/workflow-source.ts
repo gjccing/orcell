@@ -1,7 +1,9 @@
 import { access, constants, readFile, stat } from "node:fs/promises";
+import { isBuiltin } from "node:module";
 import { fileURLToPath } from "node:url";
 import { resolve } from "node:path";
 import type { WorkflowNode } from "./core-model.js";
+import { resolveFromWorkflow } from "./module-resolution.js";
 import { transformWorkflow } from "./model-transform.js";
 import type { StructureIssue } from "./structure-validate.js";
 import { generateArtifact, resolveExternalStepModule } from "./workflow-artifact.js";
@@ -40,7 +42,13 @@ export async function validateWorkflow(
   if (!resources) return;
 
   for (const step of modules.modules) {
-    const path = fileURLToPath(resolveExternalStepModule(step));
+    const url = resolveFromWorkflow(resolveExternalStepModule(step), step.sourcePath);
+    if (isBuiltin(url)) continue;
+    if (url.startsWith("node:")) throw new Error(`Unknown Node.js built-in: ${url}`);
+    if (!url.startsWith("file:")) {
+      throw new Error(`Cannot statically verify Step resource ${step.src} resolved to ${url}`);
+    }
+    const path = fileURLToPath(url);
     if (!(await stat(path)).isFile()) {
       throw new Error(`Step resource is not a regular file: ${path}`);
     }

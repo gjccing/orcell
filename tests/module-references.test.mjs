@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { buildWorkflow, runWorkflow } from "orcell";
+import { buildWorkflow, runWorkflow, validateWorkflow } from "orcell";
 
 async function project(t) {
   const root = await mkdtemp(join(tmpdir(), "orcell modules-"));
@@ -76,4 +76,28 @@ test("export is nonblank, literal, own and callable without constructing a class
   for (const name of ["obj", "C"]) {
     await assert.rejects(runWorkflow(await step(name)), /must be a function callable without new/);
   }
+});
+
+test("resource mode resolves packages and built-ins without evaluating code or exports", async t => {
+  const { file, pkg, build } = await project(t);
+  await writeFile(join(pkg, "entry.js"), "throw Error('unexpected import');");
+  await build(`
+    <comment text="off" disabled="true"><step src="node:missing"/></comment>
+    <step src="node:crypto" export="missing"/><step src="@org/steps"/>
+    <step src="#local"/><step src="@org/steps/same"/>
+    <output>(() => { throw Error("unexpected expression"); })()</output>`);
+  await validateWorkflow(file, { resources: true });
+  for (const [src, error] of [
+    ["node:missing", /Unknown Node.js built-in/],
+    ["@org/steps/helper.js", { code: "ERR_PACKAGE_PATH_NOT_EXPORTED" }],
+    ["local.js", { code: "ERR_MODULE_NOT_FOUND" }],
+    ["./missing.js", { code: "ENOENT" }],
+  ]) {
+    await build(`<step src="${src}"/>`);
+    await validateWorkflow(file);
+    await assert.rejects(validateWorkflow(file, { resources: true }), error);
+  }
+  await rm(join(pkg, "entry.js"));
+  await build('<step src="@org/steps"/>');
+  await assert.rejects(validateWorkflow(file, { resources: true }), /entry.js/);
 });

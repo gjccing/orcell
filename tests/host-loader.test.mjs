@@ -81,3 +81,21 @@ test("a preloaded host hook participates in both resolution and loading", async 
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, '"loaded"\n');
 });
+
+test("resource checks use host resolution without claiming to verify virtual modules", async t => {
+  const run = await host(t, virtual);
+  assert.equal(run("validate", options).status, 0);
+  const result = run("validate", options, "--resources");
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /Cannot statically verify.*host:step/);
+});
+
+test("resource checks honor a host-resolved local file without loading it", async t => {
+  const run = await host(t, {
+    ...virtual,
+    "loader.mjs": loader.replace('"host:step", format:', 'new URL("./step.js", context.parentURL).href, format:'),
+    "step.js": 'throw Error("unexpected import")',
+  });
+  const result = run("validate", options, "--resources");
+  assert.equal(result.status, 0, result.stderr);
+});
