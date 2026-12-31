@@ -30,7 +30,7 @@ type ContainerInfo = {
 };
 
 type EventData =
-  | { type: "workflow.definition"; sourcePath: string; programIdentity: string; nodes: NodeInfo[]; nodeVersion: string; pid: number }
+  | { type: "workflow.definition"; sourcePath: string; programIdentity: string; definitionIdentity?: string; nodes: NodeInfo[]; nodeVersion: string; pid: number }
   | (ContainerInfo & { type: "container.started" | "container.draining" |
       `container.${Terminal}` | "output.started" | `output.${Terminal}`; durationMs?: number })
   | { type: "resource.retained" | "resource.releasing" | "resource.released" | "resource.failed";
@@ -44,7 +44,7 @@ type EventData =
   | { type: "task.input"; taskId: string; input: unknown }
   | (TaskIdentity & { parentTaskId?: string } & (
       | { type: "task.started" }
-      | { type: `task.${Terminal}`; durationMs?: number }
+      | { type: `task.${Terminal}`; durationMs?: number; stepIdentity?: string }
     ));
 
 export type WorkflowEvent = Readonly<EventData & {
@@ -97,6 +97,7 @@ export function createTrace(entryPath: string, options: ObservationOptions, moni
   const runId = monitor?.runId ?? randomUUID();
   const recording = options.captureConsole ? captureConsole() : undefined;
   const start = performance.now();
+  const stepSources = new Map<string, string>();
   let sequence = 0;
   let pending = Promise.resolve();
   let stream: WriteStream | undefined;
@@ -215,8 +216,8 @@ export function createTrace(entryPath: string, options: ObservationOptions, moni
 
   emit({ type: "workflow.started" });
   return {
-    definition(sourcePath: string, nodes: NodeInfo[], programIdentity: string) {
-      emit({ type: "workflow.definition", sourcePath, programIdentity, nodes, nodeVersion: process.version, pid: process.pid });
+    definition(sourcePath: string, nodes: NodeInfo[], definitionIdentity: string) {
+      emit({ type: "workflow.definition", sourcePath, definitionIdentity, programIdentity: definitionIdentity, nodes, nodeVersion: process.version, pid: process.pid });
     },
     container(instanceId: string, parentInstanceId?: string) {
       const taskId = getRuntimeContext()?.taskId;
@@ -271,6 +272,10 @@ export function createTrace(entryPath: string, options: ObservationOptions, moni
         runWithoutRuntimeContext(() => queueMicrotask(() => report(error)));
       }
     } : undefined,
+    stepSource(digest: string) {
+      const taskId = getRuntimeContext()?.taskId;
+      if (taskId) stepSources.set(taskId, digest);
+    },
     task(identity: TaskIdentity, signal: AbortSignal) {
       const parentTaskId = getRuntimeContext()?.taskId;
       const fields = parentTaskId ? { ...identity, parentTaskId } : identity;
@@ -288,7 +293,10 @@ export function createTrace(entryPath: string, options: ObservationOptions, moni
           emit({ ...fields, type: "context.node.committed", nodeId });
         },
         settle(outcome: TaskOutcome) {
+          const stepIdentity = stepSources.get(identity.taskId);
+          stepSources.delete(identity.taskId);
           emit({
+            ...(stepIdentity && { stepIdentity }),
             ...fields, type: `task.${outcome.status}`,
             ...(started !== undefined && { durationMs: performance.now() - started }),
           }, outcome);

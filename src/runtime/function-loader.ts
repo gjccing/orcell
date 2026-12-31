@@ -1,3 +1,5 @@
+import { observeStepSource } from "../module-resolution.js";
+import type { Trace } from "./observability.js";
 import type { InputValues } from "./input-output.js";
 
 export type StepFunction = (
@@ -21,11 +23,15 @@ export function resolveStepFunction(moduleNamespace: unknown): StepFunction {
   return defaultExport as StepFunction;
 }
 
-export async function loadStepFunction(moduleUrl: URL): Promise<StepFunction> {
+export async function loadStepFunction(moduleUrl: URL, trace?: Trace): Promise<StepFunction> {
   if (moduleUrl.protocol !== "file:") {
     throw new Error("Unsupported module URL");
   }
 
-  const moduleNamespace = await import(moduleUrl.href);
-  return resolveStepFunction(moduleNamespace);
+  const digest = trace && observeStepSource(import.meta.resolve(moduleUrl.href));
+  try {
+    return resolveStepFunction(await import(moduleUrl.href));
+  } finally {
+    if (digest) trace?.stepSource(digest());
+  }
 }

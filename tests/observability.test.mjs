@@ -1,3 +1,4 @@
+import { pathToFileURL } from "node:url";
 import { replayRunEvents } from "orcell/events";
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -510,4 +511,29 @@ test("non-JSON input and output are marked across JSONL and replay without mutat
     assert.equal(replay.tasks[0].outputOmitted, omitted[2].omissionReason);
     assert.equal(replay.terminal.valuesOmitted, true);
   }
+});
+
+test("step identity follows the ESM cache even when disk contents change", async t => {
+  const { createHash } = await import("node:crypto");
+  const source = "export default () => 1";
+  const { entry, dir, logPath } = await fixture(t,
+    '<step id="a" src="./cached.mjs"/><output>nodes.a</output>', { "cached.mjs": source });
+  const digest = createHash("sha256").update(source).digest("hex");
+  for (let i = 0; i < 2; i++) {
+    const handle = startWorkflow(entry, {}, { logPath });
+    assert.equal(await handle.result, 1);
+    const snapshot = handle.getRunSnapshot();
+    assert.equal(snapshot.tasks[0].stepIdentity, digest);
+    assert.deepEqual(await replayRunEvents(logPath, { runId: handle.runId }), snapshot);
+    await writeFile(join(dir, "cached.mjs"), "export default () => 2");
+  }
+});
+
+test("an already imported Step with unobserved source is explicitly unavailable", async t => {
+  const { entry, dir } = await fixture(t, '<step src="./preloaded.mjs"/>',
+    { "preloaded.mjs": "export default () => 1" });
+  await import(pathToFileURL(join(dir, "preloaded.mjs")));
+  const handle = startWorkflow(entry, {}, { logPath: false });
+  await handle.result;
+  assert.equal(handle.getRunSnapshot().tasks[0].stepIdentity, "unavailable");
 });

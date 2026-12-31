@@ -198,7 +198,7 @@ function renderStepRegistration(step: StepNode, path: readonly number[]): string
       `      const input = await prepareInputs(owner.context, inputs_${id}, supplied);`,
       "      throwIfAborted(signal);",
       "      owner.trace?.input?.(() => input);",
-      `      const stepFunction = await loadStepFunction(module_${id});`,
+      `      const stepFunction = await loadStepFunction(module_${id}, owner.trace);`,
       "      throwIfAborted(signal);",
       "      return executeStep(stepFunction, input);",
       "    }",
@@ -281,7 +281,7 @@ function renderEntryModule(
   workflow: WorkflowNode,
   state: GenerationState,
 ): string {
-  const programIdentity = createHash("sha256").update(JSON.stringify(workflow)).digest("hex");
+  const definitionIdentity = createHash("sha256").update(JSON.stringify(workflow)).digest("hex");
   const registrations = workflow.children
     .map((_, index) => `        register_${identifier([index])}(instance);`)
     .join("\n");
@@ -312,7 +312,7 @@ function renderEntryModule(
     "  { signal, trace } = {},",
     ") {",
     "  return runWithoutRuntimeContext(async () => {",
-    `    trace?.definition?.(${JSON.stringify(workflow.sourcePath)}, ${JSON.stringify(state.catalog)}, ${JSON.stringify(programIdentity)});`,
+    `    trace?.definition?.(${JSON.stringify(workflow.sourcePath)}, ${JSON.stringify(state.catalog)}, ${JSON.stringify(definitionIdentity)});`,
     `    const instance = createWorkflowInstance(${JSON.stringify(workflow.sourcePath)}, trace);`,
     "    return instance.lifecycle.run({",
     "      signal,",

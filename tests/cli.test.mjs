@@ -228,3 +228,21 @@ test("exec and status agree on unsupported nested values without a false failure
   assert.equal(terminal.valuesOmitted, true);
   assert.equal(terminal.omissionReason, value.reason);
 });
+
+test("identical workflow definitions distinguish different loaded Step sources", async t => {
+  const { cwd, run } = await workspace(t, '<step src="./value.mjs"/>');
+  function snapshot() {
+    const result = run("exec", file);
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(run("status", logPath(result.stderr)).stdout);
+  }
+  await writeFile(join(cwd, "value.mjs"), "export default () => 1");
+  const first = snapshot();
+  await writeFile(join(cwd, "value.mjs"), "export default () => 2");
+  const second = snapshot();
+  assert.equal(first.definitionIdentity, first.programIdentity);
+  assert.equal(first.definitionIdentity, second.definitionIdentity);
+  assert.match(first.tasks[0].stepIdentity, /^[a-f0-9]{64}$/);
+  assert.match(second.tasks[0].stepIdentity, /^[a-f0-9]{64}$/);
+  assert.notEqual(first.tasks[0].stepIdentity, second.tasks[0].stepIdentity);
+});

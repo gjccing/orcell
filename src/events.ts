@@ -58,6 +58,7 @@ type Execution = {
 export type TaskRecord = TaskIdentity & Execution & {
   parentTaskId?: string;
   committed: boolean;
+  stepIdentity?: string;
   input?: unknown;
   output?: unknown;
   inputOmitted?: string;
@@ -106,6 +107,7 @@ export type RunSnapshot = {
   runId?: string;
   sourcePath?: string;
   programIdentity?: string;
+  definitionIdentity?: string;
   sequence: number;
   status: Status | "running" | "unknown";
   nodes: NodeState[];
@@ -130,7 +132,7 @@ export class RunStateProjector {
   private readonly limit: number;
   private id?: string;
   private sourcePath?: string;
-  private programIdentity?: string;
+  private definitionIdentity?: string;
   private sequence = 0;
   private terminal?: WorkflowEvent;
   private status: RunSnapshot["status"] = "unknown";
@@ -214,7 +216,7 @@ export class RunStateProjector {
         break;
       case "workflow.definition":
         this.sourcePath = e.sourcePath;
-        this.programIdentity = e.programIdentity;
+        this.definitionIdentity = e.definitionIdentity ?? e.programIdentity;
         for (const node of e.nodes) {
           this.nodes.set(node.nodeKey, { ...node, ...counts(), status: "not-run", visits: 0, active: 0 });
         }
@@ -255,6 +257,7 @@ export class RunStateProjector {
             node.failedTaskId = e.taskId;
             node.firstError = e.error;
           }
+          if (e.stepIdentity) record.stepIdentity = e.stepIdentity;
           if (e.valuesOmitted) record.outputOmitted = e.omissionReason ?? "omitted";
           else if ("output" in e) record.output = e.output;
           this.tasks.finish(e.taskId, record, status, e, this.limit);
@@ -273,7 +276,7 @@ export class RunStateProjector {
   snapshot(): RunSnapshot {
     return structuredClone({
       runId: this.id, sourcePath: this.sourcePath, status: this.status,
-      programIdentity: this.programIdentity,
+      programIdentity: this.definitionIdentity, definitionIdentity: this.definitionIdentity,
       sequence: this.sequence, nodes: [...this.nodes.values()],
       tasks: this.tasks.list(), containers: this.containers.list(),
       totals: { tasks: this.tasks.totals, containers: this.containers.totals },
