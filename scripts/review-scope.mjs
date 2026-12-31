@@ -27,7 +27,7 @@ function apiChanges(base, current, oldManifest, manifest) {
   return unique([...before.keys(), ...after.keys()]).filter(file => before.get(file) !== after.get(file));
 }
 
-export function classify(base, current, files, missing = []) {
+export function classify(base, current, files, missing = [], splitIndex = []) {
   const changed = new Set(files);
   const reasons = new Set();
   const sensitive = new Set();
@@ -40,6 +40,10 @@ export function classify(base, current, files, missing = []) {
     sensitive.add(kind);
     escalate(3, reason);
   };
+
+  for (const file of splitIndex.filter(file => !documentation(file))) {
+    escalate(3, `Index and worktree both changed; inspect the staged version separately: ${file}`);
+  }
 
   const oldManifest = JSON.parse(base.files.get("package.json") ?? "{}");
   const manifest = JSON.parse(current.files.get("package.json") ?? "{}");
@@ -112,7 +116,10 @@ const commit = ref => git("rev-parse", "--verify", "--end-of-options", `${ref}^{
 export function reviewScope(baseRef = "HEAD", headRef) {
   const base = commit(baseRef);
   const head = headRef ? commit(headRef) : undefined;
+  const staged = head ? [] : splitPaths(git("diff", "--cached", "--no-renames", "--name-only", "-z", base, "--"));
+  const unstaged = head ? new Set() : new Set(splitPaths(git("diff", "--no-renames", "--name-only", "-z", "--")));
   const files = unique([
+    ...staged,
     ...splitPaths(git("diff", "--no-renames", "--name-only", "-z", base, ...(head ? [head] : []), "--")),
     ...(!head ? splitPaths(git("ls-files", "--others", "--exclude-standard", "-z")) : []),
   ]);
@@ -124,7 +131,7 @@ export function reviewScope(baseRef = "HEAD", headRef) {
     for (const file of files) previous.delete(file);
     for (const [file, text] of readRepository(base, files.map(file => `:(literal)${file}`))) previous.set(file, text);
   }
-  return classify(buildGraph(previous), buildGraph(current), files, [...missing]);
+  return classify(buildGraph(previous), buildGraph(current), files, [...missing], staged.filter(file => unstaged.has(file)));
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

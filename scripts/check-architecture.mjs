@@ -129,7 +129,7 @@ const stableJson = value => JSON.stringify(value, (_key, item) =>
   item && typeof item === "object" && !Array.isArray(item)
     ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b))) : item, 2);
 
-export const packageContract = manifest => ({ exports: manifest.exports, bin: manifest.bin,
+export const packageContract = manifest => ({ name: manifest.name, exports: manifest.exports, bin: manifest.bin,
   files: manifest.files, type: manifest.type });
 export const dependencyContract = manifest => Object.fromEntries(
   ["dependencies", "optionalDependencies", "peerDependencies", "peerDependenciesMeta", "bundledDependencies",
