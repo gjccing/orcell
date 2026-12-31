@@ -797,3 +797,33 @@ test("public runtime API export contains only confirmed functions", async () => 
   await assert.rejects(() => import("orcell/runtime/resource-registry.js"));
   await assert.rejects(() => import("orcell/runtime/sequential-scheduler.js"));
 });
+
+test("external abort racing an async release keeps the exact failure for late callers", async () => {
+  const owner = createWorkflowInstance("cleanup.xml");
+  const controller = new AbortController();
+  const ready = createDeferred();
+  const gate = createDeferred();
+  const error = new Error("cleanup failed");
+  let calls = 0;
+  registerNode(owner, { key: "setup", execute() {
+    ready.resolve(retain(async () => {
+      calls++;
+      await gate.promise;
+      throw error;
+    }));
+  } });
+  const run = owner.lifecycle.run({ signal: controller.signal });
+  const release = await ready.promise;
+  const first = release();
+  controller.abort("stop");
+  const second = release();
+  assert.equal(owner.resources.hasActiveResources(), true);
+  gate.resolve();
+  await assert.rejects(run, reason => reason === error);
+  const outcome = await first;
+  assert.equal(outcome.error, error);
+  assert.equal(await second, outcome);
+  assert.equal(await release(), outcome);
+  assert.equal(calls, 1);
+  assert.equal(owner.resources.hasActiveResources(), false);
+});

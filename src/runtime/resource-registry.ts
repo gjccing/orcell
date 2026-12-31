@@ -34,10 +34,18 @@ type ResourceRecord = {
   state: ResourceState;
   readonly order: number;
   readonly observation?: ReturnType<ContainerTrace["retain"]>;
-  readonly completion: Promise<ResourceOutcome>;
   readonly resolve: (outcome: ResourceOutcome) => void;
   readonly release: ResourceRelease;
 };
+
+// Keep the handle outside the registry closure. After cleanup even the
+// completion promise can carry an AsyncLocalStorage binding, so keep only the outcome.
+function createRelease(current: ResourceRelease | ResourceOutcome): ResourceRelease {
+  return async () => {
+    if (typeof current === "function") current = await current();
+    return current;
+  };
+}
 
 export function createResourceRegistry(trace?: ContainerTrace): ResourceRegistry {
   const resources = new Set<ResourceRecord>();
@@ -113,12 +121,11 @@ export function createResourceRegistry(trace?: ContainerTrace): ResourceRegistry
       state: "active",
       observation: trace?.retain(nextOrder),
       order: nextOrder++,
-      completion,
       resolve,
-      release: async () => {
+      release: createRelease(() => {
         startRelease(record);
         return completion;
-      },
+      }),
     };
 
     return record;
