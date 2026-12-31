@@ -91,8 +91,11 @@ An input or output may declare `schema="./request.schema.json"`. Each declaratio
 validates its own value against a local JSON Schema Draft 2020-12 document.
 Explicit relative paths resolve against the logical absolute XML source path,
 including when it is a symlink. Absolute paths and local file URLs are supported.
-Validation and build check active schemas and their same-document references.
-Artifacts carry their prepared contracts. Cross-document references are unsupported.
+Validation and build check active schemas. The `$ref` and `$dynamicRef` keywords
+resolve within the same document and must target a schema position, such as a
+subschema under `$defs`. Annotation and literal values cannot be reference
+targets. Artifacts carry their prepared contracts. Cross-document references
+are unsupported.
 
 A supplied input overrides its expression. Otherwise the expression runs first.
 Validation precedes binding a workflow input, entering a scope or calling a step.

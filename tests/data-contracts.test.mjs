@@ -205,3 +205,91 @@ test("an override bypasses an invalid default and an uncontracted output preserv
   await put("root.xml", '<workflow><output schema="./c">({"a/b~": new Set()})</output></workflow>');
   await assert.rejects(runWorkflow((await build()).entryPath), /output \(unnamed\) at #\/a~1b~0: expected a JSON object/);
 });
+
+test("references reject annotation and literal targets during validate and build", async t => {
+  const { source, build, put } = await fixture(t, '<workflow><output schema="./c">null</output></workflow>');
+  for (const schema of [
+    { $ref: "#/custom", custom: { type: "integer", nullable: true } },
+    { $ref: "#/custom", custom: { $ref: "#/inner" }, inner: { type: "integer", nullable: true } },
+    { $ref: "#hidden", custom: { $anchor: "hidden", type: "integer", nullable: true } },
+    { $dynamicRef: "#hidden", custom: { $dynamicAnchor: "hidden", type: "integer", $async: true } },
+    { $dynamicRef: "#/custom", custom: { type: "integer", nullable: true } },
+    { $ref: "#/const", const: { type: "integer", nullable: true } },
+    { $ref: "#/enum/0", enum: [{ type: "integer", nullable: true }] },
+    { $defs: { unused: { $dynamicRef: "#/examples/0" } }, examples: [{ type: "integer" }] },
+    { $ref: "#/properties", properties: { type: true } },
+    { $ref: "#/custom", custom: false },
+    { $ref: "./other.json#/$defs/item" },
+    { $dynamicRef: "https://example.invalid/schema#item" },
+  ]) {
+    await put("c", JSON.stringify(schema));
+    await assert.rejects(validateWorkflow(source), /same-document schema reference|schema position/i, JSON.stringify(schema));
+    await assert.rejects(build(), /same-document schema reference|schema position/i, JSON.stringify(schema));
+  }
+});
+
+test("references preserve nested schema positions and ignore schema-like literal entries", async t => {
+  const literal = { type: "integer", nullable: true, $async: true, $ref: "https://example.invalid/schema" };
+  const { source, build, put } = await fixture(t, `<workflow>
+    <input name="value" schema="./c"/><output>input.value</output>
+  </workflow>`);
+  const schema = {
+    $id: "https://example.invalid/root",
+    type: "object",
+    required: ["$ref", "entry", "fixed", "selected"],
+    properties: {
+      $ref: { type: "string" },
+      entry: { $id: "entry", type: "integer", $defs: { "a/b~ %": { minimum: 1, nullable: true, type: "integer" } },
+        $ref: "#/$defs/a~1b~0%20%25" },
+      fixed: { const: literal },
+      selected: { enum: [literal] },
+    },
+    $defs: {
+      nested: { allOf: [{ $anchor: "choice", $ref: "#/properties/entry" }, true] },
+    },
+    allOf: [{ properties: { entry: { $ref: "#choice" } } }],
+    custom: { $anchor: "choice" },
+  };
+  await put("c", JSON.stringify(schema));
+  await validateWorkflow(source);
+  const { entryPath } = await build();
+  const value = { $ref: "data", entry: 42, fixed: literal, selected: literal };
+  assert.deepEqual(await runWorkflow(entryPath, { value }), value);
+  await assert.rejects(runWorkflow(entryPath, { value: { ...value, entry: null } }), /must be integer/);
+  await assert.rejects(runWorkflow(entryPath, { value: { ...value, entry: 0 } }), /must be >= 1/);
+  for (const field of ["fixed", "selected"]) {
+    await assert.rejects(runWorkflow(entryPath, { value: { ...value, [field]: { ...literal, nullable: false } } }),
+      /must be equal/);
+  }
+});
+
+test("dynamic references keep recursive anchors and static schema targets", async t => {
+  const { source, build, put } = await fixture(t,
+    '<workflow><input name="value" schema="./c"/><output>input.value</output></workflow>');
+  for (const [schema, valid, invalid] of [
+    [{
+      $dynamicAnchor: "node",
+      type: "object",
+      properties: { n: { type: "integer", nullable: true }, child: { $dynamicRef: "#%6eode" } },
+    }, { n: 1, child: { n: 2 } }, { n: 1, child: { n: null } }],
+    [{ $dynamicRef: "#/$defs/n", $defs: { n: { type: "integer", nullable: true } } }, 1, null],
+    [{ $dynamicRef: "#integer", $defs: { n: { $dynamicAnchor: "integer", type: "integer" } } }, 1, null],
+    [{ $ref: "#/$defs/min", $dynamicRef: "#integer",
+      $defs: { min: { minimum: 1 }, n: { $anchor: "integer", type: "integer", nullable: true } } }, 1, 0],
+    [{
+      $id: "https://example.invalid/root",
+      $dynamicAnchor: "node",
+      type: "object",
+      required: ["tag"],
+      properties: { tag: { const: "outer" }, child: { $ref: "#/$defs/inner" } },
+      $defs: { inner: { $id: "inner", $dynamicAnchor: "node", type: "object",
+        properties: { child: { $dynamicRef: "#node" } } } },
+    }, { tag: "outer", child: { child: { tag: "outer" } } }, { tag: "outer", child: { child: { tag: "inner" } } }],
+  ]) {
+    await put("c", JSON.stringify(schema));
+    await validateWorkflow(source);
+    const { entryPath } = await build();
+    assert.deepEqual(await runWorkflow(entryPath, { value: valid }), valid);
+    await assert.rejects(runWorkflow(entryPath, { value: invalid }), /must be integer|must be >= 1|must be equal to constant/);
+  }
+});
