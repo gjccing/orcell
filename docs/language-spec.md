@@ -179,7 +179,12 @@ A scope invocation creates a fresh instance and isolated context. A step invocat
 </workflow>
 ```
 
-With `double.mjs` as above and the following module, the result without an explicit number is `25`.
+With the following modules, the result without an explicit number is `25`.
+
+```js
+// double.mjs
+export default input => input.number * 2;
+```
 
 ```js
 // add-five.mjs

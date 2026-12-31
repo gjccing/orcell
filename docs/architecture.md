@@ -119,6 +119,21 @@ MVP failure policy is fail-fast. Any unhandled failure in a step, scope, input/o
 
 JavaScript cancellation is cooperative in one process. A runtime must not claim that an arbitrary promise or CPU-bound function is forcibly terminated merely by sending a cancellation signal. Worker/process termination, cross-process transport, exact cleanup timeout/failure precedence, and durable execution are not part of the Phase 1 interface decisions.
 
+## Current host and observability contracts
+
+These are implementation constraints for development, not user-facing reference guides. Public signatures and regression tests remain in `src/` and `tests/`.
+
+- Build and run are separate. Each build creates a fresh artifact containing `workflow.gen.mjs`. Moving the artifact directory is supported while the shared runtime, external modules and dependencies remain at their original locations.
+- CLI `validate` checks XML, structure and expressions without executing Step modules. External Step existence, syntax, imports and default export types are checked at execution. `exec` builds and runs; positional inputs are strings and named `--input` arguments are JSON. `status` replays JSONL. Current exit codes: success 0, error 1, invalid usage 2, cooperative cancellation 130. SIGINT/SIGTERM request cooperative cancellation. Result and captured console output currently share stdout; the absolute JSONL path goes to stderr. These are existing behaviors, not a requirement to preserve known defects.
+- The host executes trusted JavaScript with process permissions. Context isolation is not sandboxing; process globals and native ESM module state are shared.
+- `startWorkflow()` returns a `RunHandle` immediately and logs to `.workflow/` by default. `runWorkflow()` does not log by default. Explicit `logPath` takes precedence over `logDirectory`; `logPath: false` disables file logs. The host waits for file closure and reports logging errors separately from the workflow outcome.
+- Events use schema v2, unique run IDs, increasing sequences and UTC timestamps. Task IDs distinguish repeated invocations; node keys identify static nodes. `workflow.definition` includes source positions and a hash of the compiled model, not external module contents.
+- Value snapshots are opt-in (`includeValues`). JSON encoding currently marks values omitted when encoding throws; JSON conversions can otherwise be lossy. Console capture is independent, preserves terminal output and uses Node console diagnostics within the task binding (including bound callbacks), not direct streams or subprocess output. Log data and errors can contain secrets.
+- Event snapshots are isolated from execution and subscriptions start delivery in order outside the task binding. Subscriber promises do not block execution; `eventSink` writes, flush and close are awaited. Sinks must settle independently of the workflow.
+- `context.node.committed` identifies successful publication of a named default task; explicit and anonymous results do not write `nodes`. `output.completed` is evaluation success, while `container.returned` is acceptance after cleanup. Track parent/child container IDs, resource disposal and first failure separately from later cancellations.
+- Live history defaults to 64 recent records per history category and preserves active records, aggregate counts, first failures and terminal outcome independently of eviction. `historyLimit: 0` retains no finished history. Replay defaults to full history, supports a selected run and optional limit, checks sequence order, tolerates an incomplete final line, and reports unknown for missing terminal events. Replay supports v2 and earlier unversioned rewrite events, not archived v1 engine events.
+- Released resources leave the active registry after cleanup. Completed task results currently remain available for repeated `wait(taskId)` calls until the owning container ends; this retention is a memory consideration, independent of event history limits.
+
 ## Delivery phases
 
 Only the current phase may be implemented; subsequent phases need separate instructions and human acceptance.

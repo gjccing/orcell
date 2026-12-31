@@ -10,3 +10,5 @@
 8. Run the full test suite after implementation.
 9. Wait for human acceptance before creating a Commit.
 10. Do not enter the next Phase automatically.
+11. Maintain only documents required for development: setup and test commands, specifications, architecture, confirmed decisions, product direction, and active development plans. Keep implementation contracts and tests current; do not duplicate them in user-facing guides.
+12. Generate or refresh user documentation, tutorials, API/CLI reference guides, changelogs, and release notes only as part of an explicitly requested release. Do not generate them during ordinary development phases.
