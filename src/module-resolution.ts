@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { realpathSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { pathToFileURL } from "node:url";
 import { getRuntimeContext } from "./runtime/runtime-binding.js";
@@ -88,4 +89,15 @@ function ensureResolutionHook(): void {
     },
   });
   hooksRegistered = true;
+}
+
+// import.meta.main was added after the minimum supported Node 22.15.
+export function isMain(meta: ImportMeta): boolean {
+  if (typeof meta.main === "boolean") return meta.main;
+  if (!process.argv[1]) return false;
+  try {
+    return meta.url === pathToFileURL(realpathSync(process.argv[1])).href;
+  } catch {
+    return false;
+  }
 }

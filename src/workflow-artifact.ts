@@ -41,7 +41,7 @@ export async function buildWorkflowArtifact(
     const entryUrl = pathToFileURL(entryPath).href;
     await writeFile(
       entryPath,
-      attachArtifactRegistration(generated.entrySource, sourceUrl),
+      attachArtifactRegistration(generated.entrySource, sourceUrl, workflow.inputs.map(i => i.name)),
     );
 
     return {
@@ -76,9 +76,15 @@ function toWorkflowSourceUrl(sourcePath: string): string {
 function attachArtifactRegistration(
   entrySource: string,
   sourceUrl: string,
+  inputNames: string[],
 ): string {
   // Entrypoint expressions resolve imports relative to the XML source.
-  return `import { registerGeneratedModules } from ${JSON.stringify(MODULE_RESOLUTION_URL)};
+  return `import { isMain, registerGeneratedModules } from ${JSON.stringify(MODULE_RESOLUTION_URL)};
 registerGeneratedModules(${JSON.stringify(sourceUrl)}, [import.meta.url]);
-${entrySource}`;
+${entrySource}
+if (isMain(import.meta)) {
+  const { runCli } = await import(${JSON.stringify(new URL("./cli.js", import.meta.url).href)});
+  await runCli({ url: import.meta.url, names: ${JSON.stringify(inputNames)}, run: runWorkflow });
+}
+`;
 }

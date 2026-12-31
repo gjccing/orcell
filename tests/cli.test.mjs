@@ -132,48 +132,51 @@ test("exec failure exits 1 and leaves a replayable failed run", async t => {
   assert.equal(snapshot.nodes[0].firstError, "broken");
 });
 
-test("SIGINT waits for cleanup, records cancellation and exits 130", {
-  skip: process.platform === "win32",
-}, async t => {
-  const { cwd, run } = await workspace(t, `<step src="./workspace-27.mjs" />`, {
-      "workspace-27.mjs": `import { retain } from ${JSON.stringify(new URL("../dist/runtime.js", import.meta.url).href)};
-    import { writeFile } from "node:fs/promises";
-    export default () => {
-      const timer = setInterval(() => {}, 1000);
-      retain(async () => {
-        clearInterval(timer);
-        await writeFile("closed", "ok");
+for (const mode of ["exec", "artifact"]) {
+  test(`${mode} SIGINT waits for cleanup, records cancellation and exits 130`, {
+    skip: process.platform === "win32",
+  }, async t => {
+    const { cwd, run } = await workspace(t, `<step src="./workspace-27.mjs" />`, {
+        "workspace-27.mjs": `import { retain } from ${JSON.stringify(new URL("../dist/runtime.js", import.meta.url).href)};
+      import { writeFile } from "node:fs/promises";
+      export default () => {
+        const timer = setInterval(() => {}, 1000);
+        retain(async () => {
+          clearInterval(timer);
+          await writeFile("closed", "ok");
+        });
+        console.log("ready");
+      }`
       });
-      console.log("ready");
-    }`
+    const cmd = mode === "exec" ? [cli, "exec", file] : [run("build", file).stdout.trim()];
+    const child = spawn(process.execPath, cmd, {
+      cwd, timeout: 10000, killSignal: "SIGKILL",
     });
-  const child = spawn(process.execPath, [cli, "exec", file], {
-    cwd, timeout: 10000, killSignal: "SIGKILL",
+    let stderr = "";
+    let stdout = "";
+    let sent = false;
+    child.stdout.on("data", chunk => { stdout += chunk; });
+    child.stderr.on("data", chunk => {
+      stderr += chunk;
+      if (!sent && stderr.includes("ready")) {
+        sent = true;
+        child.kill("SIGINT");
+      }
+    });
+    const code = await new Promise((resolve, reject) => {
+      child.once("error", reject);
+      child.once("close", resolve);
+    });
+    assert.equal(code, 130, stderr);
+    assert.ok(sent);
+    assert.equal(stdout, "");
+    assert.equal(await readFile(join(cwd, "closed"), "utf8"), "ok");
+    const snapshot = JSON.parse(run("status", logPath(stderr)).stdout);
+    assert.equal(snapshot.status, "cancelled");
+    assert.equal(snapshot.console[0].text, "ready");
+    assert.equal(snapshot.resources.at(-1).type, "resource.released");
   });
-  let stderr = "";
-  let stdout = "";
-  let sent = false;
-  child.stdout.on("data", chunk => { stdout += chunk; });
-  child.stderr.on("data", chunk => {
-    stderr += chunk;
-    if (!sent && stderr.includes("ready")) {
-      sent = true;
-      child.kill("SIGINT");
-    }
-  });
-  const code = await new Promise((resolve, reject) => {
-    child.once("error", reject);
-    child.once("close", resolve);
-  });
-  assert.equal(code, 130, stderr);
-  assert.ok(sent);
-  assert.equal(stdout, "");
-  assert.equal(await readFile(join(cwd, "closed"), "utf8"), "ok");
-  const snapshot = JSON.parse(run("status", logPath(stderr)).stdout);
-  assert.equal(snapshot.status, "cancelled");
-  assert.equal(snapshot.console[0].text, "ready");
-  assert.equal(snapshot.resources.at(-1).type, "resource.released");
-});
+}
 
 test("exec reserves stdout for one JSON result and keeps console diagnostics", async t => {
   const { run } = await workspace(t,
@@ -262,4 +265,49 @@ test("resource checks are opt-in, skip disabled Steps and never import modules",
   assert.equal(missing.status, 1);
   assert.match(missing.stderr, /ENOENT.*missing.mjs/);
   assert.equal(run("validate", file, "--resources", "extra").status, 2);
+});
+
+test("direct entries share CLI inputs and logs without rebuilding or reading XML", async t => {
+  const { cwd, run } = await workspace(t, `
+    <input name="v"/><step id="x" src="./read.mjs"><input name="v">input.v</input></step>
+    <output>nodes.x</output>`, {
+    "read.mjs": `import { getSignal } from "orcell/runtime";
+      export default ({ v }) => { console.log("read"); return [v, getSignal().aborted]; };`,
+  });
+  const entry = run("build", file).stdout.trim();
+  await rm(join(cwd, file));
+  const direct = (...args) => spawnSync(process.execPath, [entry, ...args], {
+    cwd, encoding: "utf8", timeout: 10000,
+  });
+  const first = direct("42");
+  assert.equal(first.status, 0, first.stderr);
+  assert.deepEqual(JSON.parse(first.stdout), ["42", false]);
+  assert.match(first.stderr, /read/);
+  const second = direct("--include-values", "--input", '{"v":42}');
+  assert.equal(second.status, 0, second.stderr);
+  assert.deepEqual(JSON.parse(second.stdout), [42, false]);
+  const replay = JSON.parse(run("status", logPath(second.stderr)).stdout);
+  assert.equal(replay.status, "completed");
+  assert.deepEqual(replay.terminal.output, [42, false]);
+  assert.equal(direct("--input", "{").status, 2);
+  assert.equal(direct("too", "many").status, 2);
+  assert.equal((await readdir(join(cwd, ".workflow"))).filter(f => f.startsWith("artifact-")).length, 1);
+});
+
+test("import is inert and a directly executed failed entry reports no result", async t => {
+  const { cwd, run } = await workspace(t, '<step src="./broken.mjs"/>', {
+    "broken.mjs": 'throw Error("step import failed");',
+  });
+  const entry = run("build", file).stdout.trim();
+  const imported = spawnSync(process.execPath, ["--input-type=module", "-e",
+    'import { pathToFileURL } from "node:url"; await import(pathToFileURL(process.argv[2]));', "host", entry],
+    { cwd, encoding: "utf8" });
+  assert.equal(imported.status, 0, imported.stderr);
+  assert.equal(imported.stderr + imported.stdout, "");
+  assert.equal((await readdir(join(cwd, ".workflow"))).length, 1);
+  const failed = spawnSync(process.execPath, [entry], { cwd, encoding: "utf8", timeout: 10000 });
+  assert.equal(failed.status, 1, failed.stderr);
+  assert.equal(failed.stdout, "");
+  assert.match(failed.stderr, /step import failed/);
+  assert.equal(JSON.parse(run("status", logPath(failed.stderr)).stdout).status, "failed");
 });

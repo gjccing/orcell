@@ -14,4 +14,6 @@ if (file && ["exec", "build", "validate"].includes(command)) {
     }
   }
 }
-await import(cli.href);
+const selected = await import(cli.href);
+// Earlier installations run their CLI as an import side effect.
+await selected.runCli?.();

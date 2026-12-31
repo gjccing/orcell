@@ -1,12 +1,13 @@
 import { Console } from "node:console";
 import { syncBuiltinESMExports } from "node:module";
 import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { startEntry, type EntryFunction } from "./workflow-run.js";
 import { parseArgs } from "node:util";
 import { assertJsonValue } from "./json-value.js";
 import { replayRunEvents } from "./events.js";
 import {
   buildWorkflow,
-  startWorkflow,
   validateWorkflow,
   WorkflowStructureError,
   XmlParseError,
@@ -58,7 +59,9 @@ function encodeResult(value: unknown): string {
   }
 }
 
-async function exec(path: string, args: string[]): Promise<void> {
+type DirectEntry = { url: string; names: string[]; run: EntryFunction };
+
+async function exec(path: string, args: string[], entry?: DirectEntry): Promise<void> {
   const { values, positionals } = parseArgs({
     args, allowPositionals: true,
     options: {
@@ -67,17 +70,18 @@ async function exec(path: string, args: string[]): Promise<void> {
     },
   });
   if (values.input && values.input.length > 1) throw new UsageError("Repeated --input");
-  const workflow = await loadWorkflow(path);
-  const input = parseInputs(values.input?.[0], positionals, workflow.inputs.map(i => i.name));
-  const artifact = await buildWorkflowArtifact(workflow, ".workflow");
+  const workflow = entry ?? await loadWorkflow(path);
+  const names = "names" in workflow ? workflow.names : workflow.inputs.map(i => i.name);
+  const input = parseInputs(values.input?.[0], positionals, names);
+  const entryPath = "run" in workflow ? path : (await buildWorkflowArtifact(workflow, ".workflow")).entryPath;
   // This is a standalone process. Keep console diagnostics (including named
   // node:console imports) on stderr for the entire lifetime of user code.
   Object.assign(console, new Console(process.stderr));
   syncBuiltinESMExports();
-  const handle = startWorkflow(artifact.entryPath, input, {
+  const handle = startEntry(entryPath, input, {
     captureConsole: true,
     includeValues: values["include-values"],
-  });
+  }, entry?.run);
   const cancel = (signal: NodeJS.Signals) => handle.abort(signal);
   process.once("SIGINT", cancel);
   process.once("SIGTERM", cancel);
@@ -130,25 +134,29 @@ async function main([command, file, ...args]: string[]) {
   }
 }
 
-try {
-  await main(process.argv.slice(2));
-} catch (error) {
-  if (error instanceof UsageError ||
-      (error instanceof TypeError && "code" in error && String(error.code).startsWith("ERR_PARSE_ARGS_"))) {
-    if (error.message) console.error(error.message);
-    console.error(usage);
-    process.exitCode = 2;
-  } else {
-    if (error instanceof WorkflowStructureError) {
-      for (const { message, location } of error.issues) {
-        const at = location ? `:${location.line}:${location.column}` : "";
-        console.error(`${error.sourcePath}${at}: ${message}`);
-      }
-    } else if (error instanceof XmlParseError && error.location) {
-      console.error(`${process.argv[3]}:${error.location.line}:${error.location.column}: ${error.message}`);
+export async function runCli(entry?: DirectEntry): Promise<void> {
+  const args = process.argv.slice(2);
+  try {
+    if (entry) await exec(fileURLToPath(entry.url), args, entry);
+    else await main(args);
+  } catch (error) {
+    if (error instanceof UsageError ||
+        (error instanceof TypeError && "code" in error && String(error.code).startsWith("ERR_PARSE_ARGS_"))) {
+      if (error.message) console.error(error.message);
+      console.error(usage);
+      process.exitCode = 2;
     } else {
-      console.error(error instanceof Error ? error.message : String(error));
+      if (error instanceof WorkflowStructureError) {
+        for (const { message, location } of error.issues) {
+          const at = location ? `:${location.line}:${location.column}` : "";
+          console.error(`${error.sourcePath}${at}: ${message}`);
+        }
+      } else if (error instanceof XmlParseError && error.location) {
+        console.error(`${process.argv[3]}:${error.location.line}:${error.location.column}: ${error.message}`);
+      } else {
+        console.error(error instanceof Error ? error.message : String(error));
+      }
+      process.exitCode = 1;
     }
-    process.exitCode = 1;
   }
 }
