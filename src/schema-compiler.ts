@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { Ajv2020, type AnySchema } from "ajv/dist/2020.js";
+import { tokenizer, tokTypes } from "acorn";
 import standalone from "ajv/dist/standalone/index.js";
 
 const dialect = "https://json-schema.org/draft/2020-12/schema";
@@ -38,6 +39,34 @@ function inspectSchema(node: AnySchema, pointer: string, refs: string[]) {
     "additionalProperties", "unevaluatedProperties", "unevaluatedItems", "contentSchema"]) {
     if (node[key] !== undefined) inspectSchema(node[key], `${pointer}/${key}`, refs);
   }
+
+  // Ajv deliberately skips this spelling when enumerating property maps.
+  // Keep the original pointer addressable and use an equivalent pattern rule.
+  for (const key of ["properties", "patternProperties"]) {
+    if (!Object.hasOwn(node[key] ?? {}, "__proto__")) continue;
+    const patterns = node.patternProperties ??= {};
+    let pattern = key === "properties" ? "^__proto__$" : "(?:__proto__)";
+    while (Object.hasOwn(patterns, pattern)) pattern = `(?:${pattern})`;
+    patterns[pattern] = { $ref: `${documentKey}${pointer}/${key}/__proto__` };
+  }
+}
+
+// Standalone validators embed JSON constants as JavaScript literals. Preserve
+// the own data member where JavaScript object initializers use special syntax.
+function preserveJsonKeys(source: string) {
+  if (!source.includes('"__proto__":')) return source;
+  let result = "";
+  let offset = 0;
+  let previous = "";
+  for (const token of tokenizer(source, { ecmaVersion: "latest", sourceType: "module" })) {
+    if (token.type === tokTypes.string && source.startsWith('"__proto__":', token.start) && source[token.end] === ":"
+      && (previous === "{" || previous === ",")) {
+      result += source.slice(offset, token.start) + '["__proto__"]';
+      offset = token.end;
+    }
+    previous = token.type.label;
+  }
+  return result + source.slice(offset);
 }
 
 export async function compileSchema(path: string) {
@@ -58,6 +87,6 @@ export async function compileSchema(path: string) {
   // Ajv's standalone ESM uses require for a few small runtime helpers.
   const module = `import { createRequire } from "node:module";
 const require = createRequire(${JSON.stringify(import.meta.url)});
-${standalone.default(ajv, validate)}`;
+${preserveJsonKeys(standalone.default(ajv, validate))}`;
   return { digest, module };
 }

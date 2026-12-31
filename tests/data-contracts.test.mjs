@@ -177,3 +177,18 @@ test("a bad explicit invocation cancels its live sibling and disposes retained r
     assert.ok(events.some(e => e.type === type), type);
   }
 });
+
+test("declared JSON member names keep their ordinary meaning in a compiled contract", async t => {
+  const { build, put } = await fixture(t,
+    '<workflow><input name="data" schema="./c"/><output>input.data</output></workflow>', {
+      c: '{"$id":"urn:example:contract","properties":{"__proto__":{"type":"integer"}},"additionalProperties":false}',
+    });
+  const { entryPath } = await build();
+  const data = JSON.parse('{"__proto__":42}');
+  assert.deepEqual(await runWorkflow(entryPath, { data }), data);
+  await assert.rejects(runWorkflow(entryPath, { data: { ["__proto__"]: "wrong" } }), /#\/__proto__: must be integer/);
+  await put("c", '{"const":{"__proto__":42}}');
+  const constant = (await build()).entryPath;
+  assert.deepEqual(await runWorkflow(constant, { data }), data);
+  await assert.rejects(runWorkflow(constant, { data: {} }), /constant/);
+});
