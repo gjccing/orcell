@@ -382,6 +382,7 @@ test("runs a built artifact without recompiling the original XML", async () => {
         ),
       );
 
+      await writeFile(join(sourceDirectory, "adjust.mjs"), await readFile(join(repositoryRoot, "examples/sequential/adjust.mjs"), "utf8"));
       const artifact = await buildWorkflow(copiedXml, outputDirectory);
       await rm(copiedXml);
       assert.equal(await runWorkflow(artifact.entryPath, { number: 4 }), 13);

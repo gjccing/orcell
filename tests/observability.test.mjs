@@ -7,10 +7,13 @@ import { test } from "node:test";
 import { buildWorkflow, runWorkflow, startWorkflow, CancellationError } from "orcell";
 import { getSignal } from "orcell/runtime";
 
-async function fixture(t, xml) {
+async function fixture(t, xml, modules = {}) {
   const dir = await mkdtemp(join(tmpdir(), "orcell-events-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const source = join(dir, "workflow.xml");
+  for (const [name, code] of Object.entries(modules)) {
+    await writeFile(join(dir, name), code);
+  }
   if (xml) await writeFile(source, `<workflow>${xml}</workflow>`);
   const artifact = await buildWorkflow(xml ? source : "examples/parallel/workflow.xml", dir);
   const logPath = join(dir, "events.jsonl");
@@ -74,7 +77,7 @@ test("logs evaluated values only by opt-in and isolates subscriber mutations", a
 
 test("preserves failure and flushes events despite throwing and rejecting subscribers", async (t) => {
   const { entry, logPath, read } = await fixture(t,
-    '<step>export default () => { throw new Error("broken"); }</step>');
+    '<step src="./broken.mjs"/>', { "broken.mjs": 'export default () => { throw new Error("broken"); }' });
   const errors = [];
   await assert.rejects(runWorkflow(entry, {}, {
     logPath,
@@ -105,13 +108,13 @@ test("reports log I/O errors separately from workflow success", async (t) => {
 });
 
 test("records actual cancellation after drain", async (t) => {
-  const { entry, logPath, read } = await fixture(t, `<step><![CDATA[
-    import { getSignal } from "orcell/runtime";
+  const { entry, logPath, read } = await fixture(t, `<step src="./fixture-28.mjs" />`, {
+      "fixture-28.mjs": `import { getSignal } from ${JSON.stringify(new URL("../dist/runtime.js", import.meta.url).href)};
     export default () => new Promise((_, reject) => {
       const signal = getSignal();
       signal.addEventListener("abort", () => reject(signal.reason));
+    });`
     });
-  ]]></step>`);
   const controller = new AbortController();
   await assert.rejects(runWorkflow(entry, {}, {
     signal: controller.signal, logPath,
@@ -127,8 +130,10 @@ test("records actual cancellation after drain", async (t) => {
 
 test("keeps terminal metadata for non-JSON values and delivers intact snapshots", async (t) => {
   const { entry, logPath, read } = await fixture(t, `
-    <step id="value">export default () => 42n</step>
-    <output><![CDATA[(() => { const x = {}; x.self = x; return x; })()]]></output>`);
+    <step id="value" src="./fixture-29.mjs" />
+    <output><![CDATA[(() => { const x = {}; x.self = x; return x; })()]]></output>`, {
+      "fixture-29.mjs": `export default () => 42n`
+    });
   const events = [];
   const errors = [];
   const result = await runWorkflow(entry, {}, {
@@ -156,14 +161,15 @@ test("records failures before the entry can load", async (t) => {
 
 test("records an unawaited explicit failure before the workflow fails", async (t) => {
   const { entry, logPath, read } = await fixture(t, `
-    <step id="start"><![CDATA[
-      import { invoke, unschedule } from "orcell/runtime";
+    <step id="start" src="./fixture-30.mjs" />
+    <step id="worker" src="./fixture-31.mjs" />`, {
+      "fixture-30.mjs": `import { invoke, unschedule } from ${JSON.stringify(new URL("../dist/runtime.js", import.meta.url).href)};
       export default () => {
         unschedule("worker");
         invoke("worker");
-      };
-    ]]></step>
-    <step id="worker">export default () => { throw new Error("background"); }</step>`);
+      };`,
+      "fixture-31.mjs": `export default () => { throw new Error("background"); }`
+    });
   await assert.rejects(runWorkflow(entry, {}, { logPath }), /background/);
   const events = await read();
   const failed = events.filter(e => e.type === "task.failed");
@@ -188,8 +194,11 @@ test("pre-aborted execution closes the root without starting tasks", async (t) =
 test("captures only the opted-in run's node console calls, including bound callbacks", async (t) => {
   const { entry, logPath, read } = await fixture(t, `
     <input name="label"/>
-    <step id="print"><input name="label">input.label</input><![CDATA[
-      import { bindCallback, retain } from "orcell/runtime";
+    <step id="print" src="./fixture-32.mjs">
+          <input name="label">input.label</input>
+        </step>
+    <output>nodes.print</output>`, {
+      "fixture-32.mjs": `import { bindCallback, retain } from ${JSON.stringify(new URL("../dist/runtime.js", import.meta.url).href)};
       export default function ({label}) {
         console.log("hello %s", label);
         console.info("info");
@@ -200,9 +209,8 @@ test("captures only the opted-in run's node console calls, including bound callb
           release();
         }));
         return 42;
-      }
-    ]]></step>
-    <output>nodes.print</output>`);
+      }`
+    });
   const original = console.log;
   const silent = [];
   const result = await Promise.all([
@@ -242,11 +250,12 @@ test("links scope output failures to the parent task and instance", async (t) =>
 test("projects live and replayed nodes including unexecuted nodes, bounded history and mixed runs", async (t) => {
   const { RunStateProjector } = await import("orcell/events");
   const { entry, logPath, read } = await fixture(t, `
-    <step id="first"><![CDATA[
-      import { unschedule } from "orcell/runtime";
-      export default () => unschedule("skip");
-    ]]></step>
-    <scope id="skip"><step>export default () => 1</step></scope>`);
+    <step id="first" src="./fixture-33.mjs" />
+    <scope id="skip"><step src="./fixture-34.mjs" /></scope>`, {
+      "fixture-33.mjs": `import { unschedule } from ${JSON.stringify(new URL("../dist/runtime.js", import.meta.url).href)};
+      export default () => unschedule("skip");`,
+      "fixture-34.mjs": `export default () => 1`
+    });
   const live = new RunStateProjector({ limit: 3 });
   await runWorkflow(entry, {}, { logPath, onEvent: e => live.apply(e) });
   const snapshot = live.snapshot();
@@ -315,13 +324,15 @@ test("run handles create isolated files and preserve live/replay parity", async 
 
 test("commit events identify named defaults and exclude explicit and anonymous results", async t => {
   const { entry } = await fixture(t, `
-    <step id="caller"><![CDATA[
-      import { invoke, wait } from "orcell/runtime";
-      export default () => wait(invoke("work"));
-    ]]></step>
-    <step id="work">export default () => 7</step>
-    <step>export default () => 9</step>
-    <output>nodes.work</output>`);
+    <step id="caller" src="./fixture-35.mjs" />
+    <step id="work" src="./fixture-36.mjs" />
+    <step src="./fixture-37.mjs" />
+    <output>nodes.work</output>`, {
+      "fixture-35.mjs": `import { invoke, wait } from ${JSON.stringify(new URL("../dist/runtime.js", import.meta.url).href)};
+      export default () => wait(invoke("work"));`,
+      "fixture-36.mjs": `export default () => 7`,
+      "fixture-37.mjs": `export default () => 9`
+    });
   const handle = startWorkflow(entry, {}, { logPath: false, includeValues: true });
   assert.equal(handle.logPath, undefined);
   assert.equal(await handle.result, 7);
@@ -341,24 +352,25 @@ test("commit events identify named defaults and exclude explicit and anonymous r
 
 test("parallel sibling cancellation cannot hide the original failure after eviction", async t => {
   const { entry } = await fixture(t, `
-    <step id="start"><![CDATA[
-      import {invoke,unschedule} from "orcell/runtime";
+    <step id="start" src="./fixture-38.mjs" />
+    <step id="work" src="./fixture-39.mjs">
+          <input name="fail"/>
+        </step>`, {
+      "fixture-38.mjs": `import {invoke,unschedule} from ${JSON.stringify(new URL("../dist/runtime.js", import.meta.url).href)};
       export default () => {
         unschedule("work");
         invoke("work", { fail: false });
         invoke("work", { fail: true });
-      }
-    ]]></step>
-    <step id="work"><input name="fail"/><![CDATA[
-      import {getSignal} from "orcell/runtime";
+      }`,
+      "fixture-39.mjs": `import {getSignal} from ${JSON.stringify(new URL("../dist/runtime.js", import.meta.url).href)};
       export default ({fail}) => {
         if (fail) throw new Error("root cause");
         const signal = getSignal();
         signal.throwIfAborted();
         return new Promise((_, reject) =>
           signal.addEventListener("abort", () => reject(signal.reason)));
-      }
-    ]]></step>`);
+      }`
+    });
   for (const historyLimit of [0, 1, 64]) {
     const handle = startWorkflow(entry, {}, { logPath: false, historyLimit });
     let failedId;
@@ -381,10 +393,10 @@ test("parallel sibling cancellation cannot hide the original failure after evict
 
 test("abort, subscription and active records work with zero history", async t => {
   const { entry } = await fixture(t, `
-    <step id="hold"><![CDATA[
-      import { retain } from "orcell/runtime";
-      export default () => { retain(() => {}); };
-    ]]></step>`);
+    <step id="hold" src="./fixture-40.mjs" />`, {
+      "fixture-40.mjs": `import { retain } from ${JSON.stringify(new URL("../dist/runtime.js", import.meta.url).href)};
+      export default () => { retain(() => {}); };`
+    });
   const handle = startWorkflow(entry, {}, { logPath: false, historyLimit: 0 });
   const seen = [];
   const unsubscribe = handle.subscribe(e => {
@@ -411,15 +423,15 @@ test("abort, subscription and active records work with zero history", async t =>
 
 test("console floods cannot evict resource and task history", async t => {
   const { entry } = await fixture(t, `
-    <step id="print"><![CDATA[
-      import { retain } from "orcell/runtime";
+    <step id="print" src="./fixture-41.mjs" />`, {
+      "fixture-41.mjs": `import { retain } from ${JSON.stringify(new URL("../dist/runtime.js", import.meta.url).href)};
       export default async () => {
         const release = retain(() => {});
         await release();
         for (let i = 0; i < 5; i++) console.log("event", i);
         return { n: 42 };
-      }
-    ]]></step>`);
+      }`
+    });
   const handle = startWorkflow(entry, {}, {
     logPath: false, historyLimit: 2, captureConsole: true, includeValues: true,
   });

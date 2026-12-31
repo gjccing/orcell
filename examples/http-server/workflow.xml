@@ -2,115 +2,19 @@
   <input name="readyPath"></input>
   <input name="failOnPath"><![CDATA[""]]></input>
 
-  <step id="serve">
+  <step id="serve" src="./serve.mjs">
     <input name="failOnPath"><![CDATA[input.failOnPath]]></input>
-    <![CDATA[
-      import { once } from "node:events";
-      import { createServer } from "node:http";
-      import {
-        bindCallback,
-        invoke,
-        retain,
-        unschedule,
-        wait,
-      } from "orcell/runtime";
-
-      export default async function (input) {
-        unschedule("handler");
-
-        const uploads = new Set();
-        const server = createServer(
-          bindCallback(async (request, response) => {
-            try {
-              uploads.add(request);
-              const chunks = [];
-              for await (const chunk of request) {
-                chunks.push(chunk);
-              }
-
-              uploads.delete(request);
-              const taskId = invoke("handler", {
-                method: request.method ?? "GET",
-                url: request.url ?? "/",
-                body: Buffer.concat(chunks).toString("utf8"),
-                failOnPath: input.failOnPath,
-              });
-              const result = await wait(taskId);
-              response.writeHead(200, { "content-type": "application/json" });
-              response.end(JSON.stringify(result));
-            } catch (error) {
-              uploads.delete(request);
-              if (response.destroyed) return;
-              if (!response.headersSent) {
-                response.writeHead(500, {
-                  "content-type": "text/plain",
-                  connection: "close",
-                });
-              }
-              response.end(error instanceof Error ? error.message : String(error));
-            }
-          }),
-        );
-
-        const listening = once(server, "listening");
-        server.listen(0, "127.0.0.1");
-        retain(async () => {
-          await listening;
-          const closed = once(server, "close");
-          server.close();
-          // Let complete requests send their response, including a handler error.
-          for (const request of uploads) {
-            if (!request.complete) request.destroy();
-          }
-          await closed;
-        });
-        await listening;
-
-        const address = server.address();
-        if (address === null || typeof address === "string") {
-          throw new Error("HTTP server did not bind a TCP port");
-        }
-
-        return address.port;
-      }
-    ]]>
   </step>
 
-  <step id="ready">
+  <step id="ready" src="./ready.mjs">
     <input name="readyPath"><![CDATA[input.readyPath]]></input>
     <input name="port"><![CDATA[nodes.serve]]></input>
-    <![CDATA[
-      import { rename, writeFile } from "node:fs/promises";
-
-      export default async function (input) {
-        const temporaryPath = `${input.readyPath}.tmp`;
-        await writeFile(
-          temporaryPath,
-          JSON.stringify({ host: "127.0.0.1", port: input.port }),
-        );
-        await rename(temporaryPath, input.readyPath);
-        return input.port;
-      }
-    ]]>
   </step>
 
-  <step id="handler">
+  <step id="handler" src="./handler.mjs">
     <input name="method"></input>
     <input name="url"></input>
     <input name="body"></input>
     <input name="failOnPath"></input>
-    <![CDATA[
-      export default function (input) {
-        if (input.failOnPath !== "" && input.url === input.failOnPath) {
-          throw new Error("handler failed");
-        }
-
-        return {
-          method: input.method,
-          url: input.url,
-          body: input.body,
-        };
-      }
-    ]]>
   </step>
 </workflow>

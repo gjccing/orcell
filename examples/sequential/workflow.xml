@@ -5,15 +5,8 @@
     <input name="number"><![CDATA[input.number]]></input>
   </step>
 
-  <step id="adjust">
+  <step id="adjust" src="./adjust.mjs">
     <input name="number"><![CDATA[nodes.prepare]]></input>
-    <![CDATA[
-      import { add } from "./add.mjs";
-
-      export default function (input) {
-        return add(input.number, 5);
-      }
-    ]]>
   </step>
 
   <output><![CDATA[nodes.adjust]]></output>

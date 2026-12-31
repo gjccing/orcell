@@ -1,6 +1,5 @@
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
-import { parse } from "acorn";
 import type { WorkflowNode } from "./core-model.js";
 import { transformWorkflow } from "./model-transform.js";
 import type { StructureIssue } from "./structure-validate.js";
@@ -33,14 +32,5 @@ export async function loadWorkflow(sourcePath: string): Promise<WorkflowNode> {
 
 /** Static validation only. Never import steps or write an artifact. */
 export async function validateWorkflow(sourcePath: string): Promise<void> {
-  const generated = generateArtifact(await loadWorkflow(sourcePath));
-  for (const module of generated.modules.modules) {
-    if (module.kind !== "inline") continue;
-    try {
-      parse(module.source, { ecmaVersion: "latest", sourceType: "module" });
-    } catch (error) {
-      const detail = error instanceof Error ? error.message : String(error);
-      throw new SyntaxError(`Step ${module.id ?? module.filePath}: ${detail}`, { cause: error });
-    }
-  }
+  generateArtifact(await loadWorkflow(sourcePath));
 }

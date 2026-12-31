@@ -17,8 +17,8 @@ const workflow: WorkflowNode = {
       id: "prepare",
       inputs: [],
       source: {
-        kind: "inline",
-        code: "export default function () { return 1; }",
+        kind: "external",
+        src: "./prepare.mjs",
       },
     },
   ],

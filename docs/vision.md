@@ -7,7 +7,7 @@ The rewrite followed a problem with scope. Engine features and generated code ha
 ## Product decisions
 
 - Start with developers. Standalone CLI and Node library are first-class entry points. A future Vite or Webpack plugin can use the same APIs.
-- Work inside ordinary projects. Allow standalone XML with built-ins. External libraries follow native module resolution and the user's package manager. A framework-specific manifest, managed installation and deployment environment are unnecessary for this MVP.
+- Work inside ordinary projects. Allow standalone XML for expression-only workflows; Steps use external modules. External libraries follow native module resolution and the user's package manager. A framework-specific manifest, managed installation and deployment environment are unnecessary for this MVP.
 - Prefer nearby workflow and step files when they change together. Example layout: `src/orders/workflow.xml`, `src/orders/save.js`, `src/shared/db.js`. This is a convention.
 - Treat event history as a debugging interface. Ask which task ran, which inputs were evaluated, which result was published and which failure caused shutdown. Values and console output can include secrets.
 - Workflows execute trusted JavaScript in the host process. Data cloning and runtime bindings provide execution semantics, not a security sandbox.

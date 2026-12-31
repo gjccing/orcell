@@ -32,35 +32,27 @@ These are semantic concepts, not a mandatory class or file for each term.
 Core XML
   -> parse and validate
   -> compile-time model
-  -> generate executable JavaScript and function modules
+  -> generate executable JavaScript referencing external step modules
   -> shared runtime: Context / Executor / Scheduler / Lifecycle
 ```
 
 An AST or intermediate model may exist during compilation. It need not survive as a full tree at runtime. Runtime registries store only the executable children, callable functions, scheduling state, tasks, and data needed by that execution. Future macro expansion precedes core validation and code generation; it is not part of the MVP implementation.
 
-`description` and `comment` are metadata. Validation and transformation expand `comment` wrappers with one shared rule, then apply the existing structural checks to the logical tree. A `comment` with `disabled="true"` keeps the full XML structure of its inner content in metadata, including attributes, nested elements, text, CDATA, XML comments, processing instructions and source locations, and omits that content from expansion, so it never enters the executable model, generated code, registries or runtime. Processing instructions inside Disabled Content skip syntax validation; processing instructions elsewhere and document-level `DOCTYPE` stay rejected. The compile-time model keeps metadata on a sidecar attached to the owning workflow, scope, step, input or output. Metadata is omitted when a node has none. Metadata does not enter the executable child list, child index paths, generated module filenames, registries, tasks, scheduling, lifecycle or runtime events.
+`description` and `comment` are metadata. Validation and transformation expand `comment` wrappers with one shared rule, then apply the existing structural checks to the logical tree. A `comment` with `disabled="true"` keeps the full XML structure of its inner content in metadata, including attributes, nested elements, text, CDATA, XML comments, processing instructions and source locations, and omits that content from expansion, so it never enters the executable model, generated code, registries or runtime. Processing instructions inside Disabled Content skip syntax validation; processing instructions elsewhere and document-level `DOCTYPE` stay rejected. The compile-time model keeps metadata on a sidecar attached to the owning workflow, scope, step, input or output. Metadata is omitted when a node has none. Metadata does not enter the executable child list, child index paths, external module references, registries, tasks, scheduling, lifecycle or runtime events.
 
 ### Generated program
 
 The entry module contains executable orchestration, input/output evaluator functions, and registrations for direct child executables. It calls a shared runtime to execute them. Each scope registers its own direct children only when its instance is created. Within an instance, registration precedes default child execution, permitting a preceding step to control a later node.
 
-Generated step functions remain separate from orchestration closures. Each step receives its prepared input object and returns a value/promise. The evaluator sees the applicable input/nodes data environment; a step function does not implicitly capture it. External modules resolve relative to the source XML, not the generated entry location.
+External step functions remain separate from orchestration closures. Each step receives its prepared input object and returns a value/promise. The evaluator sees the applicable input/nodes data environment; a step function does not implicitly capture it. External modules resolve relative to the source XML, not the generated entry location.
 
-Function modules may be split or grouped based on generated length without splitting a single function or merging independent module bindings. Logical module scope, import behavior, and evaluation semantics must be preserved. If safe grouping is unavailable, individual modules are the safe baseline. Each build writes an independent artifact directory so a generated entry can keep the fixed filename `workflow.gen.mjs` without overwriting a previous artifact or colliding with the native ESM cache. Workflow identity remains the original XML source path. Function module paths derive from the executable child index path: `[0]` maps to `nodes/0.mjs`, `[1, 0]` maps to `nodes/1/0.mjs`, `[1, 1]` maps to `nodes/1/1.mjs`, and `[2]` maps to `nodes/2.mjs`. Original node IDs remain metadata and are not used as filenames. A grouped module can use the first node's index path as its name (review default). Grouping thresholds and exact layouts are implementation details.
+Each build writes an independent artifact directory with one `workflow.gen.mjs` entry. Steps reference external modules through required `src` attributes; the compiler does not generate or copy step files. Executable child index paths still identify nodes regardless of the source filename, and original node IDs remain metadata. External modules follow native ESM import and caching semantics, including shared module state when reused. Workflow identity remains the original XML source path.
 
-Inline and generated-entry imports resolve relative to the original XML file URL, not the artifact directory. A single shared Node.js `module.registerHooks()` resolve hook remaps resolution only when `parentURL` belongs to a registered generated module; it delegates to `nextResolve()` and does not install a custom load hook. External step modules keep their original location and native resolution. `import.meta.url` continues to report the generated module's actual file URL.
-
-Illustrative layout, not a fixed ABI:
+Generated-entry expression imports resolve relative to the original XML file URL, not the artifact directory. A shared Node.js `module.registerHooks()` resolve hook remaps resolution only for registered generated entry modules. External step modules keep their original location, native resolution, and `import.meta.url`.
 
 ```text
 artifact/
   workflow.gen.mjs
-  nodes/
-    0.mjs
-    1/
-      0.mjs
-      1.mjs
-    2.mjs
 ```
 
 ## Container and task model
@@ -142,7 +134,7 @@ Only the current phase may be implemented; subsequent phases need separate instr
 | 6 | Managed tasks and scheduler. |
 | 7 | Lifecycle, cancellation and resources. |
 | 8 | Runtime primitive API. |
-| 9 | Direct JavaScript generator and function modules. |
+| 9 | Direct JavaScript generator and external function module references. |
 | 10 | Integrated MVP acceptance. |
 
 The phase boundaries are planning commitments, not permission to pre-implement interfaces that have not been reviewed. Details left for their owning phase include exact task/error contracts and identifiers, release API, input sibling dependency rules, callback capability conveyance, cancellation/cleanup deadlines, runtime package/module signatures, expression compilation, file grouping limits and source mapping. Macro implementation, self-hosting, cross-language/distributed execution, persistence and Notebook UI are out of MVP scope.

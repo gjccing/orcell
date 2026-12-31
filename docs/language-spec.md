@@ -12,7 +12,7 @@ The language has five core execution elements and two metadata elements.
 | --- | --- | --- | --- |
 | `workflow` | document root only | none | input, scope, step, output, description |
 | `scope` | workflow, scope | id (optional) | input, scope, step, output, description |
-| `step` | workflow, scope | id (optional), src (optional) | input and inline function source if src is absent |
+| `step` | workflow, scope | id (optional), src (required) | input |
 | `input` | workflow, scope, step | name (required) | optional JavaScript expression |
 | `output` | workflow, scope | name (optional) | JavaScript expression |
 | `description` | logical child of workflow or scope | none | text, CDATA, XML comments |
@@ -24,7 +24,7 @@ User IDs are unique among the direct executable children of their container. Ano
 
 If `id`, `name`, or `src` is present, its value must not be empty or whitespace-only. A missing `id` remains valid. A missing output `name` still declares an anonymous output. An output with an explicit empty or whitespace-only `name` is not anonymous. No other character restrictions are defined for these attributes in this phase.
 
-Core workflow XML does not support `DOCTYPE`. Processing instructions are not supported, except for the XML declaration and processing instructions inside Disabled Content. XML comments are legal. XML comments are not function source or expression source.
+Core workflow XML does not support `DOCTYPE`. Processing instructions are not supported, except for the XML declaration and processing instructions inside Disabled Content. XML comments are legal. XML comments are not expression source.
 
 Physical ordering of input and output elements relative to executable children does not change their phase. Direct executable children retain their relative XML order.
 
@@ -74,7 +74,7 @@ This has the same execution semantics as:
 </workflow>
 ```
 
-A `comment` may wrap part of inline source or an input/output expression. After expansion, the source is concatenated in document order with no extra whitespace, newlines or separators, and without trimming or reformatting:
+A `comment` may wrap part of an input/output expression. After expansion, the source is concatenated in document order with no extra whitespace, newlines or separators, and without trimming or reformatting:
 
 ```xml
 <input name="price"><![CDATA[input.price]]><comment
@@ -83,13 +83,13 @@ A `comment` may wrap part of inline source or an input/output expression. After 
 
 The restored expression is `input.price * 0.9`. XML comments keep their existing ignore semantics. Tag-like text inside CDATA remains ordinary text.
 
-Existing structural rules still apply after expansion, including duplicate IDs and names, illegal parent/child relationships, nested workflows, step source conflicts, missing source, unknown elements or attributes, `DOCTYPE` and processing instructions. `comment` cannot be used to bypass those rules, except that Disabled Content is omitted before those checks. Original source locations are preserved.
+Existing structural rules still apply after expansion, including duplicate IDs and names, illegal parent/child relationships, nested workflows, forbidden step text or CDATA, missing `src`, unknown elements or attributes, `DOCTYPE` and processing instructions. `comment` cannot be used to bypass those rules, except that Disabled Content is omitted before those checks. Original source locations are preserved.
 
 ## Input and output expressions
 
 Input and output contents are single JavaScript expressions, commonly written in CDATA. There are no `from`, `value`, or `expression` attributes and no separate expression DSL.
 
-Source existence is determined only from text and CDATA owned by the element after `comment` wrappers are expanded. Empty or whitespace-only text and CDATA do not count as source. XML comments do not count as source. Input child content does not count as step inline source. A blank input expression is treated as caller-provided input. A blank output expression is invalid. A step with no `src` and only blank inline source is invalid. A step with a valid `src` and only blank inline source is valid. Source presence checks must not trim or rewrite the original source text.
+Source existence is determined only from text and CDATA owned by the element after `comment` wrappers are expanded. Empty or whitespace-only text and CDATA do not count as source. XML comments do not count as source. A blank input expression is treated as caller-provided input. A blank output expression is invalid. Source presence checks must not trim or rewrite the original source text.
 
 Expressions may call functions, construct objects and arrays, use IIFEs, and return promises (including async IIFEs). The evaluator awaits the result. Top-level statements and function bodies are not expressions. CDATA does not change JavaScript semantics; XML escaping applies to ordinary XML text. Expressions are executable JavaScript, not a security sandbox.
 
@@ -132,20 +132,22 @@ The output phase is independent of where the output elements appear in the XML.
 
 Each step is an ordinary JavaScript function receiving one named input object and returning a value or a promise. The runtime awaits its result. A step does not create a container or a new container context.
 
-A step has either an external module source (`src`) or an inline default-exported function (not both). Imports use original XML-relative resolution for inline source and external module resolution for imported modules. Inline functions are isolated at module scope.
+A step requires a non-blank `src` referencing an external module with a default-exported function. Its logical children may contain `input` elements, XML comments and formatting whitespace only. Direct text other than whitespace and direct CDATA are invalid, including inside enabled `comment` wrappers. Disabled comments retain their full XML content without validation or execution. `src` resolves relative to the original XML file; imports inside the step module follow native Node.js resolution from that module. External modules are loaded at execution, not validated or copied during build. Module state and caching follow native ESM semantics.
 
 ```xml
-<step id="calculate">
+<step id="calculate" src="./double.mjs">
   <input name="number"><![CDATA[input.number]]></input>
-  <![CDATA[
-    export default async function (input) {
-      return input.number * 2;
-    }
-  ]]>
 </step>
 ```
 
-A step may explicitly import the Orcell Runtime API to perform controlled scheduling and lifecycle operations. It must not gain implicit access to its parent's raw context by being generated as an enclosing closure.
+```js
+// double.mjs
+export default async function (input) {
+  return input.number * 2;
+}
+```
+
+A step may explicitly import the Orcell Runtime API to perform controlled scheduling and lifecycle operations. It must not gain implicit access to its parent's raw context through its module reference.
 
 ## Execution
 
@@ -159,25 +161,15 @@ A scope invocation creates a fresh instance and isolated context. A step invocat
 <workflow>
   <input name="number"><![CDATA[10]]></input>
 
-  <step id="prepare">
+  <step id="prepare" src="./double.mjs">
     <input name="number"><![CDATA[input.number]]></input>
-    <![CDATA[
-      export default function (input) {
-        return input.number * 2;
-      }
-    ]]>
   </step>
 
   <scope id="process">
     <input name="number"><![CDATA[nodes.prepare]]></input>
 
-    <step id="calculate">
+    <step id="calculate" src="./add-five.mjs">
       <input name="number"><![CDATA[input.number]]></input>
-      <![CDATA[
-        export default function (input) {
-          return input.number + 5;
-        }
-      ]]>
     </step>
 
     <output><![CDATA[nodes.calculate]]></output>
@@ -187,7 +179,12 @@ A scope invocation creates a fresh instance and isolated context. A step invocat
 </workflow>
 ```
 
-Invoked without an explicit number, the result is `25`.
+With `double.mjs` as above and the following module, the result without an explicit number is `25`.
+
+```js
+// add-five.mjs
+export default input => input.number + 5;
+```
 
 ## Extensions
 

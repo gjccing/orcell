@@ -71,14 +71,14 @@ function contentKinds(content) {
   );
 }
 
-const INLINE_STEP = `<step id="calc"><![CDATA[export default function () { return 3; }]]></step>`;
+const EXTERNAL_STEP = `<step id="calc" src="./calc.mjs" />`;
 
 test("accepts description as a logical child of workflow and scope", () => {
   assertValid(`<workflow>
     <description>workflow note</description>
     <scope id="outer">
       <description>scope note</description>
-      ${INLINE_STEP}
+      ${EXTERNAL_STEP}
     </scope>
   </workflow>`);
 });
@@ -102,7 +102,7 @@ test("accepts multiple descriptions in one container", () => {
   const model = assertTransformed(`<workflow>
     <description>first</description>
     <description>second</description>
-    ${INLINE_STEP}
+    ${EXTERNAL_STEP}
   </workflow>`);
   assert.deepEqual(
     model.metadata.map((item) => [item.kind, item.text]),
@@ -119,7 +119,7 @@ test("preserves description text, whitespace, and CDATA", () => {
   keep  spaces
   <![CDATA[<not-a-tag>]]>
 </description>
-    ${INLINE_STEP}
+    ${EXTERNAL_STEP}
   </workflow>`);
   assert.equal(
     model.metadata[0].text,
@@ -128,43 +128,43 @@ test("preserves description text, whitespace, and CDATA", () => {
 });
 
 test("requires comment text and allows optional type", () => {
-  assertInvalid(`<workflow><comment>${INLINE_STEP}</comment></workflow>`, [
+  assertInvalid(`<workflow><comment>${EXTERNAL_STEP}</comment></workflow>`, [
     "missing-comment-text",
   ]);
   assertInvalid(
-    `<workflow><comment text="">${INLINE_STEP}</comment></workflow>`,
+    `<workflow><comment text="">${EXTERNAL_STEP}</comment></workflow>`,
     ["empty-attribute-value"],
   );
   assertInvalid(
-    `<workflow><comment text="   ">${INLINE_STEP}</comment></workflow>`,
+    `<workflow><comment text="   ">${EXTERNAL_STEP}</comment></workflow>`,
     ["empty-attribute-value"],
   );
   assertValid(
-    `<workflow><comment text="note">${INLINE_STEP}</comment></workflow>`,
+    `<workflow><comment text="note">${EXTERNAL_STEP}</comment></workflow>`,
   );
   assertValid(
-    `<workflow><comment type="intent" text="note">${INLINE_STEP}</comment></workflow>`,
+    `<workflow><comment type="intent" text="note">${EXTERNAL_STEP}</comment></workflow>`,
   );
 });
 
 test("accepts a custom comment type and rejects other attributes", () => {
   const model = assertTransformed(
-    `<workflow><comment type="custom-kind" text="note">${INLINE_STEP}</comment></workflow>`,
+    `<workflow><comment type="custom-kind" text="note">${EXTERNAL_STEP}</comment></workflow>`,
   );
   assert.equal(model.metadata[0].type, "custom-kind");
   assertInvalid(
-    `<workflow><comment text="note" id="x">${INLINE_STEP}</comment></workflow>`,
+    `<workflow><comment text="note" id="x">${EXTERNAL_STEP}</comment></workflow>`,
     ["unknown-attribute"],
   );
   assertInvalid(
-    `<workflow><comment type="  " text="note">${INLINE_STEP}</comment></workflow>`,
+    `<workflow><comment type="  " text="note">${EXTERNAL_STEP}</comment></workflow>`,
     ["empty-attribute-value"],
   );
 });
 
 test("accepts and preserves an empty comment", () => {
   const model = assertTransformed(
-    `<workflow><comment text="todo" />${INLINE_STEP}</workflow>`,
+    `<workflow><comment text="todo" />${EXTERNAL_STEP}</workflow>`,
   );
   assert.equal(model.metadata[0].kind, "comment");
   assert.equal(model.metadata[0].text, "todo");
@@ -175,7 +175,7 @@ test("accepts and preserves an empty comment", () => {
 test("preserves nested comments", () => {
   const model = assertTransformed(`<workflow>
     <comment text="outer">
-      <comment text="inner">${INLINE_STEP}</comment>
+      <comment text="inner">${EXTERNAL_STEP}</comment>
     </comment>
   </workflow>`);
   assert.equal(model.metadata[0].text, "outer");
@@ -221,7 +221,7 @@ test("unwraps comments around description", () => {
     <comment text="docs">
       <description>hello</description>
     </comment>
-    ${INLINE_STEP}
+    ${EXTERNAL_STEP}
   </workflow>`);
   assert.equal(model.metadata[0].kind, "comment");
   assert.equal(model.metadata[0].children[0].kind, "description");
@@ -232,7 +232,7 @@ test("unwraps comments around description", () => {
 test("allows comment inside description content", () => {
   const model = assertTransformed(`<workflow>
     <description>hello<comment text="note"> world</comment></description>
-    ${INLINE_STEP}
+    ${EXTERNAL_STEP}
   </workflow>`);
   assert.equal(model.metadata[0].kind, "description");
   assert.equal(model.metadata[0].text, "hello world");
@@ -247,17 +247,20 @@ test("concatenates comment-wrapped JavaScript source without extra separators", 
   assert.equal(model.inputs[0].metadata[0].text, "九折優惠");
 });
 
-test("preserves multiline template literal source wrapped by comments", () => {
+test("preserves multiline template literal expressions wrapped by comments", () => {
   const model = assertTransformed(`<workflow>
-    <step id="calc"><comment text="body"><![CDATA[export default function () {
-  return \`line1
-line2\`;
-}]]></comment></step>
+    <output><comment text="body"><![CDATA[\`line1
+line2\`]]></comment></output>
   </workflow>`);
-  assert.equal(
-    model.children[0].source.code,
-    "export default function () {\n  return `line1\nline2`;\n}",
-  );
+  assert.equal(model.outputs[0].expression, "`line1\nline2`");
+});
+
+test("rejects enabled comment wrappers around inline Step source", () => {
+  for (const flag of ["", ' disabled="false"']) {
+    for (const body of ["<![CDATA[export default () => 1]]>", "export default () =&gt; 1"]) {
+      assertInvalid(`<workflow><step src="./calc.mjs"><comment text="code"${flag}><comment text="nested">${body}</comment></comment></step></workflow>`, ["unexpected-text"]);
+    }
+  }
 });
 
 test("rejects illegal structure inside comments", () => {
@@ -352,33 +355,23 @@ test("preserves content order and locations for comments wrapping steps", () => 
   assert.equal("metadata" in model.children[1], false);
 });
 
-test("preserves mixed text, CDATA, XML comment, and element content order", () => {
+test("preserves mixed text, CDATA, XML comment, and element content order in disabled comments", () => {
   const xml = `<workflow>
-    <step id="calc">
-      <comment text="mix">prefix<![CDATA[export default function () { return 1; }]]><!-- note --><input name="n"><![CDATA[1]]></input></comment>
+    <step id="calc" src="./calc.mjs">
+      <comment text="mix" disabled="true">prefix<![CDATA[export default function () { return 1; }]]><!-- note --><input name="n"><![CDATA[1]]></input></comment>
     </step>
   </workflow>`;
   const document = parseXml(xml);
   const model = transformWorkflow(document, "workflow.xml").model;
   const comment = elementChildren(elementChildren(document.root)[0])[0];
-
-  assert.deepEqual(contentKinds(model.children[0].metadata[0].content), [
-    "text",
-    "cdata",
-    "xml-comment",
-    "element:input",
-  ]);
-  assert.deepEqual(
-    model.children[0].metadata[0].content.map((item) => item.location),
-    comment.children.map((child) => child.location),
-  );
-  assert.equal(model.children[0].metadata[0].content[0].value, "prefix");
-  assert.equal(
-    model.children[0].metadata[0].content[1].value,
-    "export default function () { return 1; }",
-  );
-  assert.equal(model.children[0].metadata[0].content[2].value, " note ");
-  assert.equal(model.children[0].metadata[0].content[3].name, "input");
+  const content = model.children[0].metadata[0].content;
+  assert.deepEqual(content, comment.children);
+  assert.deepEqual(content.map(child => child.type), ["text", "cdata", "comment", "element"]);
+  assert.deepEqual(model.children[0].inputs, []);
+  assert.equal(content[0].value, "prefix");
+  assert.equal(content[1].value, "export default function () { return 1; }");
+  assert.equal(content[2].value, " note ");
+  assert.equal(content[3].name, "input");
 });
 
 test("preserves nested comment children and content correspondence", () => {
@@ -484,31 +477,10 @@ test("keeps executable child index paths unchanged", () => {
   );
 });
 
-test("keeps generated module filenames unchanged", () => {
-  const plain = assertTransformed(`<workflow>
-    <step id="a"><![CDATA[export default function () { return 1; }]]></step>
-    <scope id="group">
-      <step id="b"><![CDATA[export default function () { return 2; }]]></step>
-    </scope>
-  </workflow>`);
-  const annotated = assertTransformed(`<workflow>
-    <description>note</description>
-    <comment text="wrap">
-      <step id="a"><![CDATA[export default function () { return 1; }]]></step>
-      <scope id="group">
-        <step id="b"><![CDATA[export default function () { return 2; }]]></step>
-      </scope>
-    </comment>
-  </workflow>`);
-
-  assert.deepEqual(
-    generateFunctionModules(plain).modules.map((module) => module.filePath),
-    ["nodes/0.mjs", "nodes/1/0.mjs"],
-  );
-  assert.deepEqual(
-    generateFunctionModules(annotated).modules.map((module) => module.filePath),
-    generateFunctionModules(plain).modules.map((module) => module.filePath),
-  );
+test("keeps external module references unchanged", () => {
+  const plain = assertTransformed(`<workflow><step id="a" src="./a.mjs"/><scope id="group"><step id="b" src="./b.mjs"/></scope></workflow>`);
+  const annotated = assertTransformed(`<workflow><description>note</description><comment text="wrap"><step id="a" src="./a.mjs"/><scope id="group"><step id="b" src="./b.mjs"/></scope></comment></workflow>`);
+  assert.deepEqual(generateFunctionModules(annotated), generateFunctionModules(plain));
 });
 
 test("runs annotated and plain workflows to the same result", async () => {
@@ -521,13 +493,13 @@ test("runs annotated and plain workflows to the same result", async () => {
   try {
     const plainPath = join(sourceDirectory, "plain.xml");
     const annotatedPath = join(sourceDirectory, "annotated.xml");
+    await writeFile(join(sourceDirectory, "calc.mjs"), "export default function (input) { return input.price * 0.9; }");
     await writeFile(
       plainPath,
       `<workflow>
         <input name="price"><![CDATA[10]]></input>
-        <step id="calc">
+        <step id="calc" src="./calc.mjs">
           <input name="price"><![CDATA[input.price]]></input>
-          <![CDATA[export default function (input) { return input.price * 0.9; }]]>
         </step>
         <output><![CDATA[nodes.calc]]></output>
       </workflow>`,
@@ -540,9 +512,8 @@ test("runs annotated and plain workflows to the same result", async () => {
           <input name="price"><![CDATA[10]]></input>
         </comment>
         <comment text="calc">
-          <step id="calc">
-            <input name="price"><![CDATA[input.price]]></input>
-            <comment text="body"><![CDATA[export default function (input) { return input.price * 0.9; }]]></comment>
+          <step id="calc" src="./calc.mjs">
+            <comment text="body"><input name="price"><![CDATA[input.price]]></input></comment>
           </step>
         </comment>
         <output><![CDATA[nodes.calc]]></output>
@@ -578,24 +549,24 @@ test("does not confuse XML comments with comment elements", () => {
 
 test("rejects comment-start and comment-end", () => {
   assertInvalid(
-    `<workflow><comment-start text="x" />${INLINE_STEP}<comment-end /></workflow>`,
+    `<workflow><comment-start text="x" />${EXTERNAL_STEP}<comment-end /></workflow>`,
     ["unknown-element"],
   );
   assertInvalid(
-    `<workflow><comment text="wrap"><comment-start /></comment>${INLINE_STEP}</workflow>`,
+    `<workflow><comment text="wrap"><comment-start /></comment>${EXTERNAL_STEP}</workflow>`,
     ["unknown-element"],
   );
 });
 
 test("rejects comment as the document root", () => {
-  assertInvalid(`<comment text="root">${INLINE_STEP}</comment>`, [
+  assertInvalid(`<comment text="root">${EXTERNAL_STEP}</comment>`, [
     "root-not-workflow",
   ]);
 });
 
 test("rejects description attributes", () => {
   assertInvalid(
-    `<workflow><description id="x">note</description>${INLINE_STEP}</workflow>`,
+    `<workflow><description id="x">note</description>${EXTERNAL_STEP}</workflow>`,
     ["unknown-attribute"],
   );
 });
@@ -613,7 +584,7 @@ test("does not add metadata to workflows that have none", () => {
 
 test("does not modify the original XmlDocument when metadata is present", () => {
   const document = parseXml(
-    `<workflow><comment text="wrap">${INLINE_STEP}</comment></workflow>`,
+    `<workflow><comment text="wrap">${EXTERNAL_STEP}</comment></workflow>`,
   );
   const before = structuredClone(document);
   const result = transformWorkflow(document, "meta.xml");
@@ -631,18 +602,18 @@ test("does not treat CDATA tag strings as comment elements", () => {
 
 test("accepts comment disabled true or false and defaults to false", () => {
   assertValid(
-    `<workflow><comment text="note" disabled="false">${INLINE_STEP}</comment></workflow>`,
+    `<workflow><comment text="note" disabled="false">${EXTERNAL_STEP}</comment></workflow>`,
   );
   assertValid(
-    `<workflow><comment text="note" disabled="true"><parallel /></comment>${INLINE_STEP}</workflow>`,
+    `<workflow><comment text="note" disabled="true"><parallel /></comment>${EXTERNAL_STEP}</workflow>`,
   );
   const enabled = assertTransformed(
-    `<workflow><comment text="note">${INLINE_STEP}</comment></workflow>`,
+    `<workflow><comment text="note">${EXTERNAL_STEP}</comment></workflow>`,
   );
   assert.equal("disabled" in enabled.metadata[0], false);
   assert.equal(enabled.children[0].id, "calc");
   const explicitFalse = assertTransformed(
-    `<workflow><comment text="note" disabled="false">${INLINE_STEP}</comment></workflow>`,
+    `<workflow><comment text="note" disabled="false">${EXTERNAL_STEP}</comment></workflow>`,
   );
   assert.equal("disabled" in explicitFalse.metadata[0], false);
   assert.equal(explicitFalse.children[0].id, "calc");
@@ -651,7 +622,7 @@ test("accepts comment disabled true or false and defaults to false", () => {
 test("rejects comment disabled values other than true or false", () => {
   for (const value of ["", "TRUE", "False", "1", "yes", " true"]) {
     assertInvalid(
-      `<workflow><comment text="note" disabled="${value}">${INLINE_STEP}</comment></workflow>`,
+      `<workflow><comment text="note" disabled="${value}">${EXTERNAL_STEP}</comment></workflow>`,
       ["invalid-comment-disabled"],
     );
   }
@@ -660,10 +631,10 @@ test("rejects comment disabled values other than true or false", () => {
 test("disabled comments omit nested content and cannot be re-enabled", () => {
   const model = assertTransformed(`<workflow>
     <comment text="parked" disabled="true">
-      <comment text="inner" disabled="false">${INLINE_STEP}</comment>
+      <comment text="inner" disabled="false">${EXTERNAL_STEP}</comment>
       <step id="hidden" src="./hidden.ts" />
     </comment>
-    ${INLINE_STEP}
+    ${EXTERNAL_STEP}
   </workflow>`);
   assert.equal(model.metadata[0].disabled, true);
   assert.equal(model.metadata[0].text, "parked");
@@ -678,7 +649,7 @@ test("disabled comments omit nested content and cannot be re-enabled", () => {
 test("disabled comments may sit inside input, output, step, and scope", () => {
   const model = assertTransformed(`<workflow>
     <input name="price"><![CDATA[input.price]]><comment text="off" disabled="true"><![CDATA[ * 0.9]]></comment></input>
-    <step id="calc"><comment text="step-off" disabled="true"><input name="skip" /></comment><![CDATA[export default function () { return 1; }]]><comment text="body-off" disabled="true"><![CDATA[ this is not source ]]></comment></step>
+    <step id="calc" src="./calc.mjs"><comment text="step-off" disabled="true"><input name="skip" /></comment><comment text="body-off" disabled="true"><![CDATA[ this is not source ]]></comment></step>
     <scope id="group">
       <comment text="scope-off" disabled="true">
         <step id="hidden" src="./hidden.ts" />
@@ -692,7 +663,7 @@ test("disabled comments may sit inside input, output, step, and scope", () => {
   assert.equal(model.inputs[0].expression, "input.price");
   assert.equal(model.inputs[0].metadata[0].disabled, true);
   assert.equal(model.children[0].inputs.length, 0);
-  assert.equal(model.children[0].source.code, "export default function () { return 1; }");
+  assert.equal(model.children[0].source.src, "./calc.mjs");
   assert.equal(model.children[0].metadata[0].text, "step-off");
   assert.equal(model.children[1].children.length, 1);
   assert.equal(model.children[1].children[0].id, "inner");
@@ -708,16 +679,16 @@ test("disabled content skips inner structure and expression checks", () => {
       <parallel />
       <comment><step /></comment>
     </comment>
-    ${INLINE_STEP}
+    ${EXTERNAL_STEP}
   </workflow>`);
   assertValid(
-    `<workflow><input name="n"><![CDATA[1]]><comment text="off" disabled="true">1 +</comment></input>${INLINE_STEP}</workflow>`,
+    `<workflow><input name="n"><![CDATA[1]]><comment text="off" disabled="true">1 +</comment></input>${EXTERNAL_STEP}</workflow>`,
   );
   assertValid(
     `<workflow><output><![CDATA[1]]><comment text="off" disabled="true">1 +</comment></output></workflow>`,
   );
   assertValid(
-    `<workflow><step id="calc"><![CDATA[export default function () { return 1; }]]><comment text="off" disabled="true">export default (</comment></step></workflow>`,
+    `<workflow><step id="calc" src="./calc.mjs"><comment text="off" disabled="true">export default (</comment></step></workflow>`,
   );
 });
 
@@ -753,12 +724,12 @@ test("remaining structure still validates after disabled content is removed", ()
 
 test("disabled content must still be well-formed XML", () => {
   assert.throws(
-    () => parseXml(`<workflow><comment text="off" disabled="true"><step></comment>${INLINE_STEP}</workflow>`),
+    () => parseXml(`<workflow><comment text="off" disabled="true"><step></comment>${EXTERNAL_STEP}</workflow>`),
     /./,
   );
 });
 
-test("validate skips expressions and inline syntax inside disabled comments", async () => {
+test("validate skips expressions and forbidden inline source inside disabled comments", async () => {
   await mkdir(join(process.cwd(), ".workflow"), { recursive: true });
   const sourceDirectory = await mkdtemp(
     join(process.cwd(), ".workflow", "orcell-disabled-validate-"),
@@ -770,7 +741,7 @@ test("validate skips expressions and inline syntax inside disabled comments", as
       workflowPath,
       `<workflow>
         <input name="n"><![CDATA[1]]><comment text="off" disabled="true">1 +</comment></input>
-        <step id="calc"><![CDATA[export default function () { return 1; }]]><comment text="off" disabled="true">export default (</comment></step>
+        <step id="calc" src="./calc.mjs"><comment text="off" disabled="true">export default (</comment></step>
         <output><![CDATA[nodes.calc]]><comment text="off" disabled="true">1 +</comment></output>
       </workflow>`,
     );
@@ -785,7 +756,7 @@ test("preserves disabled comment content and explanatory text in metadata", () =
     <comment type="intent" text="skip draft">
       <comment text="parked" disabled="true">prefix<![CDATA[<step />]]><!-- note --><parallel id="draft" /></comment>
     </comment>
-    ${INLINE_STEP}
+    ${EXTERNAL_STEP}
   </workflow>`;
   const document = parseXml(xml);
   const model = transformWorkflow(document, "workflow.xml").model;
@@ -825,7 +796,7 @@ test("saves the full XML structure of disabled content in metadata", () => {
         <input name="n"><![CDATA[1 +]]></input>
       </step>
     </comment>
-    ${INLINE_STEP}
+    ${EXTERNAL_STEP}
   </workflow>`;
   const document = parseXml(xml);
   const before = structuredClone(document);
@@ -867,17 +838,17 @@ test("saves the full XML structure of disabled content in metadata", () => {
 test("skips processing instructions inside disabled content and still rejects them elsewhere", () => {
   assertValid(`<workflow>
     <comment text="parked" disabled="true"><?pi parked?><step src="./a.ts"><?pi nested?></step></comment>
-    ${INLINE_STEP}
+    ${EXTERNAL_STEP}
   </workflow>`);
   assertValid(`<workflow>
     <comment text="outer">
       <comment text="inner" disabled="true"><?pi inner?></comment>
     </comment>
-    ${INLINE_STEP}
+    ${EXTERNAL_STEP}
   </workflow>`);
   assertInvalid(`<!DOCTYPE workflow><workflow>
     <comment text="parked" disabled="true"><?pi parked?></comment>
-    ${INLINE_STEP}
+    ${EXTERNAL_STEP}
   </workflow>`, ["unsupported-doctype"]);
   assertInvalid(`<?pi before?><workflow>
     <comment text="parked" disabled="true"><?pi parked?></comment>
@@ -886,11 +857,11 @@ test("skips processing instructions inside disabled content and still rejects th
     "unsupported-processing-instruction",
   ]);
   assertInvalid(
-    `<workflow><comment text="enabled"><?pi enabled?></comment>${INLINE_STEP}</workflow>`,
+    `<workflow><comment text="enabled"><?pi enabled?></comment>${EXTERNAL_STEP}</workflow>`,
     ["unsupported-processing-instruction"],
   );
   assert.throws(
-    () => parseXml(`<workflow><comment text="off" disabled="true"><?pi</comment>${INLINE_STEP}</workflow>`),
+    () => parseXml(`<workflow><comment text="off" disabled="true"><?pi</comment>${EXTERNAL_STEP}</workflow>`),
     /./,
   );
 });
@@ -904,13 +875,14 @@ test("disabled comments do not generate or execute omitted nodes", async () => {
 
   try {
     const workflowPath = join(sourceDirectory, "disabled.xml");
+    await writeFile(join(sourceDirectory, "calc.mjs"), "export default () => 4;");
     await writeFile(
       workflowPath,
       `<workflow>
         <comment text="parked" disabled="true">
           <step id="hidden"><![CDATA[export default function () { throw new Error("ran"); }]]></step>
         </comment>
-        <step id="calc"><![CDATA[export default function () { return 4; }]]></step>
+        <step id="calc" src="./calc.mjs" />
         <output><![CDATA[nodes.calc]]></output>
       </workflow>`,
     );
@@ -922,14 +894,14 @@ test("disabled comments do not generate or execute omitted nodes", async () => {
           <comment text="parked" disabled="true">
             <step id="hidden"><![CDATA[export default function () { throw new Error("ran"); }]]></step>
           </comment>
-          <step id="calc"><![CDATA[export default function () { return 4; }]]></step>
+          <step id="calc" src="./calc.mjs" />
           <output><![CDATA[nodes.calc]]></output>
         </workflow>`,
       ),
     );
     assert.deepEqual(
-      modules.modules.map((module) => module.filePath),
-      ["nodes/0.mjs"],
+      modules.modules.map((module) => module.src),
+      ["./calc.mjs"],
     );
     assert.equal(await runWorkflow(built.entryPath), 4);
   } finally {

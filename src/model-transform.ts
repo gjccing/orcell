@@ -183,17 +183,9 @@ function transformOutput(element: XmlElement): OutputDefinition {
 }
 
 function transformStepSource(element: XmlElement): StepSource {
-  const src = getAttribute(element, "src");
-  if (src !== undefined) {
-    return {
-      kind: "external",
-      src,
-    };
-  }
-
   return {
-    kind: "inline",
-    code: extractDirectSource(element),
+    kind: "external",
+    src: getAttribute(element, "src")!, // Required by structural validation.
   };
 }
 

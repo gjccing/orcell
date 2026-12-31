@@ -1,4 +1,5 @@
-import { test } from "node:test";
+import { after, test } from "node:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -14,16 +15,13 @@ const RUNTIME_SPECIFIER =
 const PUBLIC_RUNTIME_SPECIFIER =
   new URL("../dist/runtime.js", import.meta.url).href;
 
-function inlineStep(id, code, inputs = []) {
-  const step = {
-    kind: "step",
-    inputs,
-    source: { kind: "inline", code },
-  };
-  if (id !== undefined) {
-    step.id = id;
-  }
-  return step;
+const fixtureDirectory = mkdtempSync(join(tmpdir(), "orcell-workflow-steps-"));
+after(() => rmSync(fixtureDirectory, { recursive: true, force: true }));
+let fixtureSequence = 0;
+function fixtureStep(id, code, inputs = []) {
+  const path = join(fixtureDirectory, `step-${++fixtureSequence}.mjs`);
+  writeFileSync(path, code);
+  return externalStep(id, pathToFileURL(path).href, inputs);
 }
 
 function externalStep(id, src, inputs = []) {
@@ -103,6 +101,7 @@ async function withGeneratedWorkflow(workflow, run, externals = {}) {
     const generated = generateWorkflow(workflow, {
       runtimeModuleSpecifier: RUNTIME_SPECIFIER,
       resolveExternalStepModule(reference) {
+        if (reference.src.startsWith("file:")) return reference.src;
         const href = externalUrls[reference.src];
         if (href === undefined) {
           throw new Error(`Missing external module for ${reference.src}`);
@@ -113,14 +112,6 @@ async function withGeneratedWorkflow(workflow, run, externals = {}) {
 
     const entry = join(directory, "entry.mjs");
     await writeFile(entry, generated.entrySource);
-    for (const module of generated.modules.modules) {
-      if (module.kind !== "inline") {
-        continue;
-      }
-      const file = join(directory, ...module.filePath.split("/"));
-      await mkdir(dirname(file), { recursive: true });
-      await writeFile(file, module.source);
-    }
 
     const loaded = await import(pathToFileURL(entry).href);
     await run(loaded.default, generated, directory);
@@ -143,7 +134,7 @@ test("runs a workflow with a single step", async () => {
     workflowNode(
       "single.xml",
       [
-        inlineStep(
+        fixtureStep(
           "prepare",
           "export default function () { return 7; }",
         ),
@@ -162,8 +153,8 @@ test("runs multiple sequential steps", async () => {
     workflowNode(
       "sequence.xml",
       [
-        inlineStep("first", "export default function () { return 2; }"),
-        inlineStep(
+        fixtureStep("first", "export default function () { return 2; }"),
+        fixtureStep(
           "second",
           "export default function (input) { return input.value + 3; }",
           [input("value", "nodes.first")],
@@ -206,8 +197,8 @@ test("lets a step read input and nodes", async () => {
     workflowNode(
       "refs.xml",
       [
-        inlineStep("prepare", "export default function () { return 4; }"),
-        inlineStep(
+        fixtureStep("prepare", "export default function () { return 4; }"),
+        fixtureStep(
           "calculate",
           "export default function (input) { return input.base + input.extra; }",
           [input("base", "nodes.prepare"), input("extra", "input.bonus")],
@@ -226,7 +217,7 @@ test("returns named and anonymous workflow outputs", async () => {
   await withGeneratedWorkflow(
     workflowNode(
       "named.xml",
-      [inlineStep("prepare", "export default function () { return 8; }")],
+      [fixtureStep("prepare", "export default function () { return 8; }")],
       [],
       [output("nodes.prepare", "result")],
     ),
@@ -238,7 +229,7 @@ test("returns named and anonymous workflow outputs", async () => {
   await withGeneratedWorkflow(
     workflowNode(
       "anonymous.xml",
-      [inlineStep("prepare", "export default function () { return 9; }")],
+      [fixtureStep("prepare", "export default function () { return 9; }")],
       [],
       [output("nodes.prepare")],
     ),
@@ -249,26 +240,18 @@ test("returns named and anonymous workflow outputs", async () => {
 });
 
 test("runs nested scopes", async () => {
+  const prepare = fixtureStep("prepare", "export default input => input.number * 2;");
+  const calculate = fixtureStep("calculate", "export default input => input.number + 5;");
   const transformed = transformWorkflow(
     parseXml(`<workflow>
       <input name="number"><![CDATA[10]]></input>
-      <step id="prepare">
+      <step id="prepare" src="${prepare.source.src}">
         <input name="number"><![CDATA[input.number]]></input>
-        <![CDATA[
-          export default function (input) {
-            return input.number * 2;
-          }
-        ]]>
       </step>
       <scope id="process">
         <input name="number"><![CDATA[nodes.prepare]]></input>
-        <step id="calculate">
+        <step id="calculate" src="${calculate.source.src}">
           <input name="number"><![CDATA[input.number]]></input>
-          <![CDATA[
-            export default function (input) {
-              return input.number + 5;
-            }
-          ]]>
         </step>
         <output><![CDATA[nodes.calculate]]></output>
       </scope>
@@ -288,11 +271,11 @@ test("evaluates scope inputs in the parent context", async () => {
     workflowNode(
       "scope-input.xml",
       [
-        inlineStep("prepare", "export default function () { return 11; }"),
+        fixtureStep("prepare", "export default function () { return 11; }"),
         scopeNode(
           "process",
           [
-            inlineStep(
+            fixtureStep(
               "calculate",
               "export default function (input) { return input.number; }",
               [input("number", "input.number")],
@@ -318,7 +301,7 @@ test("evaluates scope outputs in the child context", async () => {
       [
         scopeNode(
           "process",
-          [inlineStep("calculate", "export default function () { return 13; }")],
+          [fixtureStep("calculate", "export default function () { return 13; }")],
           [],
           [output("nodes.calculate")],
         ),
@@ -337,7 +320,7 @@ test("isolates repeated and concurrent scope invocations", async () => {
     workflowNode(
       "scope-isolation.xml",
       [
-        inlineStep(
+        fixtureStep(
           "start",
           `${runtimeImport()}
 export default async function () {
@@ -350,7 +333,7 @@ export default async function () {
         scopeNode(
           "process",
           [
-            inlineStep(
+            fixtureStep(
               "calculate",
               `export default async function (input) {
   await new Promise((resolve) => setTimeout(resolve, 20));
@@ -378,7 +361,7 @@ test("keeps default and explicit task results distinct", async () => {
     workflowNode(
       "task-results.xml",
       [
-        inlineStep(
+        fixtureStep(
           "start",
           `${runtimeImport()}
 export default async function () {
@@ -386,7 +369,7 @@ export default async function () {
   return wait(taskId);
 }`,
         ),
-        inlineStep(
+        fixtureStep(
           "calculate",
           "export default function (input) { return input.n; }",
           [input("n", "1")],
@@ -406,7 +389,7 @@ test("composes invoke, wait, and unschedule", async () => {
     workflowNode(
       "control.xml",
       [
-        inlineStep(
+        fixtureStep(
           "start",
           `${runtimeImport()}
 export default async function () {
@@ -415,7 +398,7 @@ export default async function () {
   return wait(taskId);
 }`,
         ),
-        inlineStep("later", "export default function () { return 17; }"),
+        fixtureStep("later", "export default function () { return 17; }"),
       ],
       [],
       [output("nodes.start")],
@@ -431,15 +414,15 @@ test("lets a step function use the public runtime API", async () => {
     workflowNode(
       "runtime-api.xml",
       [
-        inlineStep(
+        fixtureStep(
           "start",
           `${runtimeImport()}
 export default function () {
   return invoke("finish");
 }`,
         ),
-        inlineStep("finish", "export default function () { return 19; }"),
-        inlineStep(
+        fixtureStep("finish", "export default function () { return 19; }"),
+        fixtureStep(
           "collect",
           `${runtimeImport()}
 export default function (input) {
@@ -463,7 +446,7 @@ test("propagates a step failure", async () => {
   try {
     await withGeneratedWorkflow(
       workflowNode("step-failure.xml", [
-        inlineStep(
+        fixtureStep(
           "prepare",
           "export default function () { throw globalThis.__orcellWorkflowFailure; }",
         ),
@@ -484,7 +467,7 @@ test("propagates a child scope failure", async () => {
     await withGeneratedWorkflow(
       workflowNode("scope-failure.xml", [
         scopeNode("process", [
-          inlineStep(
+          fixtureStep(
             "calculate",
             "export default function () { throw globalThis.__orcellWorkflowFailure; }",
           ),
@@ -505,7 +488,7 @@ test("propagates external cancellation", async () => {
   try {
     await withGeneratedWorkflow(
       workflowNode("cancel.xml", [
-        inlineStep(
+        fixtureStep(
           "prepare",
           `${runtimeImport()}
 export default async function () {
@@ -541,7 +524,7 @@ test("does not execute a step function cancelled during input preparation", asyn
   try {
     await withGeneratedWorkflow(
       workflowNode("cancel-prepare.xml", [
-        inlineStep(
+        fixtureStep(
           "prepare",
           `export default function () {
   globalThis.__orcellStepExecuted = true;
@@ -581,7 +564,7 @@ test("does not execute a step function cancelled during module loading", async (
   try {
     await withGeneratedWorkflow(
       workflowNode("cancel-load.xml", [
-        inlineStep(
+        fixtureStep(
           "prepare",
           `globalThis.__orcellLoadStarted.resolve();
 await globalThis.__orcellLoadGate.promise;
@@ -615,7 +598,7 @@ test("cleans up retained resources", async () => {
       workflowNode(
         "retain.xml",
         [
-          inlineStep(
+          fixtureStep(
             "prepare",
             `${runtimeImport()}
 export default function () {
@@ -664,8 +647,8 @@ test("runs anonymous nodes and special ids", async () => {
     workflowNode(
       "ids.xml",
       [
-        inlineStep(undefined, "export default function () { globalThis.__orcellAnonymousRan = true; return 1; }"),
-        inlineStep(
+        fixtureStep(undefined, "export default function () { globalThis.__orcellAnonymousRan = true; return 1; }"),
+        fixtureStep(
           'weird "id"',
           "export default function () { return 29; }",
         ),
@@ -689,7 +672,7 @@ test("does not initialize an unscheduled step module", async () => {
       workflowNode(
         "unschedule-init.xml",
         [
-          inlineStep(
+          fixtureStep(
             "start",
             `${runtimeImport()}
 export default function () {
@@ -697,7 +680,7 @@ export default function () {
   return 1;
 }`,
           ),
-          inlineStep(
+          fixtureStep(
             "later",
             `globalThis.__orcellUnscheduledInitialized = true;
 export default function () { return 2; }`,
@@ -721,7 +704,7 @@ test("isolates context across repeated generated workflow runs", async () => {
     workflowNode(
       "repeat.xml",
       [
-        inlineStep(
+        fixtureStep(
           "prepare",
           "export default function (input) { return input.number; }",
           [input("number", "input.number")],
@@ -742,7 +725,7 @@ test("does not run a workflow when the entry module is imported", async () => {
   try {
     await withGeneratedWorkflow(
       workflowNode("import.xml", [
-        inlineStep(
+        fixtureStep(
           "prepare",
           `globalThis.__orcellImportedRun = true;
 export default function () { return 1; }`,
@@ -778,7 +761,7 @@ test("repeats generation with identical results", () => {
   const workflow = workflowNode(
     "deterministic.xml",
     [
-      inlineStep("prepare", "export default function () { return 1; }"),
+      fixtureStep("prepare", "export default function () { return 1; }"),
       scopeNode("process", [
         externalStep("load", "./load.mjs"),
       ]),
@@ -800,7 +783,7 @@ test("does not modify the original core model", () => {
   const workflow = workflowNode(
     "immutable.xml",
     [
-      inlineStep("prepare", "export default function () { return 1; }"),
+      fixtureStep("prepare", "export default function () { return 1; }"),
       scopeNode("process", [externalStep("load", "./load.mjs")]),
     ],
     [input("number", "10")],

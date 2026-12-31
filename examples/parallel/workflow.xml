@@ -2,34 +2,15 @@
   <input name="left"><![CDATA[2]]></input>
   <input name="right"><![CDATA[3]]></input>
 
-  <step id="dispatch">
+  <step id="dispatch" src="./dispatch.mjs">
     <input name="left"><![CDATA[input.left]]></input>
     <input name="right"><![CDATA[input.right]]></input>
-    <![CDATA[
-      import { invoke, unschedule, wait } from "orcell/runtime";
-
-      export default async function (input) {
-        unschedule("worker");
-        const first = invoke("worker", { value: input.left });
-        const second = invoke("worker", { value: input.right });
-        return {
-          left: await wait(first),
-          right: await wait(second),
-        };
-      }
-    ]]>
   </step>
 
   <scope id="worker">
     <input name="value"></input>
-    <step id="compute">
+    <step id="compute" src="./compute.mjs">
       <input name="value"><![CDATA[input.value]]></input>
-      <![CDATA[
-        export default async function (input) {
-          await Promise.resolve();
-          return input.value * 10;
-        }
-      ]]>
     </step>
     <output><![CDATA[nodes.compute]]></output>
   </scope>

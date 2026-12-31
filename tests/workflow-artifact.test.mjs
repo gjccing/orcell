@@ -1,4 +1,5 @@
 import { test } from "node:test";
+import { writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import fs from "node:fs/promises";
 import assert from "node:assert/strict";
@@ -18,16 +19,11 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { buildWorkflowArtifact } from "../dist/workflow-artifact.js";
 
-function inlineStep(id, code, inputs = []) {
-  const step = {
-    kind: "step",
-    inputs,
-    source: { kind: "inline", code },
-  };
-  if (id !== undefined) {
-    step.id = id;
-  }
-  return step;
+let fixtureSequence = 0;
+function fixtureStep(sourcePath, id, code, inputs = []) {
+  const src = `./step-fixture-${++fixtureSequence}.mjs`;
+  writeFileSync(resolve(dirname(sourcePath), src), code);
+  return externalStep(id, src, inputs);
 }
 
 function externalStep(id, src, inputs = []) {
@@ -133,7 +129,7 @@ test("creates an independent artifact directory with the complete file layout", 
 
     const artifact = await buildWorkflowArtifact(
       workflowNode(sourcePath, [
-        inlineStep("prepare", "export default function () { return 1; }"),
+        fixtureStep(sourcePath, "prepare", "export default function () { return 1; }"),
       ]),
       outputDirectory,
     );
@@ -145,34 +141,30 @@ test("creates an independent artifact directory with the complete file layout", 
     assert.equal(artifact.entryPath, join(artifact.directory, "workflow.gen.mjs"));
     assert.equal(artifact.entryUrl, pathToFileURL(artifact.entryPath).href);
     assert.deepEqual(await listRelativeFiles(artifact.directory), [
-      "nodes/0.mjs",
-      "workflow.gen.mjs",
+        "workflow.gen.mjs",
     ]);
     assert.equal(await readFile(sourcePath, "utf8"), xml);
   });
 });
 
-test("writes nested inline modules to executable-child-index paths", async () => {
+test("writes no generated step files for nested scopes", async () => {
   await withWorkspace(async ({ sourceDirectory, outputDirectory }) => {
     const sourcePath = join(sourceDirectory, "nested.xml");
     await writeFile(sourcePath, "<workflow></workflow>\n");
 
     const artifact = await buildWorkflowArtifact(
       workflowNode(sourcePath, [
-        inlineStep("first", "export default function () { return 1; }"),
+        fixtureStep(sourcePath, "first", "export default function () { return 1; }"),
         scopeNode("group", [
-          inlineStep("inner-a", "export default function () { return 2; }"),
-          inlineStep("inner-b", "export default function () { return 3; }"),
+          fixtureStep(sourcePath, "inner-a", "export default function () { return 2; }"),
+          fixtureStep(sourcePath, "inner-b", "export default function () { return 3; }"),
         ]),
       ]),
       outputDirectory,
     );
 
     assert.deepEqual(await listRelativeFiles(artifact.directory), [
-      "nodes/0.mjs",
-      "nodes/1/0.mjs",
-      "nodes/1/1.mjs",
-      "workflow.gen.mjs",
+        "workflow.gen.mjs",
     ]);
   });
 });
@@ -186,7 +178,7 @@ test("loads the generated entry with Node.js native ESM", async () => {
       workflowNode(
         sourcePath,
         [
-          inlineStep("prepare", "export default function () { return 7; }"),
+          fixtureStep(sourcePath, "prepare", "export default function () { return 7; }"),
         ],
         [],
         [output("nodes.prepare")],
@@ -207,7 +199,7 @@ test("does not overwrite a previous artifact when the same workflow is rebuilt",
     const first = await buildWorkflowArtifact(
       workflowNode(
         sourcePath,
-        [inlineStep("prepare", "export default function () { return 1; }")],
+        [fixtureStep(sourcePath, "prepare", "export default function () { return 1; }")],
         [],
         [output("nodes.prepare")],
       ),
@@ -216,7 +208,7 @@ test("does not overwrite a previous artifact when the same workflow is rebuilt",
     const second = await buildWorkflowArtifact(
       workflowNode(
         sourcePath,
-        [inlineStep("prepare", "export default function () { return 2; }")],
+        [fixtureStep(sourcePath, "prepare", "export default function () { return 2; }")],
         [],
         [output("nodes.prepare")],
       ),
@@ -226,18 +218,14 @@ test("does not overwrite a previous artifact when the same workflow is rebuilt",
     assert.notEqual(first.directory, second.directory);
     assert.equal((await stat(first.entryPath)).isFile(), true);
     assert.equal((await stat(second.entryPath)).isFile(), true);
-    assert.equal(
-      await readFile(join(first.directory, "nodes/0.mjs"), "utf8"),
-      "export default function () { return 1; }",
-    );
-    assert.equal(
-      await readFile(join(second.directory, "nodes/0.mjs"), "utf8"),
-      "export default function () { return 2; }",
-    );
+    assert.equal(await (await loadArtifact(first))(), 1);
+    assert.equal(await (await loadArtifact(second))(), 2);
+    assert.deepEqual(await listRelativeFiles(first.directory), ["workflow.gen.mjs"]);
+    assert.deepEqual(await listRelativeFiles(second.directory), ["workflow.gen.mjs"]);
   });
 });
 
-test("does not reuse the native ESM cache of a previous artifact", async () => {
+test("does not reuse the generated entry cache across artifacts with different external modules", async () => {
   await withWorkspace(async ({ sourceDirectory, outputDirectory }) => {
     const sourcePath = join(sourceDirectory, "cache.xml");
     await writeFile(sourcePath, "<workflow></workflow>\n");
@@ -245,7 +233,7 @@ test("does not reuse the native ESM cache of a previous artifact", async () => {
     const first = await buildWorkflowArtifact(
       workflowNode(
         sourcePath,
-        [inlineStep("prepare", "export default function () { return 1; }")],
+        [fixtureStep(sourcePath, "prepare", "export default function () { return 1; }")],
         [],
         [output("nodes.prepare")],
       ),
@@ -257,7 +245,7 @@ test("does not reuse the native ESM cache of a previous artifact", async () => {
     const second = await buildWorkflowArtifact(
       workflowNode(
         sourcePath,
-        [inlineStep("prepare", "export default function () { return 2; }")],
+        [fixtureStep(sourcePath, "prepare", "export default function () { return 2; }")],
         [],
         [output("nodes.prepare")],
       ),
@@ -266,6 +254,20 @@ test("does not reuse the native ESM cache of a previous artifact", async () => {
     const secondRun = await loadArtifact(second);
     assert.equal(await secondRun(), 2);
     assert.equal(await firstRun(), 1);
+  });
+});
+
+test("reuses native ESM module state when steps share the same src", async () => {
+  await withWorkspace(async ({ sourceDirectory, outputDirectory }) => {
+    const sourcePath = join(sourceDirectory, "shared.xml");
+    await writeSourceFile(sourceDirectory, "counter.mjs", "let count = 0; export default () => ++count;");
+    const artifact = await buildWorkflowArtifact(
+      workflowNode(sourcePath, [externalStep("first", "./counter.mjs"), externalStep("second", "./counter.mjs")], [], [output("[nodes.first, nodes.second]")]),
+      outputDirectory,
+    );
+    const run = await loadArtifact(artifact);
+    assert.deepEqual(await run(), [1, 2]);
+    assert.deepEqual(await run(), [3, 4]);
   });
 });
 
@@ -283,7 +285,7 @@ test("cleans up a partial artifact when the build fails", async (t) => {
     const failure = new Error("entry write failed");
     const writer = t.mock.method(fs, "writeFile", async (path, ...args) => {
       if (basename(path) === "workflow.gen.mjs") {
-        await stat(join(dirname(path), "nodes/0.mjs"));
+        assert.deepEqual(await listRelativeFiles(dirname(path)), []);
         throw failure;
       }
       return original(path, ...args);
@@ -293,7 +295,7 @@ test("cleans up a partial artifact when the build fails", async (t) => {
       await assert.rejects(
         buildWorkflowArtifact(
           workflowNode(sourcePath, [
-            inlineStep("prepare", "export default function () { return 1; }"),
+            fixtureStep(sourcePath, "prepare", "export default function () { return 1; }"),
           ]),
           outputDirectory,
         ),
@@ -342,7 +344,7 @@ test("resolves a relative external src from the original XML directory", async (
   });
 });
 
-test("resolves inline static relative imports from the original XML directory", async () => {
+test("resolves external static relative imports from the source module directory", async () => {
   await withWorkspace(async ({ sourceDirectory, outputDirectory }) => {
     const sourcePath = join(sourceDirectory, "static-import.xml");
     await writeFile(sourcePath, "<workflow></workflow>\n");
@@ -356,7 +358,7 @@ test("resolves inline static relative imports from the original XML directory", 
       workflowNode(
         sourcePath,
         [
-          inlineStep(
+          fixtureStep(sourcePath,
             "prepare",
             [
               'import { value } from "./value.mjs";',
@@ -375,7 +377,7 @@ test("resolves inline static relative imports from the original XML directory", 
   });
 });
 
-test("resolves inline re-exports from the original XML directory", async () => {
+test("resolves external re-exports from the source module directory", async () => {
   await withWorkspace(async ({ sourceDirectory, outputDirectory }) => {
     const sourcePath = join(sourceDirectory, "reexport.xml");
     await writeFile(sourcePath, "<workflow></workflow>\n");
@@ -389,7 +391,7 @@ test("resolves inline re-exports from the original XML directory", async () => {
       workflowNode(
         sourcePath,
         [
-          inlineStep(
+          fixtureStep(sourcePath,
             "prepare",
             'export { default } from "./impl.mjs";\n',
           ),
@@ -405,7 +407,7 @@ test("resolves inline re-exports from the original XML directory", async () => {
   });
 });
 
-test("resolves inline dynamic relative imports from the original XML directory", async () => {
+test("resolves external dynamic relative imports from the source module directory", async () => {
   await withWorkspace(async ({ sourceDirectory, outputDirectory }) => {
     const sourcePath = join(sourceDirectory, "dynamic-import.xml");
     await writeFile(sourcePath, "<workflow></workflow>\n");
@@ -419,7 +421,7 @@ test("resolves inline dynamic relative imports from the original XML directory",
       workflowNode(
         sourcePath,
         [
-          inlineStep(
+          fixtureStep(sourcePath,
             "prepare",
             [
               "export default async function () {",
@@ -454,7 +456,7 @@ test("resolves computed dynamic imports from the original XML directory", async 
       workflowNode(
         sourcePath,
         [
-          inlineStep(
+          fixtureStep(sourcePath,
             "prepare",
             [
               "export default async function () {",
@@ -476,7 +478,7 @@ test("resolves computed dynamic imports from the original XML directory", async 
   });
 });
 
-test("resolves bare package imports from a generated inline module", async () => {
+test("resolves bare package imports from an external step module", async () => {
   await withWorkspace(async ({ sourceDirectory, outputDirectory }) => {
     const sourcePath = join(sourceDirectory, "bare-import.xml");
     await writeFile(sourcePath, "<workflow></workflow>\n");
@@ -485,7 +487,7 @@ test("resolves bare package imports from a generated inline module", async () =>
       workflowNode(
         sourcePath,
         [
-          inlineStep(
+          fixtureStep(sourcePath,
             "prepare",
             [
               'import { parse } from "acorn";',
@@ -506,7 +508,7 @@ test("resolves bare package imports from a generated inline module", async () =>
   });
 });
 
-test("resolves Node.js built-in imports from a generated inline module", async () => {
+test("resolves Node.js built-in imports from an external step module", async () => {
   await withWorkspace(async ({ sourceDirectory, outputDirectory }) => {
     const sourcePath = join(sourceDirectory, "builtin-import.xml");
     await writeFile(sourcePath, "<workflow></workflow>\n");
@@ -515,7 +517,7 @@ test("resolves Node.js built-in imports from a generated inline module", async (
       workflowNode(
         sourcePath,
         [
-          inlineStep(
+          fixtureStep(sourcePath,
             "prepare",
             [
               'import { basename } from "node:path";',
@@ -559,7 +561,7 @@ test("resolves dynamic imports in entry expressions from the original XML direct
   });
 });
 
-test("shares the public runtime binding with generated modules", async () => {
+test("shares the public runtime binding with external modules", async () => {
   await withWorkspace(async ({ sourceDirectory, outputDirectory }) => {
     const sourcePath = join(sourceDirectory, "runtime-binding.xml");
     await writeFile(sourcePath, "<workflow></workflow>\n");
@@ -568,7 +570,7 @@ test("shares the public runtime binding with generated modules", async () => {
       workflowNode(
         sourcePath,
         [
-          inlineStep(
+          fixtureStep(sourcePath,
             "prepare",
             [
               'import { getSignal } from "orcell/runtime";',
@@ -642,7 +644,7 @@ test("does not change resolution for unrelated modules", async () => {
     const artifact = await buildWorkflowArtifact(
       workflowNode(
         sourcePath,
-        [inlineStep("prepare", "export default function () { return 1; }")],
+        [fixtureStep(sourcePath, "prepare", "export default function () { return 1; }")],
         [],
         [output("nodes.prepare")],
       ),
@@ -668,7 +670,7 @@ test("keeps relative import bases isolated across workflows", async () => {
     await writeSourceFile(firstDirectory, "shared.mjs", "export const value = 51;\n");
     await writeSourceFile(secondDirectory, "shared.mjs", "export const value = 52;\n");
 
-    const inline = [
+    const sharedCode = [
       'import { value } from "./shared.mjs";',
       "export default function () { return value; }",
     ].join("\n");
@@ -676,7 +678,7 @@ test("keeps relative import bases isolated across workflows", async () => {
     const first = await buildWorkflowArtifact(
       workflowNode(
         firstSource,
-        [inlineStep("prepare", inline)],
+        [fixtureStep(firstSource, "prepare", sharedCode)],
         [],
         [output("nodes.prepare")],
       ),
@@ -685,7 +687,7 @@ test("keeps relative import bases isolated across workflows", async () => {
     const second = await buildWorkflowArtifact(
       workflowNode(
         secondSource,
-        [inlineStep("prepare", inline)],
+        [fixtureStep(secondSource, "prepare", sharedCode)],
         [],
         [output("nodes.prepare")],
       ),
@@ -708,7 +710,7 @@ test("runs multiple artifacts concurrently", async () => {
       workflowNode(
         firstSource,
         [
-          inlineStep(
+          fixtureStep(firstSource,
             "prepare",
             "export default async function () { await Promise.resolve(); return 61; }",
           ),
@@ -722,7 +724,7 @@ test("runs multiple artifacts concurrently", async () => {
       workflowNode(
         secondSource,
         [
-          inlineStep(
+          fixtureStep(secondSource,
             "prepare",
             "export default async function () { await Promise.resolve(); return 62; }",
           ),
@@ -746,7 +748,7 @@ test("runs multiple artifacts concurrently", async () => {
   });
 });
 
-test("preserves inline module source exactly", async () => {
+test("leaves external module source and import.meta.url unchanged", async () => {
   await withWorkspace(async ({ sourceDirectory, outputDirectory }) => {
     const sourcePath = join(sourceDirectory, "preserve.xml");
     await writeFile(sourcePath, "<workflow></workflow>\n");
@@ -764,29 +766,26 @@ test("preserves inline module source exactly", async () => {
       "export const value = 71;\n",
     );
 
+    const step = fixtureStep(sourcePath, "prepare", source);
     const artifact = await buildWorkflowArtifact(
       workflowNode(
         sourcePath,
-        [inlineStep("prepare", source)],
+        [step],
         [],
         [output("nodes.prepare")],
       ),
       outputDirectory,
     );
 
-    const written = await readFile(join(artifact.directory, "nodes/0.mjs"), "utf8");
+    const written = await readFile(resolve(sourceDirectory, step.source.src), "utf8");
     assert.equal(written, source);
     assert.equal(await (await loadArtifact(artifact))(), 71);
 
+    const identityStep = fixtureStep(sourcePath, "prepare", "export default function () { return import.meta.url; }");
     const identityArtifact = await buildWorkflowArtifact(
       workflowNode(
         sourcePath,
-        [
-          inlineStep(
-            "prepare",
-            "export default function () { return import.meta.url; }",
-          ),
-        ],
+        [identityStep],
         [],
         [output("nodes.prepare")],
       ),
@@ -796,7 +795,7 @@ test("preserves inline module source exactly", async () => {
     assert.equal(
       moduleUrl,
       pathToFileURL(
-        await realpath(join(identityArtifact.directory, "nodes/0.mjs")),
+        await realpath(resolve(sourceDirectory, identityStep.source.src)),
       ).href,
     );
     assert.notEqual(moduleUrl, pathToFileURL(await realpath(sourcePath)).href);
@@ -811,7 +810,7 @@ test("does not execute user code during build", async () => {
 
     const artifact = await buildWorkflowArtifact(
       workflowNode(sourcePath, [
-        inlineStep(
+        fixtureStep(sourcePath,
           "prepare",
           [
             'import { writeFileSync } from "node:fs";',
@@ -844,7 +843,7 @@ test("supports source paths with spaces and special characters", async () => {
         workflowNode(
           sourcePath,
           [
-            inlineStep(
+            fixtureStep(sourcePath,
               "prepare",
               [
                 'import { value } from "./special value.mjs";',
@@ -901,7 +900,7 @@ async function writeFakeOrcellPackage(directory) {
   );
 }
 
-test("resolves orcell/runtime for generated modules outside the repository", async () => {
+test("resolves orcell/runtime in generated entry expressions outside the repository", async () => {
   await withOutsideWorkspace(async ({ sourceDirectory, outputDirectory }) => {
     const sourcePath = join(sourceDirectory, "outside-runtime.xml");
     await writeFile(sourcePath, "<workflow></workflow>\n");
@@ -909,19 +908,9 @@ test("resolves orcell/runtime for generated modules outside the repository", asy
     const artifact = await buildWorkflowArtifact(
       workflowNode(
         sourcePath,
-        [
-          inlineStep(
-            "prepare",
-            [
-              'import { getSignal } from "orcell/runtime";',
-              "export default function () {",
-              "  return getSignal() instanceof AbortSignal;",
-              "}",
-            ].join("\n"),
-          ),
-        ],
         [],
-        [output("nodes.prepare")],
+        [],
+        [output('(await import("orcell/runtime")).getSignal === (await import(' + JSON.stringify(new URL("../dist/runtime.js", import.meta.url).href) + ')).getSignal')],
       ),
       outputDirectory,
     );
@@ -931,7 +920,7 @@ test("resolves orcell/runtime for generated modules outside the repository", asy
   });
 });
 
-test("keeps generated modules on the shared runtime when a local orcell package exists", async () => {
+test("keeps generated entry expressions on the shared runtime when a local orcell package exists", async () => {
   await withOutsideWorkspace(async ({ sourceDirectory, outputDirectory }) => {
     const sourcePath = join(sourceDirectory, "foreign-runtime.xml");
     await writeFile(sourcePath, "<workflow></workflow>\n");
@@ -940,19 +929,9 @@ test("keeps generated modules on the shared runtime when a local orcell package 
     const artifact = await buildWorkflowArtifact(
       workflowNode(
         sourcePath,
-        [
-          inlineStep(
-            "prepare",
-            [
-              'import { getSignal } from "orcell/runtime";',
-              "export default function () {",
-              "  return getSignal() instanceof AbortSignal;",
-              "}",
-            ].join("\n"),
-          ),
-        ],
         [],
-        [output("nodes.prepare")],
+        [],
+        [output('(await import("orcell/runtime")).getSignal === (await import(' + JSON.stringify(new URL("../dist/runtime.js", import.meta.url).href) + ')).getSignal')],
       ),
       outputDirectory,
     );
@@ -980,7 +959,7 @@ test("does not change orcell/runtime resolution for non-generated modules", asyn
     const artifact = await buildWorkflowArtifact(
       workflowNode(
         sourcePath,
-        [inlineStep("prepare", "export default function () { return 1; }")],
+        [fixtureStep(sourcePath, "prepare", "export default function () { return 1; }")],
         [],
         [output("nodes.prepare")],
       ),
@@ -1071,13 +1050,13 @@ test("supports explicit file URLs and absolute external file paths", async () =>
   });
 });
 
-test("resolves inline and entry imports after moving the artifact directory", async () => {
+test("resolves external step and entry imports after moving the artifact directory", async () => {
   await withWorkspace(async ({ sourceDirectory, outputDirectory }) => {
     await writeSourceFile(sourceDirectory, "value.mjs", "export const value = 21;");
     const artifact = await buildWorkflowArtifact(
       workflowNode(
         join(sourceDirectory, "workflow.xml"),
-        [inlineStep("read", `
+        [fixtureStep(join(sourceDirectory, "workflow.xml"), "read", `
           import { value } from "./value.mjs";
           import { getSignal } from "orcell/runtime";
           export default () => getSignal().aborted ? 0 : value;

@@ -30,7 +30,7 @@ orcell status "$(ls -t .workflow/*.jsonl | head -n 1)"
 
 | Command | Behavior |
 | --- | --- |
-| `validate <workflow.xml>` | Validate XML, structure, expressions and inline JavaScript syntax in memory. The library exposes `validateWorkflow(path)`. Imports and default export types are checked at execution time. |
+| `validate <workflow.xml>` | Validate XML, structure and expressions in memory. The library exposes `validateWorkflow(path)`. External Step file existence, syntax, imports and default export types are checked at execution time. |
 | `build <workflow.xml>` | Write a fresh artifact under `.workflow/` and print its absolute entry path. |
 | `exec <workflow.xml> [args...]` | Build and execute. Supply strings in workflow input order, or pass a single `--input` JSON object for named and typed values. Omitted inputs use their declared defaults. |
 | `status <log-file> [--run-id <id>]` | Replay a JSONL file and print the snapshot as JSON. Select a run when the file contains several. |
@@ -61,18 +61,22 @@ It may also use two metadata tags that do not change execution:
 <workflow>
   <input name="number"><![CDATA[10]]></input>
 
-  <step id="prepare">
+  <step id="prepare" src="./double.mjs">
     <input name="number"><![CDATA[input.number]]></input>
-    <![CDATA[
-      export default function (input) {
-        return input.number * 2;
-      }
-    ]]>
   </step>
 
   <output><![CDATA[nodes.prepare]]></output>
 </workflow>
 ```
+
+`step` requires a `src` module; inline Step code is not supported. The module receives the prepared input object:
+
+```js
+// double.mjs
+export default input => input.number * 2;
+```
+
+`input` and `output` still accept JavaScript expressions. `comment` keeps its transparent wrapper and disabled-content behavior.
 
 ## Build and run
 
@@ -88,7 +92,7 @@ console.log(output); // 8
 
 Each build writes a new artifact directory under the given output directory. The generated entry file is `workflow.gen.mjs`. Workflow identity remains the original XML source path.
 
-You can move the complete artifact directory and pass the new entry path to `runWorkflow()`. Keep the shared Orcell runtime and external dependencies at their original locations. Inline modules and entry expressions resolve imports from the original XML directory.
+You can move the complete artifact directory and pass the new entry path to `runWorkflow()`. Keep the shared Orcell runtime, external Step modules and dependencies at their original locations. Entry expressions resolve imports from the original XML directory; imports inside Step modules use native resolution. Multiple Steps referencing the same module share its native ESM module state.
 
 Run only trusted workflows. Expressions and steps run as JavaScript with the host process’s permissions. Context cloning isolates data between containers and leaves process globals and cached ESM module state shared.
 

@@ -8,16 +8,10 @@ const COMPLETE_EXAMPLE = `<workflow>
     <![CDATA[10]]>
   </input>
 
-  <step id="prepare">
+  <step id="prepare" src="./prepare.mjs">
     <input name="number">
       <![CDATA[input.number]]>
     </input>
-
-    <![CDATA[
-      export default function (input) {
-        return input.number * 2;
-      }
-    ]]>
   </step>
 
   <scope id="process">
@@ -80,9 +74,7 @@ test("accepts anonymous executable nodes and optional ids", () => {
   assertValid(`<workflow>
     <step src="./a.ts" />
     <scope>
-      <step>
-        <![CDATA[export default function () { return 1; }]]>
-      </step>
+      <step src="./b.mjs" />
     </scope>
   </workflow>`);
 });
@@ -108,8 +100,8 @@ test("accepts a step with only a src attribute", () => {
   assertValid(`<workflow><step src="./process.ts" /></workflow>`);
 });
 
-test("accepts a step with only inline function source", () => {
-  assertValid(`<workflow>
+test("rejects a step with inline function source and no src", () => {
+  assertInvalid(`<workflow>
     <step>
       <![CDATA[
         export default function (input) {
@@ -117,10 +109,10 @@ test("accepts a step with only inline function source", () => {
         }
       ]]>
     </step>
-  </workflow>`);
+  </workflow>`, ["unexpected-text", "missing-step-source"]);
 });
 
-test("does not treat formatting whitespace as inline step source", () => {
+test("allows formatting whitespace inside step", () => {
   assertValid(`<workflow>
     <step src="./process.ts">
     </step>
@@ -290,7 +282,7 @@ test("rejects input without a name", () => {
   assertInvalid(`<workflow><input /></workflow>`, ["missing-input-name"]);
 });
 
-test("rejects a step that has neither src nor inline source", () => {
+test("rejects a step without src", () => {
   assertInvalid(`<workflow><step /></workflow>`, ["missing-step-source"]);
   assertInvalid(
     `<workflow><step>
@@ -306,14 +298,14 @@ test("rejects a step that has neither src nor inline source", () => {
   );
 });
 
-test("rejects a step that has both src and inline source", () => {
+test("rejects inline source even with src", () => {
   assertInvalid(
     `<workflow>
       <step src="./process.ts">
         <![CDATA[export default function () { return 1; }]]>
       </step>
     </workflow>`,
-    ["conflicting-step-source"],
+    ["unexpected-text"],
   );
 });
 
@@ -434,8 +426,9 @@ test("treats blank text and CDATA as absent source", () => {
     `<workflow><step><![CDATA[   ]]></step></workflow>`,
     ["missing-step-source"],
   );
-  assertValid(
+  assertInvalid(
     `<workflow><step src="./a.ts"><![CDATA[   ]]></step></workflow>`,
+    ["unexpected-text"],
   );
 });
 

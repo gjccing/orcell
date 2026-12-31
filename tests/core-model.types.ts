@@ -59,8 +59,8 @@ const workflowWithNestedScope: WorkflowNode = {
               kind: "step",
               inputs: [],
               source: {
-                kind: "inline",
-                code: "export default function () { return 1; }",
+                kind: "external",
+                src: "./prepare.mjs",
               },
             },
           ],
@@ -82,12 +82,12 @@ const workflowWithNestedScope: WorkflowNode = {
   outputs: [],
 };
 
-const inlineStep: StepNode = {
+const firstStep: StepNode = {
   kind: "step",
   inputs: [],
   source: {
-    kind: "inline",
-    code: "export default function (input) { return input; }",
+    kind: "external",
+    src: "./prepare.mjs",
   },
 };
 
@@ -104,7 +104,7 @@ const externalStep: StepNode = {
 const anonymousScope: ScopeNode = {
   kind: "scope",
   inputs: [],
-  children: [inlineStep, externalStep],
+  children: [firstStep, externalStep],
   outputs: [],
 };
 
@@ -135,8 +135,8 @@ const stepWithChildren: StepNode = {
   kind: "step",
   inputs: [],
   source: {
-    kind: "inline",
-    code: "export default function () { return 1; }",
+    kind: "external",
+    src: "./prepare.mjs",
   },
   // @ts-expect-error StepNode does not have children
   children: [],
@@ -179,8 +179,8 @@ const outputWithoutExpression: OutputDefinition = {
   name: "total",
 };
 
-// @ts-expect-error inline StepSource requires code
-const inlineWithoutCode: StepSource = {
+const inlineSource: StepSource = {
+  // @ts-expect-error inline StepSource is no longer supported
   kind: "inline",
 };
 
@@ -195,7 +195,7 @@ const descriptionMetadata: DescriptionMetadata = {
 };
 
 const executableChildren: ExecutableNode[] = [
-  inlineStep,
+  firstStep,
   anonymousScope,
   // @ts-expect-error InputDefinition is not an ExecutableNode
   callerProvidedInput,
@@ -213,7 +213,7 @@ void stepWithOutputs;
 void scopeWithWorkflow;
 void inputWithoutName;
 void outputWithoutExpression;
-void inlineWithoutCode;
+void inlineSource;
 void externalWithoutSrc;
 void namedOutput;
 void executableChildren;

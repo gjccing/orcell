@@ -42,9 +42,12 @@ async function withWorkspace(run) {
   }
 }
 
-async function writeXml(directory, name, contents) {
+async function writeXml(directory, name, contents, modules = {}) {
   const file = join(directory, name);
   await mkdir(dirname(file), { recursive: true });
+  for (const [name, source] of Object.entries(modules)) {
+    await writeFile(join(dirname(file), name), source);
+  }
   await writeFile(file, contents);
   return file;
 }
@@ -80,16 +83,15 @@ test("builds a real XML file into an artifact and runs it to output", async () =
       "calculate.xml",
       `<workflow>
         <input name="number"><![CDATA[10]]></input>
-        <step id="prepare">
+        <step id="prepare" src="./writeXml-1.mjs">
           <input name="number"><![CDATA[input.number]]></input>
-          <![CDATA[
-            export default function (input) {
-              return input.number * 2;
-            }
-          ]]>
         </step>
         <output><![CDATA[nodes.prepare]]></output>
-      </workflow>`,
+      </workflow>`, {
+      "writeXml-1.mjs": `export default function (input) {
+              return input.number * 2;
+            }`
+    },
     );
 
     const artifact = await buildWorkflow(sourcePath, outputDirectory);
@@ -109,15 +111,13 @@ test("does not execute user code during build", async () => {
       sourceDirectory,
       "no-exec.xml",
       `<workflow>
-        <step id="prepare">
-          <![CDATA[
-            import { writeFileSync } from "node:fs";
+        <step id="prepare" src="./writeXml-2.mjs" />
+      </workflow>`, {
+      "writeXml-2.mjs": `import { writeFileSync } from "node:fs";
             writeFileSync(${JSON.stringify(marker)}, "executed");
             throw new Error("user code executed during build");
-            export default function () { return 1; }
-          ]]>
-        </step>
-      </workflow>`,
+            export default function () { return 1; }`
+    },
     );
 
     const artifact = await buildWorkflow(sourcePath, outputDirectory);
@@ -132,11 +132,11 @@ test("does not rebuild the workflow during run", async () => {
       sourceDirectory,
       "no-rebuild.xml",
       `<workflow>
-        <step id="prepare">
-          <![CDATA[export default function () { return 3; }]]>
-        </step>
+        <step id="prepare" src="./writeXml-3.mjs" />
         <output><![CDATA[nodes.prepare]]></output>
-      </workflow>`,
+      </workflow>`, {
+      "writeXml-3.mjs": `export default function () { return 3; }`
+    },
     );
 
     const artifact = await buildWorkflow(sourcePath, outputDirectory);
@@ -152,11 +152,11 @@ test("runs an artifact without reading the original XML again", async () => {
       sourceDirectory,
       "no-xml.xml",
       `<workflow>
-        <step id="prepare">
-          <![CDATA[export default function () { return 5; }]]>
-        </step>
+        <step id="prepare" src="./writeXml-4.mjs" />
         <output><![CDATA[nodes.prepare]]></output>
-      </workflow>`,
+      </workflow>`, {
+      "writeXml-4.mjs": `export default function () { return 5; }`
+    },
     );
 
     const artifact = await buildWorkflow(sourcePath, outputDirectory);
@@ -222,21 +222,21 @@ test("returns named and anonymous workflow outputs", async () => {
       sourceDirectory,
       "named.xml",
       `<workflow>
-        <step id="prepare">
-          <![CDATA[export default function () { return 8; }]]>
-        </step>
+        <step id="prepare" src="./writeXml-5.mjs" />
         <output name="result"><![CDATA[nodes.prepare]]></output>
-      </workflow>`,
+      </workflow>`, {
+      "writeXml-5.mjs": `export default function () { return 8; }`
+    },
     );
     const anonymousPath = await writeXml(
       sourceDirectory,
       "anonymous.xml",
       `<workflow>
-        <step id="prepare">
-          <![CDATA[export default function () { return 9; }]]>
-        </step>
+        <step id="prepare" src="./writeXml-6.mjs" />
         <output><![CDATA[nodes.prepare]]></output>
-      </workflow>`,
+      </workflow>`, {
+      "writeXml-6.mjs": `export default function () { return 9; }`
+    },
     );
 
     const named = await buildWorkflow(namedPath, outputDirectory);
@@ -253,28 +253,25 @@ test("runs nested scopes from XML", async () => {
       "nested.xml",
       `<workflow>
         <input name="number"><![CDATA[10]]></input>
-        <step id="prepare">
+        <step id="prepare" src="./writeXml-7.mjs">
           <input name="number"><![CDATA[input.number]]></input>
-          <![CDATA[
-            export default function (input) {
-              return input.number * 2;
-            }
-          ]]>
         </step>
         <scope id="process">
           <input name="number"><![CDATA[nodes.prepare]]></input>
-          <step id="calculate">
-            <input name="number"><![CDATA[input.number]]></input>
-            <![CDATA[
-              export default function (input) {
-                return input.number + 5;
-              }
-            ]]>
-          </step>
+          <step id="calculate" src="./writeXml-8.mjs">
+          <input name="number"><![CDATA[input.number]]></input>
+        </step>
           <output><![CDATA[nodes.calculate]]></output>
         </scope>
         <output><![CDATA[nodes.process]]></output>
-      </workflow>`,
+      </workflow>`, {
+      "writeXml-7.mjs": `export default function (input) {
+              return input.number * 2;
+            }`,
+      "writeXml-8.mjs": `export default function (input) {
+                return input.number + 5;
+              }`
+    },
     );
 
     const artifact = await buildWorkflow(sourcePath, outputDirectory);
@@ -282,7 +279,7 @@ test("runs nested scopes from XML", async () => {
   });
 });
 
-test("runs inline and external steps from XML", async () => {
+test("runs multiple external steps from XML", async () => {
   await withWorkspace(async ({ sourceDirectory, outputDirectory }) => {
     await writeModule(
       sourceDirectory,
@@ -293,12 +290,12 @@ test("runs inline and external steps from XML", async () => {
       sourceDirectory,
       "steps.xml",
       `<workflow>
-        <step id="inline">
-          <![CDATA[export default function () { return 4; }]]>
-        </step>
+        <step id="inline" src="./writeXml-9.mjs" />
         <step id="external" src="./load.mjs"></step>
         <output><![CDATA[nodes.inline + nodes.external]]></output>
-      </workflow>`,
+      </workflow>`, {
+      "writeXml-9.mjs": `export default function () { return 4; }`
+    },
     );
 
     const artifact = await buildWorkflow(sourcePath, outputDirectory);
@@ -306,7 +303,7 @@ test("runs inline and external steps from XML", async () => {
   });
 });
 
-test("resolves XML-relative module imports from generated steps", async () => {
+test("resolves XML-relative module imports from external steps", async () => {
   await withWorkspace(async ({ sourceDirectory, outputDirectory }) => {
     await writeModule(
       sourceDirectory,
@@ -317,14 +314,12 @@ test("resolves XML-relative module imports from generated steps", async () => {
       sourceDirectory,
       "xml-relative.xml",
       `<workflow>
-        <step id="prepare">
-          <![CDATA[
-            import { value } from "./value.mjs";
-            export default function () { return value; }
-          ]]>
-        </step>
+        <step id="prepare" src="./writeXml-10.mjs" />
         <output><![CDATA[nodes.prepare]]></output>
-      </workflow>`,
+      </workflow>`, {
+      "writeXml-10.mjs": `import { value } from "./value.mjs";
+            export default function () { return value; }`
+    },
     );
 
     const artifact = await buildWorkflow(sourcePath, outputDirectory);
@@ -338,21 +333,18 @@ test("supports public runtime flow control from a step", async () => {
       sourceDirectory,
       "control.xml",
       `<workflow>
-        <step id="start">
-          <![CDATA[
-            import { invoke, unschedule, wait } from "orcell/runtime";
+        <step id="start" src="./writeXml-11.mjs" />
+        <step id="later" src="./writeXml-12.mjs" />
+        <output><![CDATA[nodes.start]]></output>
+      </workflow>`, {
+      "writeXml-11.mjs": `import { invoke, unschedule, wait } from "orcell/runtime";
             export default async function () {
               unschedule("later");
               const taskId = invoke("later");
               return wait(taskId);
-            }
-          ]]>
-        </step>
-        <step id="later">
-          <![CDATA[export default function () { return 17; }]]>
-        </step>
-        <output><![CDATA[nodes.start]]></output>
-      </workflow>`,
+            }`,
+      "writeXml-12.mjs": `export default function () { return 17; }`
+    },
     );
 
     const artifact = await buildWorkflow(sourcePath, outputDirectory);
@@ -367,9 +359,10 @@ test("retains and cleans up workflow resources", async () => {
       sourceDirectory,
       "retain.xml",
       `<workflow>
-        <step id="prepare">
-          <![CDATA[
-            import { retain } from "orcell/runtime";
+        <step id="prepare" src="./writeXml-13.mjs" />
+        <output><![CDATA[nodes.prepare]]></output>
+      </workflow>`, {
+      "writeXml-13.mjs": `import { retain } from "orcell/runtime";
             export default function () {
               const release = retain(() => {
                 globalThis.__orcellHostResourceCleaned = true;
@@ -378,11 +371,8 @@ test("retains and cleans up workflow resources", async () => {
                 release();
               }, 20);
               return 1;
-            }
-          ]]>
-        </step>
-        <output><![CDATA[nodes.prepare]]></output>
-      </workflow>`,
+            }`
+    },
     );
 
     try {
@@ -401,29 +391,25 @@ test("propagates workflow and child failures", async () => {
       sourceDirectory,
       "step-failure.xml",
       `<workflow>
-        <step id="prepare">
-          <![CDATA[
-            export default function () {
+        <step id="prepare" src="./writeXml-14.mjs" />
+      </workflow>`, {
+      "writeXml-14.mjs": `export default function () {
               throw new Error("step failed");
-            }
-          ]]>
-        </step>
-      </workflow>`,
+            }`
+    },
     );
     const childPath = await writeXml(
       sourceDirectory,
       "child-failure.xml",
       `<workflow>
         <scope id="process">
-          <step id="calculate">
-            <![CDATA[
-              export default function () {
-                throw new Error("scope failed");
-              }
-            ]]>
-          </step>
+          <step id="calculate" src="./writeXml-15.mjs" />
         </scope>
-      </workflow>`,
+      </workflow>`, {
+      "writeXml-15.mjs": `export default function () {
+                throw new Error("scope failed");
+              }`
+    },
     );
 
     const stepArtifact = await buildWorkflow(stepPath, outputDirectory);
@@ -442,28 +428,23 @@ test("fails the workflow when a background task fails", async () => {
       sourceDirectory,
       "background-failure.xml",
       `<workflow>
-        <step id="start">
-          <![CDATA[
-            import { invoke, unschedule } from "orcell/runtime";
+        <step id="start" src="./writeXml-16.mjs" />
+        <step id="later" src="./writeXml-17.mjs" />
+        <output><![CDATA[nodes.start]]></output>
+      </workflow>`, {
+      "writeXml-16.mjs": `import { invoke, unschedule } from "orcell/runtime";
             export default function () {
               unschedule("later");
               invoke("later");
               return 1;
-            }
-          ]]>
-        </step>
-        <step id="later">
-          <![CDATA[
-            export default async function () {
+            }`,
+      "writeXml-17.mjs": `export default async function () {
               globalThis.__orcellHostLaterRuns =
                 (globalThis.__orcellHostLaterRuns ?? 0) + 1;
               await Promise.resolve();
               throw new Error("background failed");
-            }
-          ]]>
-        </step>
-        <output><![CDATA[nodes.start]]></output>
-      </workflow>`,
+            }`
+    },
     );
 
     globalThis.__orcellHostLaterRuns = 0;
@@ -488,9 +469,9 @@ test("cancels a running workflow and rejects a pre-aborted signal", async () => 
       sourceDirectory,
       "cancel.xml",
       `<workflow>
-        <step id="prepare">
-          <![CDATA[
-            import { getSignal } from "orcell/runtime";
+        <step id="prepare" src="./writeXml-18.mjs" />
+      </workflow>`, {
+      "writeXml-18.mjs": `import { getSignal } from "orcell/runtime";
             export default async function () {
               const signal = getSignal();
               globalThis.__orcellHostStarted.resolve();
@@ -499,10 +480,8 @@ test("cancels a running workflow and rejects a pre-aborted signal", async () => 
                   reject(signal.reason);
                 });
               });
-            }
-          ]]>
-        </step>
-      </workflow>`,
+            }`
+    },
     );
 
     try {
@@ -531,17 +510,16 @@ test("repeats and concurrently runs the same artifact", async () => {
       "repeat.xml",
       `<workflow>
         <input name="number"></input>
-        <step id="prepare">
+        <step id="prepare" src="./writeXml-19.mjs">
           <input name="number"><![CDATA[input.number]]></input>
-          <![CDATA[
-            export default async function (input) {
-              await Promise.resolve();
-              return input.number;
-            }
-          ]]>
         </step>
         <output><![CDATA[nodes.prepare]]></output>
-      </workflow>`,
+      </workflow>`, {
+      "writeXml-19.mjs": `export default async function (input) {
+              await Promise.resolve();
+              return input.number;
+            }`
+    },
     );
 
     const artifact = await buildWorkflow(sourcePath, outputDirectory);
@@ -619,9 +597,12 @@ test("does not inherit the caller runtime binding for a root workflow", async ()
   await withWorkspace(async ({ sourceDirectory, outputDirectory }) => {
     const childXml = `<workflow>
         <input name="fromInput"><![CDATA[${isolationProbeSource()}]]></input>
-        <step id="probe">
-          <![CDATA[
-            import { invoke } from "orcell/runtime";
+        <step id="probe" src="./child-24.mjs" />
+        <output name="input"><![CDATA[input.fromInput]]></output>
+        <output name="step"><![CDATA[nodes.probe]]></output>
+        <output name="output"><![CDATA[${isolationProbeSource()}]]></output>
+      </workflow>`;
+    const childModules = {"child-24.mjs": `import { invoke } from "orcell/runtime";
             export default function () {
               try {
                 invoke("secret");
@@ -629,23 +610,19 @@ test("does not inherit the caller runtime binding for a root workflow", async ()
               } catch {
                 return "isolated";
               }
-            }
-          ]]>
-        </step>
-        <output name="input"><![CDATA[input.fromInput]]></output>
-        <output name="step"><![CDATA[nodes.probe]]></output>
-        <output name="output"><![CDATA[${isolationProbeSource()}]]></output>
-      </workflow>`;
+            }`};
 
     const apiChildPath = await writeXml(
       sourceDirectory,
       "child-api.xml",
       childXml,
+      childModules,
     );
     const entryChildPath = await writeXml(
       sourceDirectory,
       "child-entry.xml",
       childXml,
+      childModules,
     );
     const apiChild = await buildWorkflow(apiChildPath, outputDirectory);
     const entryChild = await buildWorkflow(entryChildPath, outputDirectory);
@@ -655,12 +632,14 @@ test("does not inherit the caller runtime binding for a root workflow", async ()
       sourceDirectory,
       "parent.xml",
       `<workflow>
-        <step id="secret">
-          <![CDATA[export default function () { return "secret"; }]]>
-        </step>
-        <step id="via-api">
-          <![CDATA[
-            import { getSignal, invoke } from "orcell/runtime";
+        <step id="secret" src="./writeXml-20.mjs" />
+        <step id="via-api" src="./writeXml-21.mjs" />
+        <step id="via-entry" src="./writeXml-22.mjs" />
+        <output name="api"><![CDATA[nodes["via-api"]]]></output>
+        <output name="entry"><![CDATA[nodes["via-entry"]]]></output>
+      </workflow>`, {
+      "writeXml-20.mjs": `export default function () { return "secret"; }`,
+      "writeXml-21.mjs": `import { getSignal, invoke } from "orcell/runtime";
             import { runWorkflow } from "orcell";
             export default async function () {
               globalThis.__orcellIsolationInvoke = invoke;
@@ -672,12 +651,8 @@ test("does not inherit the caller runtime binding for a root workflow", async ()
                 output: child.output,
                 parent: getSignal() instanceof AbortSignal ? "bound" : "lost",
               };
-            }
-          ]]>
-        </step>
-        <step id="via-entry">
-          <![CDATA[
-            import { getSignal, invoke } from "orcell/runtime";
+            }`,
+      "writeXml-22.mjs": `import { getSignal, invoke } from "orcell/runtime";
             export default async function () {
               globalThis.__orcellIsolationInvoke = invoke;
               const loaded = await import(${JSON.stringify(entryChild.entryUrl)});
@@ -688,12 +663,8 @@ test("does not inherit the caller runtime binding for a root workflow", async ()
                 output: child.output,
                 parent: getSignal() instanceof AbortSignal ? "bound" : "lost",
               };
-            }
-          ]]>
-        </step>
-        <output name="api"><![CDATA[nodes["via-api"]]]></output>
-        <output name="entry"><![CDATA[nodes["via-entry"]]]></output>
-      </workflow>`,
+            }`
+    },
     );
 
     try {
@@ -789,11 +760,11 @@ test("builds and runs a source path with special characters", async () => {
       sourceDirectory,
       "flow #1 (copy)+&.xml",
       `<workflow>
-        <step id="prepare">
-          <![CDATA[export default function () { return 81; }]]>
-        </step>
+        <step id="prepare" src="./writeXml-23.mjs" />
         <output><![CDATA[nodes.prepare]]></output>
-      </workflow>`,
+      </workflow>`, {
+      "writeXml-23.mjs": `export default function () { return 81; }`
+    },
     );
 
     const artifact = await buildWorkflow(sourcePath, outputDirectory);

@@ -7,14 +7,6 @@ import type {
 
 export type FunctionModulePath = readonly number[];
 
-export type InlineFunctionModule = {
-  readonly kind: "inline";
-  readonly path: FunctionModulePath;
-  readonly id?: string;
-  readonly filePath: string;
-  readonly source: string;
-};
-
 export type ExternalFunctionModule = {
   readonly kind: "external";
   readonly path: FunctionModulePath;
@@ -23,14 +15,12 @@ export type ExternalFunctionModule = {
   readonly sourcePath: string;
 };
 
-export type FunctionModule = InlineFunctionModule | ExternalFunctionModule;
+export type FunctionModule = ExternalFunctionModule;
 
 export type FunctionModulePlan = {
   readonly sourcePath: string;
   readonly modules: readonly FunctionModule[];
 };
-
-const MODULE_EXTENSION = ".mjs";
 
 export function generateFunctionModules(
   workflow: WorkflowNode,
@@ -74,42 +64,14 @@ function createStepModule(
   path: FunctionModulePath,
   sourcePath: string,
 ): FunctionModule {
-  if (step.source.kind === "external") {
-    return createExternalModule(step, path, step.source.src, sourcePath);
-  }
-
-  const inline: InlineFunctionModule = {
-    kind: "inline",
-    path,
-    filePath: toRelativeModulePath(path),
-    source: step.source.code,
-  };
-  if (step.id !== undefined) {
-    return { ...inline, id: step.id };
-  }
-  return inline;
-}
-
-function createExternalModule(
-  step: StepNode,
-  path: FunctionModulePath,
-  src: string,
-  sourcePath: string,
-): ExternalFunctionModule {
   const external: ExternalFunctionModule = {
     kind: "external",
     path,
-    src,
+    src: step.source.src,
     sourcePath,
   };
   if (step.id !== undefined) {
     return { ...external, id: step.id };
   }
   return external;
-}
-
-function toRelativeModulePath(path: FunctionModulePath): string {
-  const fileIndex = path[path.length - 1];
-  const directories = path.slice(0, -1).map(String);
-  return ["nodes", ...directories, `${fileIndex}${MODULE_EXTENSION}`].join("/");
 }

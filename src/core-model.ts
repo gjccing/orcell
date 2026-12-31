@@ -14,15 +14,10 @@ export type OutputDefinition = {
   location?: SourceLocation;
 };
 
-export type StepSource =
-  | {
-      kind: "inline";
-      code: string;
-    }
-  | {
-      kind: "external";
-      src: string;
-    };
+export type StepSource = {
+  kind: "external";
+  src: string;
+};
 
 export type StepNode = {
   kind: "step";

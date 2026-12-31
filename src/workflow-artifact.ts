@@ -39,22 +39,9 @@ export async function buildWorkflowArtifact(
   try {
     const entryPath = resolve(directory, ENTRY_FILENAME);
     const entryUrl = pathToFileURL(entryPath).href;
-    const inlinePaths: string[] = [];
-
-    for (const module of generated.modules.modules) {
-      if (module.kind !== "inline") {
-        continue;
-      }
-
-      const filePath = resolve(directory, ...module.filePath.split("/"));
-      await mkdir(dirname(filePath), { recursive: true });
-      await writeFile(filePath, module.source);
-      inlinePaths.push(module.filePath);
-    }
-
     await writeFile(
       entryPath,
-      attachArtifactRegistration(generated.entrySource, sourceUrl, inlinePaths),
+      attachArtifactRegistration(generated.entrySource, sourceUrl),
     );
 
     return {
@@ -87,13 +74,9 @@ function toWorkflowSourceUrl(sourcePath: string): string {
 function attachArtifactRegistration(
   entrySource: string,
   sourceUrl: string,
-  inlinePaths: readonly string[],
 ): string {
-  // Derive the same URLs as the generated module declarations at load time.
+  // Entrypoint expressions resolve imports relative to the XML source.
   return `import { registerGeneratedModules } from ${JSON.stringify(MODULE_RESOLUTION_URL)};
-registerGeneratedModules(${JSON.stringify(sourceUrl)}, [
-  import.meta.url,
-  ...${JSON.stringify(inlinePaths)}.map(path => new URL(path, import.meta.url).href),
-]);
+registerGeneratedModules(${JSON.stringify(sourceUrl)}, [import.meta.url]);
 ${entrySource}`;
 }

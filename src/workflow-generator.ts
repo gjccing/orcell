@@ -109,7 +109,7 @@ function emitExecutableDeclarations(
       nodeKind: child.kind,
       nodeId: child.id,
       ...child.location,
-      ...(child.kind === "step" && child.source.kind === "external" && { src: child.source.src }),
+      ...(child.kind === "step" && { src: child.source.src }),
     });
     if (child.kind === "scope") {
       emitScopeDeclarations(state, child, path);
@@ -139,7 +139,7 @@ function emitStepDeclarations(
   state.declarations.push(
     `const inputs_${id} = ${generateInputBindings(step.inputs)};`,
   );
-  state.declarations.push(renderStepModuleUrl(state, step, path));
+  state.declarations.push(renderStepModuleUrl(state, path));
   state.declarations.push(renderStepRegistration(step, path));
 }
 
@@ -159,7 +159,6 @@ function emitContainerBindings(
 
 function renderStepModuleUrl(
   state: GenerationState,
-  step: StepNode,
   path: readonly number[],
 ): string {
   const module = state.modulesByPath.get(pathKey(path));
@@ -168,10 +167,6 @@ function renderStepModuleUrl(
   }
 
   const id = identifier(path);
-  if (module.kind === "inline") {
-    return `const module_${id} = new URL(${JSON.stringify(`./${module.filePath}`)}, import.meta.url);`;
-  }
-
   const resolved = state.options.resolveExternalStepModule({
     src: module.src,
     sourcePath: module.sourcePath,

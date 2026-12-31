@@ -9,16 +9,10 @@ const COMPLETE_EXAMPLE = `<workflow>
     <![CDATA[10]]>
   </input>
 
-  <step id="prepare">
+  <step id="prepare" src="./prepare.mjs">
     <input name="number">
       <![CDATA[input.number]]>
     </input>
-
-    <![CDATA[
-      export default function (input) {
-        return input.number * 2;
-      }
-    ]]>
   </step>
 
   <scope id="process">
@@ -103,14 +97,8 @@ test("transforms a complete workflow into the core model", () => {
   );
 
   const prepare = model.children[0];
-  assert.equal(prepare.source.kind, "inline");
-  assert.equal(
-    prepare.source.code,
-    directSource(findElement(document.root, "step")),
-  );
+  assert.deepEqual(prepare.source, { kind: "external", src: "./prepare.mjs" });
   assert.equal(prepare.inputs[0].name, "number");
-  assert.match(prepare.source.code, /export default function \(input\)/);
-  assert.equal(prepare.source.code.includes("<input"), false);
 
   const process = model.children[1];
   assert.equal(process.kind, "scope");
@@ -164,19 +152,11 @@ test("transforms an external step source", () => {
   });
 });
 
-test("transforms an inline step source", () => {
-  const xml = `<workflow>
-    <step id="calculate">
-      <![CDATA[export default function () { return 1; }]]>
-    </step>
-  </workflow>`;
-  const document = parseXml(xml);
-  const model = stripLocations(transformWorkflow(document, "inline.xml").model);
-  assert.equal(model.children[0].source.kind, "inline");
-  assert.equal(
-    model.children[0].source.code,
-    directSource(findElement(document.root, "step")),
-  );
+test("rejects inline step source during transformation", () => {
+  const result = transform(`<workflow><step src="./calculate.mjs"><![CDATA[export default () => 1]]></step></workflow>`);
+  assert.equal(result.ok, false);
+  assert.ok(result.issues.some(issue => issue.code === "unexpected-text"));
+  assert.equal("model" in result, false);
 });
 
 test("omits missing node ids instead of generating new ones", () => {
@@ -294,14 +274,9 @@ test("concatenates mixed text and CDATA in document order", () => {
   assert.equal(model.inputs[0].expression, "before a < b after");
 });
 
-test("keeps inline step source separate from input child content", () => {
-  const model = stripLocations(
-    assertTransformed(`<workflow>
-      <step><![CDATA[A]]><input name="n"><![CDATA[B]]></input><![CDATA[C]]></step>
-    </workflow>`),
-  );
-  assert.equal(model.children[0].source.kind, "inline");
-  assert.equal(model.children[0].source.code, "AC");
+test("keeps step input expressions separate from module references", () => {
+  const model = assertTransformed(`<workflow><step src="./a.mjs"><input name="n"><![CDATA[B]]></input></step></workflow>`);
+  assert.deepEqual(model.children[0].source, { kind: "external", src: "./a.mjs" });
   assert.equal(model.children[0].inputs[0].expression, "B");
 });
 

@@ -9,9 +9,12 @@ import { fileURLToPath } from "node:url";
 const cli = fileURLToPath(new URL("../bin/orcell.mjs", import.meta.url));
 const file = "test #1.xml";
 
-async function workspace(t, body = "") {
+async function workspace(t, body = "", modules = {}) {
   const cwd = await mkdtemp(join(tmpdir(), "orcell cli-"));
   t.after(() => rm(cwd, { recursive: true, force: true }));
+  for (const [name, source] of Object.entries(modules)) {
+    await writeFile(join(cwd, name), source);
+  }
   await writeFile(join(cwd, file), `<workflow>${body}</workflow>`);
   function run(...args) {
     const result = spawnSync(process.execPath, [cli, ...args], {
@@ -32,16 +35,16 @@ function logPath(stderr) {
 
 test("validate and build do not evaluate steps, expressions or external imports", async t => {
   const { cwd, run } = await workspace(t, `
-    <step><![CDATA[
-      import { writeFileSync } from "node:fs";
-      writeFileSync("unexpected", "");
-      export default () => 42;
-    ]]></step>
+    <step src="./workspace-25.mjs" />
     <step src="./missing.mjs"/>
-    <output>Promise.reject(new Error("ran"))</output>`);
+    <output>Promise.reject(new Error("ran"))</output>`, {
+      "workspace-25.mjs": `import { writeFileSync } from "node:fs";
+      writeFileSync("unexpected", "");
+      export default () => 42;`
+    });
   const valid = run("validate", file);
   assert.equal(valid.status, 0, valid.stderr);
-  assert.deepEqual(await readdir(cwd), [file]);
+  assert.deepEqual((await readdir(cwd)).sort(), [file, "workspace-25.mjs"].sort());
   const build = run("build", file);
   assert.equal(build.status, 0, build.stderr);
   const path = build.stdout.trim();
@@ -50,16 +53,16 @@ test("validate and build do not evaluate steps, expressions or external imports"
     await realpath(join(cwd, ".workflow")),
   );
   assert.match(await readFile(path, "utf8"), /export default async function/);
-  assert.deepEqual((await readdir(cwd)).sort(), [".workflow", file]);
+  assert.deepEqual((await readdir(cwd)).sort(), [".workflow", file, "workspace-25.mjs"].sort());
 });
 
-test("validate reports malformed XML, structural, expression and inline syntax errors", async t => {
+test("validate reports malformed XML, structural, expression and inline source errors", async t => {
   const { cwd, run } = await workspace(t);
   for (const [source, expected] of [
     ["<workflow>", /./],
     ["<workflow><step/></workflow>", /:1:\d+.*step/],
     ["<workflow><output>1 +</output></workflow>", /Invalid expression/],
-    ['<workflow><step id="bad">export default (</step></workflow>', /Step bad/],
+    ['<workflow><step id="bad">export default (</step></workflow>', /inline source/],
   ]) {
     await writeFile(join(cwd, file), source);
     const result = run("validate", file);
@@ -118,7 +121,9 @@ test("usage errors return 2, including unsupported alias and run", async t => {
 });
 
 test("exec failure exits 1 and leaves a replayable failed run", async t => {
-  const { run } = await workspace(t, `<step>export default () => { throw new Error("broken"); }</step>`);
+  const { run } = await workspace(t, `<step src="./workspace-26.mjs" />`, {
+      "workspace-26.mjs": `export default () => { throw new Error("broken"); }`
+    });
   const result = run("exec", file);
   assert.equal(result.status, 1);
   assert.match(result.stderr, /broken/);
@@ -130,8 +135,8 @@ test("exec failure exits 1 and leaves a replayable failed run", async t => {
 test("SIGINT waits for cleanup, records cancellation and exits 130", {
   skip: process.platform === "win32",
 }, async t => {
-  const { cwd, run } = await workspace(t, `<step><![CDATA[
-    import { retain } from "orcell/runtime";
+  const { cwd, run } = await workspace(t, `<step src="./workspace-27.mjs" />`, {
+      "workspace-27.mjs": `import { retain } from ${JSON.stringify(new URL("../dist/runtime.js", import.meta.url).href)};
     import { writeFile } from "node:fs/promises";
     export default () => {
       const timer = setInterval(() => {}, 1000);
@@ -140,8 +145,8 @@ test("SIGINT waits for cleanup, records cancellation and exits 130", {
         await writeFile("closed", "ok");
       });
       console.log("ready");
-    }
-  ]]></step>`);
+    }`
+    });
   const child = spawn(process.execPath, [cli, "exec", file], {
     cwd, timeout: 10000, killSignal: "SIGKILL",
   });

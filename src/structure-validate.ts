@@ -27,7 +27,6 @@ export type StructureIssueCode =
   | "mixed-outputs"
   | "duplicate-output-name"
   | "missing-step-source"
-  | "conflicting-step-source"
   | "empty-attribute-value"
   | "missing-comment-text"
   | "invalid-comment-disabled"
@@ -124,7 +123,7 @@ function validateContainer(
     if (child.type === "cdata" || (child.type === "text" && !isBlank(child.value))) {
       issues.push({
         code: "unexpected-text",
-        message: `${element.name} cannot contain character data outside input, output, or inline step source`,
+        message: `${element.name} cannot contain character data outside input or output`,
         location: child.location ?? element.location,
         element: element.name,
       });
@@ -208,14 +207,19 @@ function validateStep(element: XmlElement, issues: StructureIssue[]): void {
   validateNonBlankAttribute(element, "src", issues);
 
   const seenInputNames = new Set<string>();
-  const hasInlineSource = hasSourceContent(element);
 
   for (const child of element.children) {
     if (child.type === "comment" || child.type === "processing-instruction") {
       continue;
     }
 
-    if (child.type === "cdata" || child.type === "text") {
+    if (child.type === "cdata" || (child.type === "text" && !isBlank(child.value))) {
+      issues.push({
+        code: "unexpected-text",
+        message: "step does not accept inline source; use the src attribute",
+        location: child.location ?? element.location,
+        element: "step",
+      });
       continue;
     }
 
@@ -272,20 +276,10 @@ function validateStep(element: XmlElement, issues: StructureIssue[]): void {
     validateInput(child, seenInputNames, issues);
   }
 
-  const src = getAttribute(element, "src");
-  const hasSrc = src !== undefined;
-
-  if (hasSrc && hasInlineSource) {
-    issues.push({
-      code: "conflicting-step-source",
-      message: "step cannot have both a src attribute and inline function source",
-      location: element.location,
-      element: "step",
-    });
-  } else if (!hasSrc && !hasInlineSource) {
+  if (getAttribute(element, "src") === undefined) {
     issues.push({
       code: "missing-step-source",
-      message: "step must have either a src attribute or inline function source",
+      message: "step requires a src attribute",
       location: element.location,
       element: "step",
     });
