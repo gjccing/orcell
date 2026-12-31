@@ -151,16 +151,67 @@ test("SIGINT waits for cleanup, records cancellation and exits 130", {
     cwd, timeout: 10000, killSignal: "SIGKILL",
   });
   let stderr = "";
-  child.stderr.on("data", chunk => { stderr += chunk; });
-  child.stdout.once("data", () => child.kill("SIGINT"));
+  let stdout = "";
+  let sent = false;
+  child.stdout.on("data", chunk => { stdout += chunk; });
+  child.stderr.on("data", chunk => {
+    stderr += chunk;
+    if (!sent && stderr.includes("ready")) {
+      sent = true;
+      child.kill("SIGINT");
+    }
+  });
   const code = await new Promise((resolve, reject) => {
     child.once("error", reject);
     child.once("close", resolve);
   });
   assert.equal(code, 130, stderr);
+  assert.ok(sent);
+  assert.equal(stdout, "");
   assert.equal(await readFile(join(cwd, "closed"), "utf8"), "ok");
   const snapshot = JSON.parse(run("status", logPath(stderr)).stdout);
   assert.equal(snapshot.status, "cancelled");
   assert.equal(snapshot.console[0].text, "ready");
   assert.equal(snapshot.resources.at(-1).type, "resource.released");
+});
+
+test("exec reserves stdout for one JSON result and keeps console diagnostics", async t => {
+  const { run } = await workspace(t,
+    '<step id="x" src="./log.mjs"/><output>nodes.x</output>', {
+      "log.mjs": `import { info } from "node:console";
+        console.log("loaded");
+        export default () => {
+          info("start"); console.debug("detail"); console.warn("warning"); console.error("error");
+          return "one\\ntwo";
+        };`,
+    });
+  const result = run("exec", file);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, JSON.stringify("one\ntwo") + "\n");
+  assert.match(result.stderr, /loaded\nstart\ndetail\nwarning\nerror/);
+  const snapshot = JSON.parse(run("status", logPath(result.stderr)).stdout);
+  assert.equal(snapshot.terminal.type, "workflow.completed");
+  assert.ok(snapshot.console.some(e => e.level === "info" && e.text === "start"));
+});
+
+test("a thrown CancellationError without cancellation remains a workflow failure", async t => {
+  const { run } = await workspace(t, '<step src="./fail.mjs"/>', {
+    "fail.mjs": `import { CancellationError } from ${JSON.stringify(new URL("../dist/index.js", import.meta.url).href)};
+      export default () => { throw new CancellationError(); }`,
+  });
+  const result = run("exec", file);
+  assert.equal(result.stdout, "");
+  assert.equal(result.status, 1, result.stderr);
+  assert.equal(JSON.parse(run("status", logPath(result.stderr)).stdout).terminal.type, "workflow.failed");
+});
+
+test("exec distinguishes omitted results from user data and workflow failure", async t => {
+  const empty = await workspace(t);
+  const completed = empty.run("exec", file);
+  assert.equal(completed.status, 0);
+  assert.equal(JSON.parse(completed.stdout).$orcell, "omitted");
+  const literal = await workspace(t, '<output>({ $orcell: "omitted" })</output>');
+  assert.deepEqual(JSON.parse(literal.run("exec", file).stdout), {
+    $orcell: "value", value: { $orcell: "omitted" },
+  });
 });

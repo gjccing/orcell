@@ -1,10 +1,11 @@
+import { Console } from "node:console";
+import { syncBuiltinESMExports } from "node:module";
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { pinCliRuntime } from "./module-resolution.js";
 import { replayRunEvents } from "./events.js";
 import {
   buildWorkflow,
-  CancellationError,
   startWorkflow,
   validateWorkflow,
   WorkflowStructureError,
@@ -45,6 +46,18 @@ function parseInputs(json: string | undefined, args: string[], names: string[]):
   return value as InputValues;
 }
 
+function encodeResult(value: unknown): string {
+  try {
+    if (value === undefined) throw new TypeError("undefined");
+    if (value && typeof value === "object" && Object.hasOwn(value, "$orcell")) {
+      return JSON.stringify({ $orcell: "value", value });
+    }
+    return JSON.stringify(value);
+  } catch (error) {
+    return JSON.stringify({ $orcell: "omitted", reason: String(error) });
+  }
+}
+
 async function exec(path: string, args: string[]): Promise<void> {
   const { values, positionals } = parseArgs({
     args, allowPositionals: true,
@@ -57,6 +70,10 @@ async function exec(path: string, args: string[]): Promise<void> {
   const workflow = await loadWorkflow(path);
   const input = parseInputs(values.input?.[0], positionals, workflow.inputs.map(i => i.name));
   const artifact = await buildWorkflowArtifact(workflow, ".workflow");
+  // This is a standalone process. Keep console diagnostics (including named
+  // node:console imports) on stderr for the entire lifetime of user code.
+  Object.assign(console, new Console(process.stderr));
+  syncBuiltinESMExports();
   const resolution = pinCliRuntime();
   const handle = startWorkflow(artifact.entryPath, input, {
     captureConsole: true,
@@ -67,7 +84,25 @@ async function exec(path: string, args: string[]): Promise<void> {
   process.once("SIGTERM", cancel);
   try {
     console.error(`Log: ${handle.logPath}`);
-    print(await handle.result);
+    let result;
+    try {
+      result = await handle.result;
+    } catch {
+      const { terminal } = handle.getRunSnapshot();
+      process.exitCode = terminal?.type === "workflow.cancelled" ? 130 : 1;
+      console.error(terminal?.error ?? terminal?.reason ?? "Workflow failed");
+      return;
+    }
+    process.stdout.once("error", error => {
+      console.error("ORCELL_OUTPUT_ERROR", error.message);
+      process.exitCode = 1;
+    });
+    try {
+      process.stdout.write(encodeResult(result) + "\n");
+    } catch (error) {
+      console.error("ORCELL_OUTPUT_ERROR", error);
+      process.exitCode = 1;
+    }
   } finally {
     resolution.deregister();
     process.off("SIGINT", cancel);
@@ -116,6 +151,6 @@ try {
     } else {
       console.error(error instanceof Error ? error.message : String(error));
     }
-    process.exitCode = error instanceof CancellationError ? 130 : 1;
+    process.exitCode = 1;
   }
 }
