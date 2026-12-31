@@ -789,6 +789,7 @@ test("public runtime API export contains only confirmed functions", async () => 
     "cancel",
     "getSignal",
     "invoke",
+    "releaseTask",
     "retain",
     "unschedule",
     "wait",

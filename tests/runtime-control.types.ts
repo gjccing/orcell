@@ -4,6 +4,7 @@ import {
   cancel,
   getSignal,
   invoke,
+  releaseTask,
   unschedule,
   wait,
   type InputValues,
@@ -22,6 +23,12 @@ const step: StepFunction = (input: RuntimeInputValues) => input;
 
 void runtimeSupplied;
 void invokedWithInput;
+const released: void = releaseTask(invoked);
+void released;
+// @ts-expect-error releaseTask requires a task id
+releaseTask();
+// @ts-expect-error task ids are strings
+releaseTask(1);
 void waited;
 void cancelled;
 void cancelledWithReason;

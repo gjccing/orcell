@@ -5,6 +5,7 @@ import { createTask, SettledTask, type Task, type TaskMode } from "./task.js";
 export type TaskRegistry = {
   create(nodeKey: string, mode: TaskMode): Task;
   get(taskId: string): Task | undefined;
+  release(taskId: string): void;
   list(): readonly Task[];
   hasActiveTasks(): boolean;
   listActive(): readonly Task[];
@@ -60,6 +61,12 @@ export function createTaskRegistry(
     get(taskId) {
       const record = tasksById.get(taskId);
       return record && lookup(record);
+    },
+    release(taskId) {
+      const record = tasksById.get(taskId);
+      if (record === undefined) throw new Error(`Unknown task id: ${taskId}`);
+      if (!(record instanceof SettledTask)) throw new Error("Cannot release an active task");
+      tasksById.delete(taskId);
     },
     list() {
       return Array.from(tasksById.values(), lookup);

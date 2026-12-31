@@ -793,6 +793,7 @@ test("keeps the package public export boundary", async () => {
     "cancel",
     "getSignal",
     "invoke",
+    "releaseTask",
     "retain",
     "unschedule",
     "wait",

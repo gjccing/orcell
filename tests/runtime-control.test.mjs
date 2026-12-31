@@ -4,6 +4,7 @@ import {
   cancel,
   getSignal,
   invoke,
+  releaseTask,
   unschedule,
   wait,
 } from "orcell/runtime";
@@ -719,6 +720,7 @@ test("public runtime API does not expose internal runtime state", async () => {
     "cancel",
     "getSignal",
     "invoke",
+    "releaseTask",
     "retain",
     "unschedule",
     "wait",
@@ -726,4 +728,74 @@ test("public runtime API does not expose internal runtime state", async () => {
   await assert.rejects(() => import("orcell/runtime/sequential-scheduler.js"));
   await assert.rejects(() => import("orcell/runtime-binding.js"));
   await assert.rejects(() => import("orcell/dist/runtime/container-instance.js"));
+});
+
+test("releaseTask preserves in-flight waits, isolated copies and published default data", async () => {
+  const owner = createWorkflowInstance("release.xml");
+  registerNode(owner, { key: "a", id: "a", execute: () => ({ n: 1 }) });
+  registerNode(owner, { key: "driver", execute: async () => {
+    const [published, current] = owner.tasks.list();
+    assert.throws(() => releaseTask(current.taskId), /current task/);
+    releaseTask(published.taskId);
+    const id = invoke("a");
+    assert.throws(() => releaseTask(id), /active task/);
+    const one = wait(id);
+    const two = wait(id);
+    const value = await one;
+    const three = wait(id);
+    assert.equal(releaseTask(id), undefined);
+    value.n = 2;
+    assert.deepEqual(await two, { n: 1 });
+    assert.deepEqual(await three, { n: 1 });
+    assert.equal(owner.tasks.get(id), undefined);
+    await assert.rejects(wait(id), /Unknown task id/);
+    await assert.rejects(cancel(id), /Unknown task id/);
+    assert.throws(() => releaseTask(id), /Unknown task id/);
+  } });
+  assert.deepEqual(await owner.lifecycle.run({
+    resolveOutput: () => owner.context.snapshot().nodes.a,
+  }), { n: 1 });
+  assert.deepEqual(owner.tasks.list().map(t => t.snapshot().nodeKey), ["driver"]);
+  assert.throws(() => releaseTask("missing"), /context is not available/);
+});
+
+test("only the owner can release, including after cancellation", async () => {
+  const owner = createWorkflowInstance("release.xml");
+  const other = createScopeInstance(owner);
+  let id;
+  registerNode(other, { key: "b", execute() {
+    assert.throws(() => releaseTask(id), /Unknown task id/);
+  } });
+  registerNode(owner, { key: "driver", execute: async () => {
+    unschedule("a");
+    id = invoke("a");
+    const waiting = wait(id);
+    const cancelling = cancel(id, "stop");
+    await other.lifecycle.run();
+    await cancelling;
+    releaseTask(id);
+    await assert.rejects(waiting, CancellationError);
+    assert.equal(owner.tasks.get(id), undefined);
+  } });
+  registerNode(owner, { key: "a", id: "a", execute: () => assert.fail() });
+  await owner.lifecycle.run();
+});
+
+test("releaseTask during fail-fast closing cannot erase the failure", async () => {
+  const owner = createWorkflowInstance("release.xml");
+  const failure = new Error("child failed");
+  let id;
+  registerNode(owner, { key: "driver", execute: async () => {
+    unschedule("a");
+    id = invoke("a");
+    try {
+      await wait(id);
+    } finally {
+      releaseTask(id);
+    }
+  } });
+  registerNode(owner, { key: "a", id: "a", execute: () => { throw failure; } });
+  await assert.rejects(owner.lifecycle.run(), error => error === failure);
+  assert.equal(owner.tasks.get(id), undefined);
+  assert.equal(owner.tasks.getFailure().reason, failure);
 });

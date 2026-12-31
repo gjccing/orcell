@@ -52,6 +52,12 @@ export async function wait(taskId: string): Promise<unknown> {
   return binding.scheduler.wait(taskId);
 }
 
+export function releaseTask(taskId: string): void {
+  const binding = requireManageableBinding();
+  rejectCurrentTask(taskId, binding.taskId, "release");
+  binding.scheduler.releaseTask(taskId);
+}
+
 export async function cancel(taskId: string, reason?: unknown): Promise<void> {
   const binding = requireManageableBinding();
   rejectCurrentTask(taskId, binding.taskId, "cancel");

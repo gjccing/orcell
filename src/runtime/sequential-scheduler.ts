@@ -17,6 +17,7 @@ export type SequentialScheduler = {
   run(): Promise<void>;
   invoke(id: string, supplied: InputValues): string;
   wait(taskId: string): Promise<unknown>;
+  releaseTask(taskId: string): void;
   cancel(taskId: string, reason?: unknown): Promise<void>;
   unschedule(id: string): boolean;
   closeAdmission(): void;
@@ -94,6 +95,7 @@ export function createSequentialScheduler(
       }
       return outcome.result;
     },
+    releaseTask: tasks.release,
     async cancel(taskId, reason) {
       const task = requireTask(taskId);
       task.requestCancellation(reason);

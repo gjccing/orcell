@@ -78,6 +78,7 @@ The following names illustrate the agreed capabilities, not a frozen package exp
 | --- | --- |
 | invoke(target, arguments) | Start a managed task, return its unique transferable task ID without waiting. |
 | wait(taskId) | Wait for the task and return its result; failure is not silently ignored. |
+| releaseTask(taskId) | Synchronously forget a terminal task in the current container. |
 | cancel(taskId) | Request cancellation and wait for termination/cleanup when awaited. |
 | unschedule(target) | Remove a pending default execution without deleting the registered executable. |
 | retain(cleanup) | Explicitly record a resource that keeps its owner alive, with cleanup and a way to release it. |
@@ -134,7 +135,7 @@ These are implementation constraints for development, not user-facing reference 
 - Event snapshots are isolated from execution and subscriptions start delivery in order outside the task binding. Subscriber promises do not block execution; `eventSink` writes, flush and close are awaited. Sinks must settle independently of the workflow.
 - `context.node.committed` identifies successful publication of a named default task; explicit and anonymous results do not write `nodes`. `output.completed` is evaluation success, while `container.returned` is acceptance after cleanup. Track parent/child container IDs, resource disposal and first failure separately from later cancellations.
 - Live history defaults to 64 recent records per history category and preserves active records, aggregate counts, first failures and terminal outcome independently of eviction. `historyLimit: 0` retains no finished history. Replay defaults to full history, supports a selected run and optional limit, checks sequence order, tolerates an incomplete final line, and reports unknown for missing terminal events. Replay supports v2 and earlier unversioned rewrite events, not archived v1 engine events.
-- Released resources leave the active registry after cleanup. The registry strongly owns active tasks. On settlement it retains identity and outcome for repeated `wait(taskId)` and idempotent `cancel`, with weak references to the task and signal. This releases execution closures and listeners when other references disappear. Retained outcomes grow with task count and result size for the registry lifetime, independently of event history limits. Public access ends when the owner closes.
+- Released resources leave the active registry after cleanup. The registry strongly owns active tasks. On settlement it retains identity and outcome for repeated `wait(taskId)` and idempotent `cancel`, with weak references to the task and signal. This releases execution closures and listeners when other references disappear. While running or closing, the owner can call `releaseTask(taskId: string): void` on a terminal task other than the current task. Active and current tasks are rejected. The record is deleted without a tombstone. Subsequent wait, cancel and release report an unknown task, as for foreign IDs. Existing waits, returned copies, Context publications, recorded failures and events are unaffected. Unreleased outcomes grow with task count and result size independently of event history limits. Public task management ends at owner termination.
 
 ## Delivery phases
 
