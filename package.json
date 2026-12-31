@@ -4,6 +4,7 @@
   "private": true,
   "description": "Orcell",
   "type": "module",
+  "files": ["bin", "dist"],
   "bin": { "orcell": "./bin/orcell.mjs" },
   "exports": {
     ".": {
