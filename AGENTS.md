@@ -1,11 +1,29 @@
 # Orcell development guidance
 
-1. Implement only the authorized Phase and its specified subphases. Complete all authorized subphases without waiting for separate approval. Do not implement or enter a later top-level Phase without authorization.
-2. Do not change a confirmed public interface, execution semantics, architecture, or syntax outside the user-approved scope. Explicit changes in the current Phase instructions are authorization to implement those changes.
-3. Resolve routine implementation details independently within the approved scope. Ask only when an unresolved decision materially changes the approved architecture, public contract, scope, or acceptance criteria, or when a genuine blocker prevents progress. Pause only the affected work and continue independent authorized work.
-4. Do not derive new requirements from the old implementation. Follow the current user-approved Phase instructions and applicable specifications. When the user explicitly approves a change to an existing specification, update the relevant development contract as part of that change.
-5. Establish a test baseline before code changes. Run relevant regression tests for each subphase and run the complete test suite, typecheck, build, and integration acceptance checks at the end of the Phase. Do not repeat the entire suite after every subphase unless required by the task or a cross-cutting change.
-6. Keep each subphase's changes focused and independently reviewable. When commits are authorized for a Phase, create separate commits after the relevant tests pass without waiting for per-commit human acceptance. If pushing is authorized, push to the authorized branch after the final acceptance checks pass, without requesting approval again. If commit or push authorization is missing, finish independent work and ask once before the corresponding action.
-7. Report the final HEAD, test results, changes, and unresolved issues for human review. Review may take place after authorized commits and push. Stop at the approved Phase boundary; do not begin the next Phase automatically.
-8. Maintain only documents required for development: setup and test commands, specifications, architecture, confirmed decisions, product direction, and active development plans. Keep implementation contracts and tests current; do not duplicate them in user-facing guides.
-9. Generate or refresh user documentation, tutorials, API/CLI reference guides, changelogs, and release notes only as part of an explicitly requested release. Do not generate them during ordinary development phases.
+1. Read [the Repository Map](docs/repository-map.md) first. Start with the diff,
+   its dependencies and related tests. Expand the investigation when evidence
+   is insufficient.
+2. Implement the authorized Phase and all specified subphases. Stop at its
+   boundary. Preserve confirmed interfaces, execution semantics, architecture
+   and syntax unless the Phase explicitly authorizes a change. Update the
+   applicable contract for authorized changes.
+3. Resolve routine implementation details independently. Ask only about
+   decisions that materially change scope, architecture, public contracts or
+   acceptance criteria, or when genuinely blocked. Continue independent work.
+4. Establish the relevant baseline before editing. Use the architecture check
+   for known rules and Git review scope to select tests. Use L1 for local
+   checks, L2 for module regression and relevant integration tests, and L3 for
+   cross-module review, typecheck, build and the complete suite. Use judgment
+   to widen scope. Run dual-Node acceptance for compatibility, major runtime
+   changes, releases or explicit requirements.
+5. Run relevant checks for each subphase and the required final Phase checks.
+   Reuse verified evidence and full test logs. Avoid repeating reads, tests
+   or reporting without a change that warrants it.
+6. Work on the authorized feature branch. When authorized, commit each tested
+   subphase separately and push after final acceptance. Ask once if commit or
+   push authorization is missing. Keep main unchanged and leave merging to
+   human review.
+7. Report the final Commit SHA, test summary, changes and unresolved issues.
+   Maintain development setup, test instructions and approved contracts. Create
+   user guides, changelogs and release notes only for an explicitly requested
+   release.
