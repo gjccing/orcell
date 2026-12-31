@@ -8,7 +8,7 @@ import { pathToFileURL } from "node:url";
 import { generateWorkflow } from "../dist/workflow-generator.js";
 import { parseXml } from "../dist/language/xml.js";
 import { transformWorkflow } from "../dist/language/transform.js";
-import { CancellationError } from "../dist/runtime/cancellation.js";
+import { CancellationError } from "../dist/kernel/cancellation.js";
 
 const RUNTIME_SPECIFIER =
   new URL("../dist/generated-runtime.js", import.meta.url).href;

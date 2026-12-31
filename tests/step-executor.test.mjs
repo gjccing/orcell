@@ -4,10 +4,10 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { createContext } from "../dist/runtime/context.js";
-import { loadStepFunction } from "../dist/runtime/function-loader.js";
-import { prepareInputs } from "../dist/runtime/input-output.js";
-import { executeStep } from "../dist/runtime/step-executor.js";
+import { createContext } from "../dist/kernel/context.js";
+import { loadStepFunction } from "../dist/kernel/function-loader.js";
+import { prepareInputs } from "../dist/kernel/input-output.js";
+import { executeStep } from "../dist/kernel/step-executor.js";
 
 function createDeferred() {
   let resolve;

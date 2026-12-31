@@ -1,13 +1,13 @@
-import type { InputValues } from "./runtime/input-output.js";
+import type { InputValues } from "./kernel/input-output.js";
 import type {
   ResourceCleanup,
   ResourceOutcome,
   ResourceRelease,
-} from "./runtime/resource-registry.js";
+} from "./kernel/resource-registry.js";
 import {
   bindRuntimeCallback,
   requireRuntimeContext,
-} from "./runtime/runtime-binding.js";
+} from "./kernel/runtime-binding.js";
 
 export type { InputValues };
 export type { ResourceCleanup, ResourceOutcome, ResourceRelease };

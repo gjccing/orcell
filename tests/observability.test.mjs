@@ -651,7 +651,7 @@ test("a blocked sink cannot prevent abort and resource disposal before final flu
 
 test("JSONL open failure unblocks a producer already over the stream watermark", async t => {
   const { startEntry } = await import("../dist/workflow-run.js");
-  const { createWorkflowInstance } = await import("../dist/runtime/container-instance.js");
+  const { createWorkflowInstance } = await import("../dist/kernel/container-instance.js");
   const { dir } = await fixture(t);
   const errors = [];
   const handle = startEntry("stream.xml", {}, {

@@ -1,5 +1,5 @@
-import type { StepFunction } from "../src/runtime/function-loader.js";
-import type { InputValues } from "../src/runtime/input-output.js";
+import type { StepFunction } from "../src/kernel/function-loader.js";
+import type { InputValues } from "../src/kernel/input-output.js";
 import {
   bindRuntimeCallback,
   getRuntimeContext,
@@ -7,8 +7,8 @@ import {
   runWithRuntimeContext,
   type RuntimeContext,
   type RuntimeOwner,
-} from "../src/runtime/runtime-binding.js";
-import { createWorkflowInstance } from "../src/runtime/container-instance.js";
+} from "../src/kernel/runtime-binding.js";
+import { createWorkflowInstance } from "../src/kernel/container-instance.js";
 
 const workflow = createWorkflowInstance("main.xml");
 const owner: RuntimeOwner = {

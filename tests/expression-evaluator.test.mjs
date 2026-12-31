@@ -1,12 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createContext } from "../dist/runtime/context.js";
-import { evaluateExpression } from "../dist/runtime/expression-evaluator.js";
+import { createContext } from "../dist/kernel/context.js";
+import { evaluateExpression } from "../dist/kernel/expression-evaluator.js";
 import {
   bindWorkflowInputs,
   prepareInputs,
   resolveOutputs,
-} from "../dist/runtime/input-output.js";
+} from "../dist/kernel/input-output.js";
 
 function createDeferred() {
   let resolve;

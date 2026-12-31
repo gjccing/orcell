@@ -4,12 +4,12 @@ import {
   CancellationError,
   isCancellationFailure,
   toCancellationError,
-} from "../dist/runtime/cancellation.js";
+} from "../dist/kernel/cancellation.js";
 import {
   createScopeInstance,
   createWorkflowInstance,
-} from "../dist/runtime/container-instance.js";
-import { createTask } from "../dist/runtime/task.js";
+} from "../dist/kernel/container-instance.js";
+import { createTask } from "../dist/kernel/task.js";
 
 function createDeferred() {
   let resolve;

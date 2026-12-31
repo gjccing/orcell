@@ -1,11 +1,11 @@
 import {
   CancellationError,
   toCancellationError,
-} from "../src/runtime/cancellation.js";
-import type { ContainerLifecycle } from "../src/runtime/container-lifecycle.js";
-import { createWorkflowInstance } from "../src/runtime/container-instance.js";
-import type { SequentialScheduler } from "../src/runtime/sequential-scheduler.js";
-import type { Task, TaskOutcome, TaskStatus } from "../src/runtime/task.js";
+} from "../src/kernel/cancellation.js";
+import type { ContainerLifecycle } from "../src/kernel/container-lifecycle.js";
+import { createWorkflowInstance } from "../src/kernel/container-instance.js";
+import type { SequentialScheduler } from "../src/kernel/sequential-scheduler.js";
+import type { Task, TaskOutcome, TaskStatus } from "../src/kernel/task.js";
 
 const error: CancellationError = new CancellationError("stop");
 const reused: CancellationError = toCancellationError(error);

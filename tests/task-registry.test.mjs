@@ -5,9 +5,9 @@ import assert from "node:assert/strict";
 import {
   createScopeInstance,
   createWorkflowInstance,
-} from "../dist/runtime/container-instance.js";
-import { createNodeRegistry } from "../dist/runtime/node-registry.js";
-import { createTaskRegistry } from "../dist/runtime/task-registry.js";
+} from "../dist/kernel/container-instance.js";
+import { createNodeRegistry } from "../dist/kernel/node-registry.js";
+import { createTaskRegistry } from "../dist/kernel/task-registry.js";
 
 function registerStep(registry, key, id) {
   let called = false;

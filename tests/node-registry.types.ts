@@ -1,14 +1,14 @@
-import type { InputValues } from "../src/runtime/input-output.js";
+import type { InputValues } from "../src/kernel/input-output.js";
 import type {
   NodeCallable,
   NodeRegistry,
   RegisteredNode,
-} from "../src/runtime/node-registry.js";
-import { createNodeRegistry } from "../src/runtime/node-registry.js";
+} from "../src/kernel/node-registry.js";
+import { createNodeRegistry } from "../src/kernel/node-registry.js";
 import {
   createScopeInstance,
   createWorkflowInstance,
-} from "../src/runtime/container-instance.js";
+} from "../src/kernel/container-instance.js";
 
 const registry: NodeRegistry = createNodeRegistry();
 const execute: NodeCallable = async (_supplied: InputValues) => 1;

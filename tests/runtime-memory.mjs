@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import * as runtime from "orcell/runtime";
-import { createWorkflowInstance } from "../dist/runtime/container-instance.js";
+import { createWorkflowInstance } from "../dist/kernel/container-instance.js";
 import { startEntry } from "../dist/workflow-run.js";
 
 async function heap() {

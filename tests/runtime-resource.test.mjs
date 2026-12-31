@@ -10,12 +10,12 @@ import {
   unschedule,
   wait,
 } from "orcell/runtime";
-import { CancellationError } from "../dist/runtime/cancellation.js";
+import { CancellationError } from "../dist/kernel/cancellation.js";
 import {
   createScopeInstance,
   createWorkflowInstance,
-} from "../dist/runtime/container-instance.js";
-import { getRuntimeContext } from "../dist/runtime/runtime-binding.js";
+} from "../dist/kernel/container-instance.js";
+import { getRuntimeContext } from "../dist/kernel/runtime-binding.js";
 
 function createDeferred() {
   let resolve;

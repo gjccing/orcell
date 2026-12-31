@@ -1,6 +1,6 @@
-import type { StepFunction } from "../src/runtime/function-loader.js";
-import type { InputValues } from "../src/runtime/input-output.js";
-import { executeStep } from "../src/runtime/step-executor.js";
+import type { StepFunction } from "../src/kernel/function-loader.js";
+import type { InputValues } from "../src/kernel/input-output.js";
+import { executeStep } from "../src/kernel/step-executor.js";
 
 const input: InputValues = { number: 4 };
 const syncStep: StepFunction = (values) => values.number;

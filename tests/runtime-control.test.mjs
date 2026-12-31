@@ -8,12 +8,12 @@ import {
   unschedule,
   wait,
 } from "orcell/runtime";
-import { CancellationError } from "../dist/runtime/cancellation.js";
+import { CancellationError } from "../dist/kernel/cancellation.js";
 import {
   createScopeInstance,
   createWorkflowInstance,
-} from "../dist/runtime/container-instance.js";
-import { bindRuntimeCallback } from "../dist/runtime/runtime-binding.js";
+} from "../dist/kernel/container-instance.js";
+import { bindRuntimeCallback } from "../dist/kernel/runtime-binding.js";
 
 function createDeferred() {
   let resolve;
@@ -727,7 +727,7 @@ test("public runtime API does not expose internal runtime state", async () => {
   ]);
   await assert.rejects(() => import("orcell/runtime/sequential-scheduler.js"));
   await assert.rejects(() => import("orcell/runtime-binding.js"));
-  await assert.rejects(() => import("orcell/dist/runtime/container-instance.js"));
+  await assert.rejects(() => import("orcell/dist/kernel/container-instance.js"));
 });
 
 test("releaseTask preserves in-flight waits, isolated copies and published default data", async () => {

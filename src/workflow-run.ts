@@ -3,14 +3,14 @@ import { randomUUID } from "node:crypto";
 import { RunStateProjector, type RunSnapshot } from "./events.js";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { snapshotInputValues, type InputValues } from "./runtime/input-output.js";
-import { runWithoutRuntimeContext } from "./runtime/runtime-binding.js";
+import { snapshotInputValues, type InputValues } from "./kernel/input-output.js";
+import { runWithoutRuntimeContext } from "./kernel/runtime-binding.js";
 import {
   createTrace,
   type ObservationOptions,
   type Trace,
   type RunMonitor,
-} from "./runtime/observability.js";
+} from "./kernel/observability.js";
 
 export type WorkflowRunOptions = ObservationOptions & {
   signal?: AbortSignal;

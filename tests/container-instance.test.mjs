@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import {
   createScopeInstance,
   createWorkflowInstance,
-} from "../dist/runtime/container-instance.js";
+} from "../dist/kernel/container-instance.js";
 
 test("creates a workflow instance", () => {
   const instance = createWorkflowInstance("main.xml");

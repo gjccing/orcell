@@ -1,5 +1,5 @@
-import type { StepFunction } from "../src/runtime/function-loader.js";
-import type { InputValues as RuntimeInputValues } from "../src/runtime/input-output.js";
+import type { StepFunction } from "../src/kernel/function-loader.js";
+import type { InputValues as RuntimeInputValues } from "../src/kernel/input-output.js";
 import {
   cancel,
   getSignal,

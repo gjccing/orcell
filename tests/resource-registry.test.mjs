@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createResourceRegistry } from "../dist/runtime/resource-registry.js";
+import { createResourceRegistry } from "../dist/kernel/resource-registry.js";
 
 function createDeferred() {
   let resolve;

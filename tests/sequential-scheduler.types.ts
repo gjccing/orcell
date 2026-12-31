@@ -1,16 +1,16 @@
-import type { Context } from "../src/runtime/context.js";
-import { createContext } from "../src/runtime/context.js";
-import type { InputValues } from "../src/runtime/input-output.js";
-import type { NodeRegistry } from "../src/runtime/node-registry.js";
-import { createNodeRegistry } from "../src/runtime/node-registry.js";
-import type { SequentialScheduler } from "../src/runtime/sequential-scheduler.js";
-import { createSequentialScheduler } from "../src/runtime/sequential-scheduler.js";
-import type { TaskRegistry } from "../src/runtime/task-registry.js";
-import { createTaskRegistry } from "../src/runtime/task-registry.js";
+import type { Context } from "../src/kernel/context.js";
+import { createContext } from "../src/kernel/context.js";
+import type { InputValues } from "../src/kernel/input-output.js";
+import type { NodeRegistry } from "../src/kernel/node-registry.js";
+import { createNodeRegistry } from "../src/kernel/node-registry.js";
+import type { SequentialScheduler } from "../src/kernel/sequential-scheduler.js";
+import { createSequentialScheduler } from "../src/kernel/sequential-scheduler.js";
+import type { TaskRegistry } from "../src/kernel/task-registry.js";
+import { createTaskRegistry } from "../src/kernel/task-registry.js";
 import {
   createScopeInstance,
   createWorkflowInstance,
-} from "../src/runtime/container-instance.js";
+} from "../src/kernel/container-instance.js";
 
 const context: Context = createContext();
 const nodes: NodeRegistry = createNodeRegistry();

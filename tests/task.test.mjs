@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createTask } from "../dist/runtime/task.js";
+import { createTask } from "../dist/kernel/task.js";
 
 function createNamedNode() {
   return {

@@ -1,16 +1,16 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createContext } from "../dist/runtime/context.js";
+import { createContext } from "../dist/kernel/context.js";
 import {
   createScopeInstance,
   createWorkflowInstance,
-} from "../dist/runtime/container-instance.js";
+} from "../dist/kernel/container-instance.js";
 import {
   bindPreparedInputs,
   bindWorkflowInputs,
   prepareInputs,
   resolveOutputs,
-} from "../dist/runtime/input-output.js";
+} from "../dist/kernel/input-output.js";
 
 test("binds workflow inputs from evaluators", async () => {
   const context = createContext();

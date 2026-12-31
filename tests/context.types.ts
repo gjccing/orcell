@@ -1,13 +1,13 @@
-import type { Context, ContextSnapshot } from "../src/runtime/context.js";
-import { createContext } from "../src/runtime/context.js";
+import type { Context, ContextSnapshot } from "../src/kernel/context.js";
+import { createContext } from "../src/kernel/context.js";
 import type {
   ScopeInstance,
   WorkflowInstance,
-} from "../src/runtime/container-instance.js";
+} from "../src/kernel/container-instance.js";
 import {
   createScopeInstance,
   createWorkflowInstance,
-} from "../src/runtime/container-instance.js";
+} from "../src/kernel/container-instance.js";
 
 const context: Context = createContext();
 const snapshot: ContextSnapshot = context.snapshot();

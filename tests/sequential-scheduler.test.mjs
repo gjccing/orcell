@@ -3,12 +3,12 @@ import assert from "node:assert/strict";
 import {
   createScopeInstance,
   createWorkflowInstance,
-} from "../dist/runtime/container-instance.js";
-import { createContext } from "../dist/runtime/context.js";
-import { createNodeRegistry } from "../dist/runtime/node-registry.js";
-import { createSequentialScheduler } from "../dist/runtime/sequential-scheduler.js";
-import { createTaskRegistry } from "../dist/runtime/task-registry.js";
-import { prepareInputs } from "../dist/runtime/input-output.js";
+} from "../dist/kernel/container-instance.js";
+import { createContext } from "../dist/kernel/context.js";
+import { createNodeRegistry } from "../dist/kernel/node-registry.js";
+import { createSequentialScheduler } from "../dist/kernel/sequential-scheduler.js";
+import { createTaskRegistry } from "../dist/kernel/task-registry.js";
+import { prepareInputs } from "../dist/kernel/input-output.js";
 
 function createDeferred() {
   let resolve;

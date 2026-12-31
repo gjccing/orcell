@@ -7,7 +7,7 @@ import { pathToFileURL } from "node:url";
 import {
   loadStepFunction,
   resolveStepFunction,
-} from "../dist/runtime/function-loader.js";
+} from "../dist/kernel/function-loader.js";
 
 async function withTempModules(writeModules, run) {
   const directory = await mkdtemp(join(tmpdir(), "orcell-function-loader-"));

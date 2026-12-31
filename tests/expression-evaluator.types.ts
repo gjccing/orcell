@@ -1,8 +1,8 @@
-import type { ContextSnapshot } from "../src/runtime/context.js";
-import { createContext } from "../src/runtime/context.js";
-import type { Evaluator as BindingEvaluator } from "../src/runtime/input-output.js";
-import type { Evaluator } from "../src/runtime/expression-evaluator.js";
-import { evaluateExpression } from "../src/runtime/expression-evaluator.js";
+import type { ContextSnapshot } from "../src/kernel/context.js";
+import { createContext } from "../src/kernel/context.js";
+import type { Evaluator as BindingEvaluator } from "../src/kernel/input-output.js";
+import type { Evaluator } from "../src/kernel/expression-evaluator.js";
+import { evaluateExpression } from "../src/kernel/expression-evaluator.js";
 
 const context = createContext();
 const syncEvaluator: Evaluator = ({ input }: ContextSnapshot) => input.number;

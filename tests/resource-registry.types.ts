@@ -3,8 +3,8 @@ import type {
   ResourceOutcome,
   ResourceRegistry,
   ResourceRelease,
-} from "../src/runtime/resource-registry.js";
-import { createResourceRegistry } from "../src/runtime/resource-registry.js";
+} from "../src/kernel/resource-registry.js";
+import { createResourceRegistry } from "../src/kernel/resource-registry.js";
 
 const registry: ResourceRegistry = createResourceRegistry();
 const cleanup: ResourceCleanup = async () => {};

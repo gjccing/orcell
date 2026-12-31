@@ -3,11 +3,11 @@ import assert from "node:assert/strict";
 import {
   createScopeInstance,
   createWorkflowInstance,
-} from "../dist/runtime/container-instance.js";
-import { createNodeRegistry } from "../dist/runtime/node-registry.js";
-import { createResourceRegistry } from "../dist/runtime/resource-registry.js";
-import { createTaskRegistry } from "../dist/runtime/task-registry.js";
-import { CancellationError } from "../dist/runtime/cancellation.js";
+} from "../dist/kernel/container-instance.js";
+import { createNodeRegistry } from "../dist/kernel/node-registry.js";
+import { createResourceRegistry } from "../dist/kernel/resource-registry.js";
+import { createTaskRegistry } from "../dist/kernel/task-registry.js";
+import { CancellationError } from "../dist/kernel/cancellation.js";
 
 function createDeferred() {
   let resolve;

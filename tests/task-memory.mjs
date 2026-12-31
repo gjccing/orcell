@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { setImmediate } from "node:timers/promises";
-import { createWorkflowInstance } from "../dist/runtime/container-instance.js";
+import { createWorkflowInstance } from "../dist/kernel/container-instance.js";
 
 const owner = createWorkflowInstance("memory.xml");
 const { registry, tasks, scheduler } = owner;

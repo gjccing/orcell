@@ -1,9 +1,9 @@
-import type { InputValues } from "../src/runtime/input-output.js";
-import type { StepFunction } from "../src/runtime/function-loader.js";
+import type { InputValues } from "../src/kernel/input-output.js";
+import type { StepFunction } from "../src/kernel/function-loader.js";
 import {
   loadStepFunction,
   resolveStepFunction,
-} from "../src/runtime/function-loader.js";
+} from "../src/kernel/function-loader.js";
 
 const syncStep: StepFunction = (input: InputValues) => input.number;
 const asyncStep: StepFunction = async (input: InputValues) => input.number;

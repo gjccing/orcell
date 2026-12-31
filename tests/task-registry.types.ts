@@ -1,12 +1,12 @@
-import type { NodeRegistry } from "../src/runtime/node-registry.js";
-import { createNodeRegistry } from "../src/runtime/node-registry.js";
-import type { Task } from "../src/runtime/task.js";
-import type { TaskRegistry } from "../src/runtime/task-registry.js";
-import { createTaskRegistry } from "../src/runtime/task-registry.js";
+import type { NodeRegistry } from "../src/kernel/node-registry.js";
+import { createNodeRegistry } from "../src/kernel/node-registry.js";
+import type { Task } from "../src/kernel/task.js";
+import type { TaskRegistry } from "../src/kernel/task-registry.js";
+import { createTaskRegistry } from "../src/kernel/task-registry.js";
 import {
   createScopeInstance,
   createWorkflowInstance,
-} from "../src/runtime/container-instance.js";
+} from "../src/kernel/container-instance.js";
 
 const nodes: NodeRegistry = createNodeRegistry();
 const tasks: TaskRegistry = createTaskRegistry("owner-1", nodes);

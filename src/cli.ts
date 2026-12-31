@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { startEntry, type EntryFunction } from "./workflow-run.js";
 import { parseArgs } from "node:util";
-import { assertJsonValue } from "./json-value.js";
+import { assertJsonValue } from "./kernel/json-value.js";
 import { replayRunEvents } from "./events.js";
 import {
   buildWorkflow,

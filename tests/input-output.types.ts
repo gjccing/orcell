@@ -1,17 +1,17 @@
-import type { ContextSnapshot } from "../src/runtime/context.js";
-import { createContext } from "../src/runtime/context.js";
+import type { ContextSnapshot } from "../src/kernel/context.js";
+import { createContext } from "../src/kernel/context.js";
 import type {
   Evaluator,
   InputBinding,
   InputValues,
   OutputBinding,
-} from "../src/runtime/input-output.js";
+} from "../src/kernel/input-output.js";
 import {
   bindPreparedInputs,
   bindWorkflowInputs,
   prepareInputs,
   resolveOutputs,
-} from "../src/runtime/input-output.js";
+} from "../src/kernel/input-output.js";
 
 const context = createContext();
 const supplied: InputValues = { number: 10 };

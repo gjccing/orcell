@@ -118,7 +118,7 @@ test("repeated concurrent runs isolate nested scopes, timers, cleanup and cancel
 });
 
 test("cancelling under sink pressure settles pending work before the sink resumes", async () => {
-  const { createWorkflowInstance } = await import("../dist/runtime/container-instance.js");
+  const { createWorkflowInstance } = await import("../dist/kernel/container-instance.js");
   const { startEntry } = await import("../dist/workflow-run.js");
   const { invoke, releaseTask, retain, unschedule, wait } = await import("orcell/runtime");
   const gate = Promise.withResolvers();

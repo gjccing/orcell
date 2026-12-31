@@ -1,10 +1,10 @@
-import type { StepFunction } from "../src/runtime/function-loader.js";
-import type { InputValues } from "../src/runtime/input-output.js";
+import type { StepFunction } from "../src/kernel/function-loader.js";
+import type { InputValues } from "../src/kernel/input-output.js";
 import type {
   ResourceCleanup as RegistryCleanup,
   ResourceOutcome as RegistryOutcome,
   ResourceRelease as RegistryRelease,
-} from "../src/runtime/resource-registry.js";
+} from "../src/kernel/resource-registry.js";
 import {
   bindCallback,
   retain,

@@ -1,7 +1,7 @@
-import type { TaskIdentity } from "./runtime/task.js";
+import type { TaskIdentity } from "./kernel/task.js";
 import { createReadStream } from "node:fs";
-import type { EventSink } from "./runtime/observability.js";
-import type { DefinitionInfo, NodeInfo, WorkflowEvent } from "./runtime/observability.js";
+import type { EventSink } from "./kernel/observability.js";
+import type { DefinitionInfo, NodeInfo, WorkflowEvent } from "./kernel/observability.js";
 
 export type { WorkflowEvent, NodeInfo, EventSink };
 

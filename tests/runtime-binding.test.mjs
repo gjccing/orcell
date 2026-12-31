@@ -4,17 +4,17 @@ import { EventEmitter } from "node:events";
 import {
   createScopeInstance,
   createWorkflowInstance,
-} from "../dist/runtime/container-instance.js";
-import { createContext } from "../dist/runtime/context.js";
-import { createNodeRegistry } from "../dist/runtime/node-registry.js";
+} from "../dist/kernel/container-instance.js";
+import { createContext } from "../dist/kernel/context.js";
+import { createNodeRegistry } from "../dist/kernel/node-registry.js";
 import {
   bindRuntimeCallback,
   getRuntimeContext,
   requireRuntimeContext,
   runWithRuntimeContext,
-} from "../dist/runtime/runtime-binding.js";
-import { createSequentialScheduler } from "../dist/runtime/sequential-scheduler.js";
-import { createTaskRegistry } from "../dist/runtime/task-registry.js";
+} from "../dist/kernel/runtime-binding.js";
+import { createSequentialScheduler } from "../dist/kernel/sequential-scheduler.js";
+import { createTaskRegistry } from "../dist/kernel/task-registry.js";
 
 function createDeferred() {
   let resolve;

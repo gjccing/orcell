@@ -2,20 +2,20 @@ import type {
   ContainerLifecycle,
   ContainerRunOptions,
   ContainerStatus,
-} from "../src/runtime/container-lifecycle.js";
-import { createContainerLifecycle } from "../src/runtime/container-lifecycle.js";
-import type { SequentialScheduler } from "../src/runtime/sequential-scheduler.js";
-import { createSequentialScheduler } from "../src/runtime/sequential-scheduler.js";
-import type { TaskRegistry } from "../src/runtime/task-registry.js";
-import { createTaskRegistry } from "../src/runtime/task-registry.js";
-import { createContext } from "../src/runtime/context.js";
-import { createNodeRegistry } from "../src/runtime/node-registry.js";
-import { createResourceRegistry } from "../src/runtime/resource-registry.js";
-import type { ResourceRegistry } from "../src/runtime/resource-registry.js";
+} from "../src/kernel/container-lifecycle.js";
+import { createContainerLifecycle } from "../src/kernel/container-lifecycle.js";
+import type { SequentialScheduler } from "../src/kernel/sequential-scheduler.js";
+import { createSequentialScheduler } from "../src/kernel/sequential-scheduler.js";
+import type { TaskRegistry } from "../src/kernel/task-registry.js";
+import { createTaskRegistry } from "../src/kernel/task-registry.js";
+import { createContext } from "../src/kernel/context.js";
+import { createNodeRegistry } from "../src/kernel/node-registry.js";
+import { createResourceRegistry } from "../src/kernel/resource-registry.js";
+import type { ResourceRegistry } from "../src/kernel/resource-registry.js";
 import {
   createScopeInstance,
   createWorkflowInstance,
-} from "../src/runtime/container-instance.js";
+} from "../src/kernel/container-instance.js";
 
 const nodes = createNodeRegistry();
 const tasks: TaskRegistry = createTaskRegistry("owner-1", nodes);

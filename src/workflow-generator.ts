@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { NodeInfo } from "./runtime/observability.js";
+import type { NodeInfo } from "./kernel/observability.js";
 import type {
   ExecutableNode,
   InputDefinition,

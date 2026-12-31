@@ -2,22 +2,22 @@ import type {
   ContainerInstance,
   ScopeInstance,
   WorkflowInstance,
-} from "../src/runtime/container-instance.js";
+} from "../src/kernel/container-instance.js";
 import {
   createScopeInstance,
   createWorkflowInstance,
-} from "../src/runtime/container-instance.js";
-import { createContext } from "../src/runtime/context.js";
-import { createNodeRegistry } from "../src/runtime/node-registry.js";
-import type { NodeRegistry } from "../src/runtime/node-registry.js";
-import { createTaskRegistry } from "../src/runtime/task-registry.js";
-import type { TaskRegistry } from "../src/runtime/task-registry.js";
-import { createSequentialScheduler } from "../src/runtime/sequential-scheduler.js";
-import type { SequentialScheduler } from "../src/runtime/sequential-scheduler.js";
-import { createContainerLifecycle } from "../src/runtime/container-lifecycle.js";
-import type { ContainerLifecycle } from "../src/runtime/container-lifecycle.js";
-import { createResourceRegistry } from "../src/runtime/resource-registry.js";
-import type { ResourceRegistry } from "../src/runtime/resource-registry.js";
+} from "../src/kernel/container-instance.js";
+import { createContext } from "../src/kernel/context.js";
+import { createNodeRegistry } from "../src/kernel/node-registry.js";
+import type { NodeRegistry } from "../src/kernel/node-registry.js";
+import { createTaskRegistry } from "../src/kernel/task-registry.js";
+import type { TaskRegistry } from "../src/kernel/task-registry.js";
+import { createSequentialScheduler } from "../src/kernel/sequential-scheduler.js";
+import type { SequentialScheduler } from "../src/kernel/sequential-scheduler.js";
+import { createContainerLifecycle } from "../src/kernel/container-lifecycle.js";
+import type { ContainerLifecycle } from "../src/kernel/container-lifecycle.js";
+import { createResourceRegistry } from "../src/kernel/resource-registry.js";
+import type { ResourceRegistry } from "../src/kernel/resource-registry.js";
 
 const workflow: WorkflowInstance = createWorkflowInstance("main.xml");
 const scope: ScopeInstance = createScopeInstance(workflow, "request");

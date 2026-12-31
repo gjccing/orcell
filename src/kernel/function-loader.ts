@@ -1,4 +1,4 @@
-import { observeStepSource } from "../module-resolution.js";
+import { observeStepSource } from "./module-hooks.js";
 import type { Trace } from "./observability.js";
 import type { InputValues } from "./input-output.js";
 

@@ -1,4 +1,4 @@
-import type { RegisteredNode } from "../src/runtime/node-registry.js";
+import type { RegisteredNode } from "../src/kernel/node-registry.js";
 import type {
   Task,
   TaskIdentity,
@@ -6,8 +6,8 @@ import type {
   TaskOutcome,
   TaskSnapshot,
   TaskStatus,
-} from "../src/runtime/task.js";
-import { createTask } from "../src/runtime/task.js";
+} from "../src/kernel/task.js";
+import { createTask } from "../src/kernel/task.js";
 
 const node: RegisteredNode = {
   key: "step-1",

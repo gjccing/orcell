@@ -1,4 +1,4 @@
-import { assertJsonValue } from "../json-value.js";
+import { assertJsonValue } from "./json-value.js";
 import type { ResourceOutcome } from "./resource-registry.js";
 import { captureConsole, type ConsoleLevel } from "./console-events.js";
 import { randomUUID } from "node:crypto";
