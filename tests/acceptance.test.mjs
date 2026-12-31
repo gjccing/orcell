@@ -124,7 +124,7 @@ async function startHttpWorkflow(
       readyPath,
       failOnPath: options.failOnPath ?? "",
     },
-    { signal: controller.signal },
+    { ...options.observation, signal: controller.signal },
   ).finally(() => {
     settled = true;
   });
@@ -435,6 +435,47 @@ test("readiness propagates filesystem errors other than a missing file", async (
       await assert.rejects(waiting.promise, { code: "ENOTDIR" });
     } finally {
       waiting.close();
+    }
+  });
+});
+
+test("concurrent HTTP requests run as distinct child workflows in one trace", async () => {
+  await withOutputDirectory(async ({ outputDirectory, readyDirectory, sessions }) => {
+    const events = [];
+    const observation = { includeValues: true, onEvent: event => events.push(event) };
+    const session = await startHttpWorkflow(outputDirectory, readyDirectory, { observation }, sessions);
+    const origin = `http://127.0.0.1:${session.ready.port}`;
+    const paths = Array.from({ length: 12 }, (_, i) => "/request-" + i);
+    const responses = await Promise.all(paths.map(async path => {
+      const response = await fetch(origin + path, { headers: { "x-request": path } });
+      assert.equal(response.status, 200);
+      return response.json();
+    }));
+    assert.deepEqual(responses.map(r => r.url), paths);
+    await stopHttpWorkflow(session);
+    const children = events.filter(e => e.type === "container.input");
+    assert.equal(new Set(children.map(e => e.instanceId)).size, paths.length);
+    assert.deepEqual(children.map(e => e.input.request.headers["x-request"]).sort(), [...paths].sort());
+    assert.equal(new Set(events.map(e => e.runId)).size, 1);
+    assert.equal(events.at(-1).type, "workflow.cancelled");
+  });
+});
+
+test("shutdown closes a connected client that has not finished its request headers", { timeout: 5000 }, async () => {
+  await withOutputDirectory(async ({ outputDirectory, readyDirectory, sessions }) => {
+    const session = await startHttpWorkflow(outputDirectory, readyDirectory, {}, sessions);
+    const socket = connect(session.ready.port, "127.0.0.1");
+    try {
+      await once(socket, "connect");
+      socket.write("GET / HTTP/1.1\r\nHost: localhost\r\nX-Incomplete:");
+      let socketError;
+      socket.on("error", error => { socketError = error; });
+      const closed = new Promise(resolve => socket.once("close", resolve));
+      await stopHttpWorkflow(session);
+      await closed;
+      if (socketError) assert.equal(socketError.code, "ECONNRESET");
+    } finally {
+      socket.destroy();
     }
   });
 });

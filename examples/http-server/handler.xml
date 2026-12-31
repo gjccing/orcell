@@ -1,0 +1,9 @@
+<workflow>
+  <input name="request" schema="./request.schema.json"/>
+  <input name="failOnPath"/>
+  <step id="respond" src="./handler.mjs">
+    <input name="request">input.request</input>
+    <input name="failOnPath">input.failOnPath</input>
+  </step>
+  <output schema="./response.schema.json">nodes.respond</output>
+</workflow>

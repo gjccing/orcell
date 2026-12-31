@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": ["method", "url", "headers", "body"],
+  "additionalProperties": false,
+  "properties": {
+    "method": { "type": "string" },
+    "url": { "type": "string" },
+    "headers": {
+      "type": "object",
+      "additionalProperties": {
+        "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }]
+      }
+    },
+    "body": { "type": "string" }
+  }
+}
