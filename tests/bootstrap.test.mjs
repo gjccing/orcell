@@ -29,6 +29,7 @@ test("relocated compiler executes the changed XML and has no native fallback", a
   await edit("cli/build", "nodes.artifact.entryPath", '"built by XML"');
   await edit("cli/exec", "nodes.result</output>", '"42"</output>');
   await edit("cli/status", "nodes.snapshot</output>", "nodes.snapshot.status</output>");
+  await edit("observability/replay", '?? "unknown"', '?? "incomplete"');
   const built = run("scripts/bootstrap.mjs");
   assert.equal(built.status, 0, built.stderr);
   for (const file of await readdir(join(cwd, "dist"), { recursive: true })) {
@@ -62,8 +63,28 @@ test("relocated compiler executes the changed XML and has no native fallback", a
   const events = (await readFile(log, "utf8")).trim().split("\n").map(line => JSON.parse(line));
   assert.equal(new Set(events.map(e => e.runId)).size, 1);
   assert.ok(!events.some(e => e.type === "task.started"));
+  await writeFile(join(cwd, "partial.jsonl"), JSON.stringify(events[0]));
+  assert.equal(cli("status", "partial.jsonl"), "incomplete");
+  const replay = library('import { replayRunEvents } from "orcell/events"; console.log((await replayRunEvents("partial.jsonl")).status)');
+  assert.equal(replay.status, 0, replay.stderr);
+  assert.equal(replay.stdout.trim(), "incomplete");
   await rm(join(cwd, "dist/compiler/build.gen.mjs"));
   const missing = library('await buildWorkflow("test.xml", "out")');
   assert.equal(missing.status, 1);
   assert.match(missing.stderr, /ERR_MODULE_NOT_FOUND.*build.gen.mjs/);
+});
+
+test("depth-first validation finishes earlier children before reading a missing sibling", async t => {
+  const { validateWorkflow, buildWorkflow } = await import("orcell");
+  const dir = await mkdtemp(join(tmpdir(), "orcell-order-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, "root.xml");
+  await writeFile(path, '<workflow><step src="./child.xml"/><step src="./missing.xml"/></workflow>');
+  const child = join(dir, "child.xml");
+  await writeFile(child, "<workflow><output>1 +</output></workflow>");
+  await assert.rejects(validateWorkflow(path), /root.xml:1:.*child.xml.*Invalid expression/);
+  await assert.rejects(buildWorkflow(path, dir), /root.xml:1:.*child.xml.*Invalid expression/);
+  await writeFile(child, '<workflow><step src="./absent.js"/></workflow>');
+  await assert.rejects(validateWorkflow(path, { resources: true }), /child.xml.*absent.js/);
+  await assert.rejects(validateWorkflow(path), /missing.xml/);
 });

@@ -28,13 +28,15 @@ export type ExternalStepModuleReference = {
 export type WorkflowGeneratorOptions = {
   readonly contracts?: ReadonlyMap<string, string>;
   readonly child?: boolean;
-  readonly children?: ReadonlyMap<string, GeneratedWorkflow>;
+  readonly children?: ReadonlyMap<string, ChildDefinition>;
   readonly links?: ReadonlyMap<StepNode, string>;
   readonly runtimeModuleSpecifier: string;
   readonly resolveExternalStepModule: (
     reference: ExternalStepModuleReference,
   ) => string | URL;
 };
+
+export type ChildDefinition = Pick<GeneratedWorkflow, "sourcePath" | "definitionIdentity" | "catalog">;
 
 export type GeneratedWorkflow = {
   readonly catalog: readonly NodeInfo[];

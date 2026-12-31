@@ -1,6 +1,7 @@
 // Seed the package after tsc. The normal parser, graph walk and emitter need
 // no running Orcell. Package steps live next to the emitted workflows, so
 // neither host resolution hooks nor machine-specific source URLs are needed.
+import { deserialize } from "node:v8";
 import { access, mkdir, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { readSource, parse, validateStructure, transform } from "../dist/compiler/steps/source.js";
@@ -18,7 +19,7 @@ async function load(sourcePath) {
     const source = await readSource({ sourcePath });
     const input = { path: source.path, document: parse(source) };
     validateStructure(input);
-    models.set(sourcePath, transform(input));
+    models.set(sourcePath, deserialize(transform(input).encoded));
   }
   return models.get(sourcePath);
 }
@@ -26,7 +27,7 @@ async function load(sourcePath) {
 async function emit(entry) {
   const root = await load(resolve("src", entry + ".xml"));
   const files = new Map();
-  for (const { file, workflow, links } of await walkDefinitions(root, load)) {
+  async function generate({ file, workflow, links }) {
     const child = workflow !== root;
     const sourcePath = local("src", workflow.sourcePath);
     const output = sourcePath.replace(/\.xml$/, child ? ".child.mjs" : ".gen.mjs");
@@ -50,10 +51,11 @@ async function emit(entry) {
     }
     files.set(file, output);
   }
+  await generate(await walkDefinitions(root, load, generate));
 }
 
 for (const entry of [
-  "compiler/load", "compiler/emit", "compiler/build", "compiler/validate",
+  "compiler/load", "compiler/generate", "compiler/emit", "compiler/build", "compiler/validate",
   "observability/replay",
   "cli/build", "cli/validate", "cli/exec", "cli/status",
 ]) {

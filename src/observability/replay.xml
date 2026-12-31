@@ -11,5 +11,10 @@
     <input name="runId">input.runId</input>
     <input name="sequence">nodes.snapshot.sequence</input>
   </step>
-  <output>nodes.snapshot.terminal ? nodes.snapshot : { ...nodes.snapshot, status: "unknown" }</output>
+  <output>
+    ({
+      ...(await import("node:v8")).deserialize(nodes.snapshot.data),
+      status: nodes.snapshot.terminalStatus ?? "unknown"
+    })
+  </output>
 </workflow>

@@ -1,3 +1,4 @@
+import { serialize } from "node:v8";
 import { createReadStream } from "node:fs";
 import { RunStateProjector } from "./projector.js";
 
@@ -38,7 +39,14 @@ export async function projectLog({ path, runId, limit }: {
     for (const raw of lines) applyLine(raw);
   }
   applyLine(remainder, true);
-  return projector.snapshot();
+  // Preserve aliases and undefined fields without traversing the full
+  // history again for every task, publication and selection check.
+  const snapshot = projector.snapshot();
+  return {
+    sequence: snapshot.sequence,
+    terminalStatus: snapshot.terminal && snapshot.status,
+    data: serialize(snapshot),
+  };
 }
 
 export function requireSelection({ runId, sequence }: { runId?: string; sequence: number }) {

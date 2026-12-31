@@ -3,8 +3,7 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { bindingLabel } from "../../kernel/data-contract.js";
 import type { WorkflowNode } from "../../language/model.js";
-import type { GeneratedWorkflow } from "./workflow-generator.js";
-import type { Program } from "./program.js";
+import type { ModuleSource } from "./program.js";
 
 export type WorkflowArtifact = {
   readonly sourcePath: string;
@@ -20,7 +19,9 @@ const MODULE_RESOLUTION_URL = new URL("../../module-resolution.js", import.meta.
 export async function writeArtifact({
   inputs, program: { entry, children, schemas }, outputDirectory,
 }: {
-  inputs: WorkflowNode["inputs"]; program: Program; outputDirectory: string;
+  inputs: WorkflowNode["inputs"];
+  program: { entry: ModuleSource; children: Map<string, ModuleSource>; schemas: Map<string, string> };
+  outputDirectory: string;
 }): Promise<WorkflowArtifact> {
   const parentDirectory = resolve(outputDirectory);
   await mkdir(parentDirectory, { recursive: true });
@@ -55,7 +56,7 @@ export async function writeArtifact({
 }
 
 function attachArtifactRegistration(
-  { sourcePath, entrySource }: GeneratedWorkflow,
+  { sourcePath, entrySource }: ModuleSource,
   inputNames?: string[],
 ): string {
   // Static links resolve before evaluation. Later dynamic imports use this XML parent.

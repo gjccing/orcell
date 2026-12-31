@@ -1,20 +1,18 @@
 <workflow>
   <input name="workflow"/>
   <input name="resources">false</input>
-  <step id="definitions" src="./steps/program.js" export="resolveDependencies">
-    <input name="root">input.workflow</input>
-  </step>
-  <step id="contracts" src="./steps/program.js" export="resolveSchemas">
-    <input name="definitions">nodes.definitions</input>
-  </step>
-  <step id="program" src="./steps/program.js" export="generate">
-    <input name="definitions">nodes.definitions</input>
-    <input name="contracts">nodes.contracts</input>
-  </step>
-  <step src="./steps/program.js" export="validateResources">
+  <description>Resolve children depth first. Each child also runs load.xml and generate.xml.</description>
+  <step id="graph" src="./steps/program.js" export="resolveDependencies">
+    <input name="root">input.workflow.encoded</input>
     <input name="resources">input.resources</input>
-    <input name="definitions">nodes.definitions</input>
-    <input name="program">nodes.program</input>
   </step>
-  <output>nodes.program</output>
+  <step id="root" src="./generate.xml">
+    <input name="definition">nodes.graph.definition</input>
+    <input name="children">nodes.graph.catalog</input>
+    <input name="cache">nodes.graph.cache</input>
+    <input name="resources">input.resources</input>
+  </step>
+  <output name="entry">nodes.root.module</output>
+  <output name="children">nodes.graph.children</output>
+  <output name="schemas">new Map([...nodes.graph.schemas, ...nodes.root.schemas])</output>
 </workflow>

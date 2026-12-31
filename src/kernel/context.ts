@@ -35,13 +35,25 @@ function snapshotNamespace(source: Map<string, unknown>, keys?: string[]): Recor
   const snapshot = Object.create(null) as Record<string, unknown>;
   // Stored values were already checked for shared memory on insertion.
   for (const key of keys ?? source.keys()) {
-    if (source.has(key)) snapshot[key] = structuredClone(source.get(key));
+    if (source.has(key)) snapshot[key] = copy(source.get(key));
   }
   return snapshot;
 }
 
+function copy(value: unknown): unknown {
+  if (value === null) return value;
+  switch (typeof value) {
+    case "object":
+    case "function":
+    case "symbol":
+      return structuredClone(value);
+    default:
+      return value;
+  }
+}
+
 export function cloneIsolated(value: unknown): unknown {
-  const cloned = structuredClone(value);
+  const cloned = copy(value);
 
   if (containsSharedMemory(cloned)) {
     throw new Error("Context data cannot contain shared memory");
@@ -62,6 +74,15 @@ function containsSharedMemory(
     return false;
   }
   seen.add(value);
+
+  // On the clone, ordinary objects and arrays contain only own enumerable
+  // data plus array length. Keep descriptor inspection for Error.cause etc.
+  if (Array.isArray(value) || Object.getPrototypeOf(value) === Object.prototype) {
+    for (const key of Object.keys(value)) {
+      if (containsSharedMemory((value as Record<string, unknown>)[key], seen)) return true;
+    }
+    return false;
+  }
 
   if (isSharedArrayBuffer(value) || isWebAssemblyMemory(value)) {
     return true;

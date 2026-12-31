@@ -1,5 +1,7 @@
+import { deserialize, serialize } from "node:v8";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
+import type { WorkflowNode } from "../../language/model.js";
 import { transformWorkflowNode } from "../../language/transform.js";
 import { validateWorkflowStructure, type StructureIssue } from "../../language/semantics.js";
 import { parseXml, type XmlDocument } from "../../language/xml.js";
@@ -22,16 +24,24 @@ export async function readSource({ sourcePath }: { sourcePath: string }) {
 }
 
 export function parse({ xml }: { xml: string }) {
-  return parseXml(xml);
+  // The immutable parse tree fans out to two consumers. Copy its bytes
+  // through the kernel instead of rewalking every XML node at each boundary.
+  return serialize(parseXml(xml));
 }
 
-type Source = { document: XmlDocument; path: string };
+type Source = { document: Uint8Array; path: string };
 
 export function validateStructure({ document, path }: Source) {
-  const result = validateWorkflowStructure(document);
+  const result = validateWorkflowStructure(deserialize(document));
   if (!result.ok) throw new WorkflowStructureError(path, result.issues);
 }
 
 export function transform({ document, path }: Source) {
-  return transformWorkflowNode(document.root, path);
+  return packModel(transformWorkflowNode((deserialize(document) as XmlDocument).root, path));
+}
+
+// Only declaration order and contract labels are needed outside the graph.
+export function packModel(workflow: WorkflowNode) {
+  const inputs = workflow.inputs.map(({ name, schema, location }) => ({ name, schema, location }));
+  return { inputs, encoded: serialize(workflow) };
 }

@@ -1,6 +1,6 @@
 # Orcell Architecture
 
-Phase 1 review draft. The compiler produces executable JavaScript, while a shared runtime owns scheduling, isolation and lifecycle. The generated program does not embed a full Workflow Definition tree or implement its own execution engine.
+The compiler produces executable JavaScript, while a shared runtime owns scheduling, isolation and lifecycle. The generated program does not embed a full Workflow Definition tree or implement its own execution engine.
 
 ## Terminology
 
@@ -25,6 +25,45 @@ Phase 1 review draft. The compiler produces executable JavaScript, while a share
 | Macro | Compile-time expansion from extended XML into supported core syntax and runtime operations. |
 
 These are semantic concepts, not a mandatory class or file for each term.
+
+## Internal workflows (Phase 14.5)
+
+The package builds in two stages. TypeScript produces the language, kernel,
+steps and adapters. Then `scripts/bootstrap.mjs` uses the same source steps,
+dependency walk and JavaScript generator to emit the package's own XML as
+relative ESM entries in `dist`. The seed only needs local JS and XML. It runs
+at package build time, never on install or at command startup. Each logical
+source has at most one root and one child module. Their calling conventions
+differ. Node caches the code by URL. No user state is cached with it.
+
+The CLI and library load package entries through `kernel/bootstrap.ts`. The
+generated entries use the normal kernel without a trace. Only execution of
+a user artifact owns a user monitor. Internal failures propagate directly.
+
+| Source | Ownership |
+| --- | --- |
+| language/ | Syntax, metadata, static checks, model and expression grammar. |
+| kernel/ | Cloning, binding, evaluation, execution, scheduling, resources, cancellation, loader hooks and event production. No XML dependency. |
+| compiler/load.xml | Read, parse, check structure, then transform. Shared by source commands and recursive loads. |
+| compiler/build.xml, emit.xml | Load a model or accept an already loaded model, compile, then publish one artifact. The writer owns partial-directory rollback. |
+| compiler/validate.xml, compile.xml, generate.xml | Resolve the graph and generate each definition including schema bindings and optional resource checks. Only the emit path writes files. |
+| cli/{validate,build,exec,status}.xml | Route command data, choose outputs and compose compiler and replay workflows. Exec checks arguments before emission. |
+| observability/replay.xml | Project one stream, check selection and choose the terminal or incomplete status. The stream and incremental projector stay in one step to bound history. |
+| index.ts, runtime.ts, events.ts, generated-runtime.ts, workflow-run.ts, cli.ts, module-resolution.ts | Package and generated-program interfaces, live run ownership, process streams/signals, host delegation and XML-relative resolution. |
+
+The graph walker owns canonical cycle detection and logical reuse. It calls
+load and generate for each new child in depth-first order. Completed modules,
+catalogs and canonical schema digests are local to one compilation. Internal
+parse trees, model graphs and replay snapshots can travel as V8 bytes to
+avoid repeated deep walks while preserving aliases, Maps and undefined
+values. Only data created in the same process is decoded. These bytes never
+enter a published artifact, a log or a public interface.
+
+Live RunHandles, direct ESM entry functions, streams, subscriptions and
+AbortSignals stay with their native owners. Input capture must happen before
+the public start call returns. Direct entries already have a callable during
+ESM evaluation and must avoid reimporting themselves. Event sequences,
+backpressure and resource cleanup remain kernel operations.
 
 ## Compilation and execution boundaries
 
