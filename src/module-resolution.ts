@@ -4,6 +4,16 @@ const generatedModuleSources = new Map<string, string>();
 const PUBLIC_RUNTIME_URL = new URL("./runtime.js", import.meta.url).href;
 let hooksRegistered = false;
 
+// Only the standalone exec process owns resolution for the whole run.
+// A library host must leave unrelated importers alone.
+export function pinCliRuntime() {
+  return registerHooks({
+    resolve(specifier, context, nextResolve) {
+      return nextResolve(specifier === "orcell/runtime" ? PUBLIC_RUNTIME_URL : specifier, context);
+    },
+  });
+}
+
 export function registerGeneratedModules(
   sourceUrl: string,
   moduleUrls: readonly string[],

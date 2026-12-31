@@ -1,5 +1,6 @@
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { pinCliRuntime } from "./module-resolution.js";
 import { replayRunEvents } from "./events.js";
 import {
   buildWorkflow,
@@ -56,6 +57,7 @@ async function exec(path: string, args: string[]): Promise<void> {
   const workflow = await loadWorkflow(path);
   const input = parseInputs(values.input?.[0], positionals, workflow.inputs.map(i => i.name));
   const artifact = await buildWorkflowArtifact(workflow, ".workflow");
+  const resolution = pinCliRuntime();
   const handle = startWorkflow(artifact.entryPath, input, {
     captureConsole: true,
     includeValues: values["include-values"],
@@ -67,6 +69,7 @@ async function exec(path: string, args: string[]): Promise<void> {
     console.error(`Log: ${handle.logPath}`);
     print(await handle.result);
   } finally {
+    resolution.deregister();
     process.off("SIGINT", cancel);
     process.off("SIGTERM", cancel);
   }

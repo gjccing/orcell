@@ -132,7 +132,7 @@ The output phase is independent of where the output elements appear in the XML.
 
 Each step is an ordinary JavaScript function receiving one named input object and returning a value or a promise. The runtime awaits its result. A step does not create a container or a new container context.
 
-A step requires a non-blank `src` referencing an external module with a default-exported function. Its logical children may contain `input` elements, XML comments and formatting whitespace only. Direct text other than whitespace and direct CDATA are invalid, including inside enabled `comment` wrappers. Disabled comments retain their full XML content without validation or execution. `src` resolves relative to the original XML file; imports inside the step module follow native Node.js resolution from that module. External modules are loaded at execution, not validated or copied during build. Module state and caching follow native ESM semantics.
+A step requires a non-blank `src` referencing an external module with a default-exported function. Its logical children may contain `input` elements, XML comments and formatting whitespace only. Direct text other than whitespace and direct CDATA are invalid, including inside enabled `comment` wrappers. Disabled comments retain their full XML content without validation or execution. `src` resolves relative to the original XML file; imports inside the step module follow native Node.js resolution from that module except for the shared `orcell/runtime` binding in CLI `exec`. External modules are loaded at execution, not validated or copied during build. Module state and caching follow native ESM semantics.
 
 ```xml
 <step id="calculate" src="./double.mjs">
