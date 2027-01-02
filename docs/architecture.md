@@ -288,3 +288,17 @@ lockfile changes. Use `--base <ref>` to compare against another approved
 baseline. Existing regression tests own lifecycle, isolation, cancellation
 and event semantics. The static check does not follow computed imports or
 interpret generated JavaScript strings.
+
+### Phase 15.2 capability audit at 7172a72
+
+| Capability | Baseline evidence and consequence |
+| --- | --- |
+| Failure propagation and isolation | Catching an explicit task's rejection observes the original error, but the registry has already closed owner admission. A fresh attempt in that owner needs an opt-in failure policy at task creation. |
+| Terminal outcome and cancellation | Both a module failure and a cancelled task can reject with the very same CancellationError object. Only the kernel's existing TaskOutcome discriminant distinguishes them. cancel already requests cooperative termination and waits for settlement. |
+| Resource ownership and cleanup | A module's retain belongs to its container. With an idle schedule and one retained cleanup the container stays running until explicit release. Registering cleanup for automatic normal disposal needs an independent liveness choice. |
+| Container finalization | Scope creates fresh context, drains tasks and awaits disposal on every exit. Scope invocation can bound each attempt once its failure can be isolated at the caller. |
+| Invocation and results | unschedule, invoke, wait, cancel and releaseTask already support conditional, concurrent and repeated calls, explicit result collection and deletion. Host promises select a race winner. |
+
+The first three observations are executable in `tests/kernel-capabilities.test.mjs`.
+The scheduler, failure-propagation and runtime-control suites cover the existing
+drain, cancellation, ownership and publication rules.
