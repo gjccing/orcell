@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -139,7 +139,7 @@ test("reports inserted source locations and rejects cycles through inserted refe
     ['<output schema="./absent.json">1</output>', /root.xml:3:\d+ schema \.\/absent.json/],
     ['<step src="./absent.mjs"/>', /root.xml:3:\d+.*absent.mjs/],
     ['<output>1 +</output>', /Invalid expression at .*root.xml:3:\d+/],
-    ['<unknown/>', /root.xml\):3:\d+: Unknown element unknown/],
+    ['<unknown/>', /root.xml:3:\d+: Unknown element unknown/],
     ['<step src="./inner.xml"/>', /Circular workflow reference: .*root.xml -> .*template.xml -> .*inner.xml -> .*root.xml/],
   ]) {
     await writeFile(source, `<workflow>
@@ -163,4 +163,16 @@ test("permits finite nesting of the same template through authored slot content"
     "template.xml": "<workflow><slot/></workflow>",
   });
   assert.equal(await run(), 27);
+});
+
+test("detects recursive slot variants when the same template is reached through growing symlink paths", async t => {
+  const { dir, source } = await project(t, {
+    "root.xml": '<workflow><step src="./templates/template.xml"/></workflow>',
+    "templates/template.xml": `<workflow>
+      <step src="./again/template.xml"><output>17</output></step>
+      <slot/>
+    </workflow>`,
+  });
+  await symlink(".", join(dir, "templates/again"));
+  await assert.rejects(validateWorkflow(source), /Circular workflow reference: .*root.xml -> .*template.xml -> .*template.xml/);
 });

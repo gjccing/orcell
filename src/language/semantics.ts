@@ -73,6 +73,14 @@ export function validateWorkflowStructure(
   return { ok: issues.length === 0, issues };
 }
 
+// The compiler calls this before transforms can remove markup or metadata.
+export function validateExpansionSource(document: XmlDocument): StructureIssue[] {
+  const issues: StructureIssue[] = [];
+  validateDocumentMarkup(document, issues);
+  validateMetadataTree(document.root, issues);
+  return issues;
+}
+
 function validateWorkflow(element: XmlElement, issues: StructureIssue[]): void {
   for (const attribute of element.attributes) {
     issues.push({

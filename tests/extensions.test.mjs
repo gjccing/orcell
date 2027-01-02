@@ -192,3 +192,92 @@ test("rejects collision with built-in, duplicate and pending modifier registrati
   ] };`);
   await assert.rejects(validate(), /attribute step.a conflicts with pending attribute "b"/);
 });
+
+test("traces and rejects JS cycles, including cycles crossing an XML alias", async t => {
+  const { validate, write } = await project(t, {
+    "main.xml": '<workflow/>',
+    "extension.mjs": `
+      export default {
+        tags: {
+          a: node => ({ ...node, name: "b" }),
+          b: node => ({ ...node, name: "a" }),
+          cyclic: node => {
+            const output = { ...node, name: "scope", children: [] };
+            output.children.push(output);
+            return output;
+          },
+          duplicate: node => ({ ...node, name: "scope", attributes: [
+            { name: "id", value: "one" }, { name: "id", value: "two" },
+          ] }),
+          async asyncTag() { throw Error("async failure"); },
+          miss: node => ({ ...node, name: "unknown" }),
+          extra: node => ({ ...node, name: "scope", attributes: [{ name: "unknown", value: "" }] }),
+          newImport: node => ({ ...node, name: "import", attributes: [{ name: "src", value: "missing" }] }),
+        },
+        attributes: [
+          { tag: "step", name: "loop", transform: (node, { attribute }) => ({
+            node: { ...node, name: "alias", attributes: [attribute] }, remove: ["src"],
+          }) },
+          { tag: "step", name: "drop", transform: () => ({ type: "element",
+            name: "scope", attributes: [], children: [] }) },
+        ],
+      };
+    `,
+  });
+  for (const [usage, expected] of [
+    ["<a/>", /Recursive extension expansion: tag a -> tag b -> tag a/],
+    ['<alias loop=""/>', /Recursive extension expansion: attribute step.loop -> attribute step.loop/],
+    ["<cyclic/>", /tag cyclic transformer returned a cyclic XML tree/],
+    ["<duplicate/>", /tag duplicate transformer returned duplicate attribute "id"/],
+    ["<asyncTag/>", /tag asyncTag transformer must return synchronously/],
+    ["<miss/>", /Unknown element unknown/],
+    ["<extra/>", /scope does not accept attribute unknown/],
+    ["<newImport/>", /import is only allowed at the workflow root/],
+    ['<step src="./unit.mjs" drop="" unknown=""/>', /step does not accept attribute unknown/],
+  ]) {
+    await write("main.xml", `<workflow>
+      <import src="./extension.mjs"/><import src="./unused.xml" as="alias"/>
+      ${usage}
+    </workflow>`);
+    await assert.rejects(validate(), error => {
+      if (!error.issues) return expected.test(error.message) && /main.xml:3:\d+/.test(error.message);
+      return error.issues.some(issue => expected.test(issue.message) && issue.location.line === 3);
+    });
+  }
+});
+
+test("rejects forbidden original markup before imports and keeps disabled content inert", async t => {
+  const { validate, write } = await project(t, {
+    "main.xml": "<workflow/>",
+    "extension.mjs": 'throw Error("extension loaded before validation");',
+  });
+  for (const [content, code] of [
+    ['<import src="./extension.mjs"/><?unwanted test?>', "unsupported-processing-instruction"],
+    ['<comment disabled="false"><import src="./extension.mjs"/></comment>', "missing-comment-text"],
+  ]) {
+    await write("main.xml", `<workflow>${content}</workflow>`);
+    await assert.rejects(validate(), error => error.issues?.some(issue => issue.code === code));
+  }
+  await write("main.xml", `<workflow>
+    <comment text="disabled" disabled="true">
+      <?unwanted test?><import src="./extension.mjs"/>
+      <unknown><import src="invalid"/></unknown>
+    </comment>
+  </workflow>`);
+  await validate();
+});
+
+test("validate and build expand a trusted compiler module without loading workflow business steps", async t => {
+  const { build, source } = await project(t, {
+    "main.xml": `<workflow>
+      <import src="./extension.mjs"/>
+      <delegated/>
+    </workflow>`,
+    "extension.mjs": `export default { tags: {
+      delegated: node => ({ ...node, name: "step", attributes: [{ name: "src", value: "./business.mjs" }] }),
+    } };`,
+    "business.mjs": 'throw Error("business module evaluated");',
+  });
+  await validateWorkflow(source, { resources: true });
+  await build();
+});

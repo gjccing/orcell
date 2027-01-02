@@ -1,5 +1,5 @@
 import { runWithoutRuntimeContext } from "../../kernel/runtime-binding.js";
-import { expandCommentChildren, isDisabledComment } from "../../language/metadata.js";
+import { isDisabledComment } from "../../language/metadata.js";
 import { isWorkflowReference } from "../../language/model.js";
 import { ALLOWED_ATTRIBUTES, CORE_ELEMENTS, METADATA_ELEMENTS, getAttribute, isBlank } from "../../language/syntax.js";
 import type { AttributeTransformer, ExtensionChild, ExtensionModule, ExtensionNode, ExtensionSource, TagTransformer } from "../extension-api.js";
@@ -17,16 +17,25 @@ function fail(path: string, node: { location?: SourceLocation }, message: string
 type Tag = { kind: "alias"; src: string; imported: XmlElement }
   | { kind: "js"; transform: TagTransformer; imported: XmlElement };
 
-type Attributes = Map<string, Map<string, AttributeTransformer>>;
+type RegisteredAttribute = { transform: AttributeTransformer; imported: XmlElement };
+type Attributes = Map<string, Map<string, RegisteredAttribute>>;
 type AttributeImport = { imported: XmlElement; entries: readonly unknown[] };
 
-export async function expandExtensions(root: XmlElement, path: string): Promise<XmlElement> {
-  if (root.name !== "workflow") return root;
-  const imports = expandCommentChildren(root.children).filter(
-    (child): child is XmlElement => child.type === "element" && child.name === "import",
-  );
-  if (!imports.length) return root;
+export function collectImports(root: XmlElement): XmlElement[] {
+  const imports: XmlElement[] = [];
+  if (root.name === "workflow") scan(root.children);
+  return imports;
 
+  function scan(children: XmlChild[]) {
+    for (const child of children) {
+      if (child.type !== "element") continue;
+      if (child.name === "import") imports.push(child);
+      else if (child.name === "comment" && !isDisabledComment(child)) scan(child.children);
+    }
+  }
+}
+
+export async function expandExtensions(root: XmlElement, path: string, imports: XmlElement[]): Promise<XmlElement> {
   const tags = new Map<string, Tag>();
   const attributeImports: AttributeImport[] = [];
   for (const node of imports) {
@@ -85,7 +94,7 @@ function registerAttributes(path: string, modules: AttributeImport[], tags: Map<
       let attributes = targets.get(tag);
       if (!attributes) targets.set(tag, attributes = new Map());
       if (attributes.has(name)) fail(path, imported, `Conflicting attribute "${name}" for tag "${tag}"`);
-      attributes.set(name, transform as AttributeTransformer);
+      attributes.set(name, { transform: transform as AttributeTransformer, imported });
     }
   }
   return targets;
@@ -123,42 +132,60 @@ function expand(
   const trails = new WeakMap<XmlElement, readonly string[]>();
 
   function visit(node: XmlChild): XmlChild[] {
-    if (node.type !== "element" || isDisabledComment(node)) return [node];
+    if (node.type !== "element" || node.name === "description" || isDisabledComment(node)) return [node];
     if (imports.has(node)) return [];
     if (node.name === "import") fail(path, node, "import is only allowed at the workflow root");
     const modifiers = attributes.get(node.name);
     const attribute = modifiers && node.attributes.filter(a => modifiers.has(a.name)).sort(compareAttributes)[0];
     if (attribute) {
-      const transform = modifiers!.get(attribute.name)!;
+      if (CORE_ELEMENTS.has(node.name)) {
+        for (const other of node.attributes) {
+          if (!ALLOWED_ATTRIBUTES[node.name].has(other.name) && !modifiers!.has(other.name)) {
+            fail(path, other, `${node.name} does not accept attribute ${other.name}`);
+          }
+        }
+      }
+      const { imported, transform } = modifiers!.get(attribute.name)!;
       const key = `attribute ${node.name}.${attribute.name}`;
-      return apply(node, key, (input, source) => transform(input, {
+      return apply(node, key, imported, (input, source) => transform(input, Object.freeze({
         ...source, attribute: frozenAttribute(attribute),
-      }), attribute);
+      })), attribute);
     }
 
     const tag = tags.get(node.name);
-    if (tag?.kind === "js") return apply(node, `tag ${node.name}`, tag.transform);
+    if (tag?.kind === "js") return apply(node, `tag ${node.name}`, tag.imported, tag.transform);
     if (tag?.kind === "alias") {
       if (getAttribute(node, "src") !== undefined) fail(path, node, `${node.name} does not accept attribute src`);
-      return visit({
+      const step = {
         ...node, name: "step",
         attributes: [...node.attributes, { name: "src", value: tag.src, location: node.location }],
-      });
+      };
+      inheritTrail(node, step);
+      return visit(step);
     }
+    // Core validation will diagnose unknown elements and their content.
+    if (!reserved.has(node.name)) return [node];
     const children = node.children.flatMap(visit);
     return [{ ...node, children }];
   }
 
+  function inheritTrail(from: XmlElement, to: XmlElement) {
+    const trail = trails.get(from);
+    if (trail) trails.set(to, trail);
+  }
+
   function apply(
-    node: XmlElement, key: string, transform: (input: ExtensionNode, source: ExtensionSource) => unknown,
+    node: XmlElement, key: string, imported: XmlElement,
+    transform: (input: ExtensionNode, source: ExtensionSource) => unknown,
     attribute?: XmlAttribute,
   ): XmlChild[] {
     const trail = trails.get(node) ?? [];
     if (trail.includes(key)) fail(path, node, `Recursive extension expansion: ${[...trail, key].join(" -> ")}`);
     const next = [...trail, key];
     const originals = new WeakMap<object, XmlChild>();
+    const positions = new WeakMap<object, SourceLocation>();
     const prepared = attribute ? { ...node, attributes: node.attributes.filter(a => a !== attribute) } : node;
-    const input = snapshot(prepared, originals) as ExtensionNode;
+    const input = snapshot(prepared, originals, positions) as ExtensionNode;
     originals.delete(input); // A returned root is a new expansion of this node.
     const source = Object.freeze({ sourcePath: path, location: input.location });
     let result: unknown;
@@ -166,7 +193,12 @@ function expand(
       result = runWithoutRuntimeContext(() => transform(input, source));
     } catch (cause) {
       const message = cause instanceof Error ? cause.message : String(cause);
-      return fail(path, node, `${key} transformer failed: ${message}`, cause);
+      const at = imported.location ? `:${imported.location.line}:${imported.location.column}` : "";
+      return fail(path, node, `${key} transformer failed: ${message} (imported at ${path}${at})`, cause);
+    }
+    if (result instanceof Promise) {
+      void result.catch(() => {});
+      fail(path, node, `${key} transformer must return synchronously`);
     }
     let remove: unknown;
     if (attribute && isRecord(result) && "node" in result) {
@@ -201,8 +233,7 @@ function expand(
       const inherited = new Map(prepared.attributes.filter(a => !dropped.has(a.name)).map(a => [a.name, a]));
       for (const a of expanded.attributes) inherited.set(a.name, a);
       const replacement = { ...expanded, attributes: [...inherited.values()] };
-      const inheritedTrail = trails.get(expanded);
-      if (inheritedTrail) trails.set(replacement, inheritedTrail);
+      inheritTrail(expanded, replacement);
       return replacement;
     }
 
@@ -215,7 +246,7 @@ function expand(
       }
       const original = originals.get(output);
       if (original) return original;
-      const location = node.location;
+      const location = originalPosition(output.location);
       if (output.type === "text" || output.type === "cdata" || output.type === "comment") {
         if (typeof output.value === "string") return { type: output.type, value: output.value, location };
       }
@@ -225,10 +256,14 @@ function expand(
       }
       if (active.has(output)) fail(path, node, `${key} transformer returned a cyclic XML tree`);
       active.add(output);
+      const seen = new Set<string>();
       const attributes = output.attributes.map(attribute => {
         if (!isRecord(attribute) || typeof attribute.name !== "string" || typeof attribute.value !== "string") {
           return fail(path, node, `${key} transformer returned an invalid XML attribute`);
         }
+        const location = originalPosition(attribute.location);
+        if (seen.has(attribute.name)) fail(path, { location }, `${key} transformer returned duplicate attribute "${attribute.name}"`);
+        seen.add(attribute.name);
         return { name: attribute.name, value: attribute.value, location };
       });
       const expanded: XmlElement = {
@@ -237,6 +272,10 @@ function expand(
       trails.set(expanded, next);
       active.delete(output);
       return expanded;
+    }
+
+    function originalPosition(location: unknown): SourceLocation | undefined {
+      return (location && typeof location === "object" ? positions.get(location) : undefined) ?? node.location;
     }
   }
 
@@ -247,19 +286,26 @@ function expand(
   return expanded[0];
 }
 
-function frozenAttribute(attribute: XmlAttribute) {
-  return Object.freeze({
-    ...attribute, location: attribute.location && Object.freeze({ ...attribute.location }),
-  });
+function frozenPosition(location?: SourceLocation, positions?: WeakMap<object, SourceLocation>) {
+  if (!location) return undefined;
+  const copy = Object.freeze({ ...location });
+  positions?.set(copy, location);
+  return copy;
 }
 
-function snapshot(node: XmlChild, originals: WeakMap<object, XmlChild>): ExtensionChild {
-  const location = node.location && Object.freeze({ ...node.location });
+function frozenAttribute(attribute: XmlAttribute, positions?: WeakMap<object, SourceLocation>) {
+  return Object.freeze({ ...attribute, location: frozenPosition(attribute.location, positions) });
+}
+
+function snapshot(
+  node: XmlChild, originals: WeakMap<object, XmlChild>, positions: WeakMap<object, SourceLocation>,
+): ExtensionChild {
+  const location = frozenPosition(node.location, positions);
   const copy: ExtensionChild = node.type === "element"
     ? {
       type: "element", name: node.name, location,
-      attributes: Object.freeze([...node.attributes].sort(compareAttributes).map(frozenAttribute)),
-      children: Object.freeze(node.children.map(child => snapshot(child, originals))),
+      attributes: Object.freeze([...node.attributes].sort(compareAttributes).map(a => frozenAttribute(a, positions))),
+      children: Object.freeze(node.children.map(child => snapshot(child, originals, positions))),
     }
     : { ...node, location };
   Object.freeze(copy);

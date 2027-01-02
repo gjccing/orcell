@@ -3,8 +3,8 @@ import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import type { StepNode, WorkflowNode } from "../../language/model.js";
 import { transformWorkflowNode } from "../../language/transform.js";
-import { validateWorkflowStructure, type StructureIssue } from "../../language/semantics.js";
-import { expandExtensions } from "./extensions.js";
+import { validateExpansionSource, validateWorkflowStructure, type StructureIssue } from "../../language/semantics.js";
+import { collectImports, expandExtensions } from "./extensions.js";
 import { composeSlots, type SlotFills } from "./slots.js";
 import { parseXml, type XmlElement } from "../../language/xml.js";
 
@@ -36,7 +36,13 @@ export async function readModel(sourcePath: string, fills?: SlotFills): Promise<
 async function compileDocument(path: string, xml: string, fills?: SlotFills): Promise<LoadedDefinition> {
   const document = parseXml(xml);
   const pending = new Map<XmlElement, SlotFills>();
-  const expanded = await expandExtensions(document.root, path);
+  const imports = collectImports(document.root);
+  let expanded = document.root;
+  if (imports.length) {
+    const issues = validateExpansionSource(document);
+    if (issues.length) throw new WorkflowStructureError(path, issues);
+    expanded = await expandExtensions(document.root, path, imports);
+  }
   const root = composeSlots(expanded, path, fills, pending);
   const result = validateWorkflowStructure({
     ...document, root, children: document.children.map(node => node === document.root ? root : node),

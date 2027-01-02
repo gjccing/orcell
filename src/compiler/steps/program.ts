@@ -39,7 +39,7 @@ function at(location?: SourceLocation) {
 
 function diagnostic(error: unknown) {
   if (error instanceof WorkflowStructureError) {
-    return error.issues.map(i => `${i.location?.sourcePath ? ` (${i.location.sourcePath})` : ""}${at(i.location)}: ${i.message}`).join("\n");
+    return error.issues.map(i => `${i.location?.sourcePath ? `: ${i.location.sourcePath}` : ""}${at(i.location)}: ${i.message}`).join("\n");
   }
   const location = error instanceof XmlParseError ? at(error.location) : "";
   return `${location}: ${error instanceof Error ? error.message : String(error)}`;
@@ -75,6 +75,7 @@ export async function walkDefinitions(
   type Dependency = { canonical: string; key: string; file: string; children: Dependency[] };
   const completed = new Map<string, Dependency>();
   const active = new Map<string, string>();
+  const origins = new Map<string, string>();
 
   // A previously compiled subtree can contain a symlink to a new caller.
   function checkCached(node: Dependency, visited: Set<Dependency>, path: string[]) {
@@ -95,6 +96,7 @@ export async function walkDefinitions(
       if (definition === root && !active.size) {
         const canonical = await realpath(workflow.sourcePath);
         active.set(canonical, canonical);
+        origins.set(workflow.sourcePath, canonical);
       }
       const sourcePath = step.location?.sourcePath ?? workflow.sourcePath;
       let target = step.source.src;
@@ -102,10 +104,14 @@ export async function walkDefinitions(
         target = /^file:/i.test(target) ? resolve(fileURLToPath(new URL(target)))
           : resolve(dirname(sourcePath), target);
         const canonical = await realpath(target);
+        origins.set(target, canonical);
         const fills = calls?.get(step);
-        const variant = fills && JSON.stringify([...fills].sort(([a], [b]) => a < b ? -1 : Number(a > b)));
-        const key = variant ? JSON.stringify([target, variant]) : target;
-        const activeKey = variant ? JSON.stringify([canonical, variant]) : canonical;
+        const slots = fills && [...fills].sort(([a], [b]) => a < b ? -1 : Number(a > b));
+        const key = slots ? JSON.stringify([target, slots]) : target;
+        // Resolve resources from logical paths, but do not let a recursive
+        // symlink path produce an endless series of distinct active variants.
+        const activeKey = slots ? JSON.stringify([canonical, slots], (name, value) =>
+          name === "sourcePath" ? origins.get(value) ?? value : value) : canonical;
         if (active.has(activeKey)) {
           throw new Error(`Circular workflow reference: ${[...active.values(), canonical].join(" -> ")}`);
         }
