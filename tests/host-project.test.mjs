@@ -30,6 +30,9 @@ async function install(t) {
   }));
   await writeFile(join(functions, "math.js"), "export const double = ({ n }) => n * 2;");
   await writeFile(join(functions, "extension.js"), `
+    import { log } from "node:console";
+    import { getSignal } from "orcell/runtime";
+    log("fixture compiler extension");
     const attr = (name, value) => ({ name, value });
     const valueOf = (node, name) => node.attributes.find(a => a.name === name)?.value;
     const text = value => ({ type: "text", value });
@@ -47,15 +50,23 @@ async function install(t) {
           children: [input("value", "input.n + " + valueOf(node, "base"))],
         }),
       },
-      attributes: [
-        { tag: "amount", name: "multiply", transform: adjust((a, b) => a * b) },
-        { tag: "amount", name: "increment", transform: adjust((a, b) => a + b) },
-        { tag: "step", name: "offset", transform: (node, { attribute }) => ({ ...node,
-          children: node.children.map(child => child.type === "element" && valueOf(child, "name") === "value"
-            ? input("value", child.children[0].value + " + " + attribute.value) : child),
-        }) },
-      ],
+      get attributes() {
+        try { getSignal(); }
+        catch (error) {
+          if (error.message !== "Runtime context is not available") throw error;
+          return attributes;
+        }
+        throw Error("extension inherited a runtime context");
+      },
     };
+    const attributes = [
+      { tag: "amount", name: "multiply", transform: adjust((a, b) => a * b) },
+      { tag: "amount", name: "increment", transform: adjust((a, b) => a + b) },
+      { tag: "step", name: "offset", transform: (node, { attribute }) => ({ ...node,
+        children: node.children.map(child => child.type === "element" && valueOf(child, "name") === "value"
+          ? input("value", child.children[0].value + " + " + attribute.value) : child),
+      }) },
+    ];
   `);
   // Use real tarballs from the frozen install so the test needs no registry.
   const installed = execFileSync("pnpm", ["list", "--prod", "--depth", "Infinity", "--parseable"],
@@ -255,8 +266,12 @@ async function extensionAcceptance(cwd) {
     assert.equal(run.status, status, run.error?.message ?? run.stderr);
     return run;
   };
-  node(0, local, "validate", "extension.xml", "--resources");
-  const entry = node(0, local, "build", "extension.xml").stdout.trim();
+  const checked = node(0, local, "validate", "extension.xml", "--resources");
+  assert.match(checked.stderr, /^fixture compiler extension$/m);
+  assert.match(checked.stdout, /^Valid workflow: .*extension\.xml\n$/);
+  const built = node(0, local, "build", "extension.xml");
+  assert.match(built.stderr, /^fixture compiler extension$/m);
+  const entry = built.stdout.trim();
   await assert.rejects(readFile(join(cwd, "extension-business-loaded")), { code: "ENOENT" });
 
   const modes = [["ok", 0, "completed"], ["cancel", 130, "cancelled"]];
@@ -271,6 +286,8 @@ async function extensionAcceptance(cwd) {
     const input = JSON.stringify({ mode, n: 4 });
     const direct = node(status, entry, "--input", input);
     const library = node(status, "extension-library.mjs", entry, input);
+    assert.match(cli.get(mode).stderr, /^fixture compiler extension$/m);
+    assert.doesNotMatch(direct.stderr + library.stderr, /fixture compiler extension/);
     let expected;
     for (const { stdout, stderr } of [cli.get(mode), direct, library]) {
       assert.equal(stdout, status ? "" : "[10,13,true]\n");

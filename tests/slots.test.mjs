@@ -16,7 +16,7 @@ async function project(t, files) {
   }
   const source = join(dir, "root.xml");
   const build = () => buildWorkflow(source, join(dir, "out"));
-  return { dir, source, build, run: async () => runWorkflow((await build()).entryPath, {}, { logPath: false }) };
+  return { dir, source, build, run: async () => runWorkflow((await build()).entryPath) };
 }
 
 test("composes default and named slots in template order with optional empty slots", async t => {

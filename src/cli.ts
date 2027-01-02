@@ -1,3 +1,5 @@
+import { Console } from "node:console";
+import { syncBuiltinESMExports } from "node:module";
 import type { Blob } from "node:buffer";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -79,6 +81,9 @@ async function main([command, file, ...args]: string[]) {
 
 export async function runCli(entry?: DirectEntry): Promise<void> {
   const args = process.argv.slice(2);
+  // Keep standard console diagnostics from both extensions and steps off stdout.
+  Object.assign(console, new Console(process.stderr));
+  syncBuiltinESMExports();
   try {
     if (entry) await exec(fileURLToPath(entry.url), args, entry);
     else await main(args);

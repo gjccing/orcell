@@ -22,7 +22,7 @@ The compiler produces executable JavaScript, while a shared runtime owns schedul
 | Disposal | The release or cleanup of owned resources. |
 | Runtime API | Controlled operations accessible by explicitly imported JavaScript modules. |
 | Primitive | A basic runtime operation on which higher-level behavior may be composed. |
-| Macro | Compile-time expansion from extended XML into supported core syntax and runtime operations. |
+| Extension | A compiler directive or transformer that lowers extended XML to Core. |
 
 These are semantic concepts, not a mandatory class or file for each term.
 
@@ -44,7 +44,7 @@ a user artifact owns a user monitor. Internal failures propagate directly.
 | --- | --- |
 | language/ | Syntax, metadata, static checks, model and expression grammar. |
 | kernel/ | Cloning, binding, evaluation, execution, scheduling, resources, cancellation, loader hooks and event production. No XML dependency. |
-| compiler/load.xml | Read, parse, check structure, then transform. Source commands use this workflow and recursive loads share the native language functions. |
+| compiler/load.xml | Read and parse source, expand extensions and slots, validate Core structure, then transform. Source commands and recursive loads share this frontend. |
 | compiler/build.xml, emit.xml | Load a model or accept an already loaded model, compile, then publish one artifact. The writer owns partial-directory rollback. |
 | compiler/validate.xml, compile.xml, generate.xml | Resolve the graph and generate each definition including schema bindings and optional resource checks. Only the emit path writes files. |
 | cli/{validate,build,exec,status}.xml | Route command data, choose outputs and compose compiler and replay workflows. Exec checks arguments before emission. |
@@ -55,8 +55,8 @@ The dependency step loads, prepares, generates and optionally verifies each
 new child in depth-first order. It resolves the root schema bindings with
 the same invocation-local canonical cache before handing root code generation
 and resource checks to the workflow. The cache does not cross a step boundary.
-Internal parse trees and model graphs can travel as V8 bytes to avoid repeated
-deep walks. Replay projects events it has decoded and owns in one streaming
+The Core model and compiler call-site data travel as V8 bytes to avoid repeated
+deep walks and preserve references between call sites and their data. Replay projects events it has decoded and owns in one streaming
 step. It carries the resulting snapshot as an immutable Blob and decodes it
 once at the CLI or library boundary to preserve aliases and undefined values.
 The public live projector still copies ingested events and returned snapshots.
@@ -71,16 +71,38 @@ backpressure and resource cleanup remain kernel operations.
 ## Compilation and execution boundaries
 
 ```text
-Core XML
-  -> parse and validate
-  -> compile-time model
+Workflow XML
+  -> parse, expand extensions and compose slots
+  -> validate and construct the Core model
   -> generate executable JavaScript referencing external step modules
   -> shared runtime: Context / Executor / Scheduler / Lifecycle
 ```
 
-An AST or intermediate model may exist during compilation. It need not survive as a full tree at runtime. Runtime registries store only the executable children, callable functions, scheduling state, tasks, and data needed by that execution. Future macro expansion precedes core validation and code generation; it is not part of the MVP implementation.
+An AST or intermediate model may exist during compilation. It need not survive as a full tree at runtime. Runtime registries store only the executable children, callable functions, scheduling state, tasks, and data needed by that execution. Expansion is a Compiler responsibility. The Kernel sees the ordinary generated program and its existing runtime calls.
 
 `description` and `comment` are metadata. Validation and transformation expand `comment` wrappers with one shared rule, then apply the existing structural checks to the logical tree. A `comment` with `disabled="true"` keeps the full XML structure of its inner content in metadata, including attributes, nested elements, text, CDATA, XML comments, processing instructions and source locations, and omits that content from expansion, so it never enters the executable model, generated code, registries or runtime. Processing instructions inside Disabled Content skip syntax validation; processing instructions elsewhere and document-level `DOCTYPE` stay rejected. The compile-time model keeps metadata on a sidecar attached to the owning workflow, scope, step, input or output. Metadata is omitted when a node has none. Metadata does not enter the executable child list, child index paths, external module references, registries, tasks, scheduling, lifecycle or runtime events.
+
+### Extension foundation
+
+The source frontend resolves root imports into a document-local registry.
+The shared expansion engine applies attribute and tag transformers to
+individual immutable XML subtrees. XML aliases emit ordinary XML workflow
+calls. The Compiler expands caller syntax before carrying its fills to a
+template. It keeps those fills in a side table keyed by Core call site, separate
+from the executable model. Each template instance inserts its supplied XML
+and then passes the result through the same language validator and transform.
+
+Dependencies retain a logical path for resolution and a canonical path for
+cycle detection. Compilation reuse also keys on the filling content and its
+origins. Distinct fills can produce different child definitions for one
+template path. The ordinary child workflow calling convention still owns
+argument transfer, Context isolation, resource lifetime and tracing.
+
+Registrations, module descriptors and transformations run outside the
+compiler task's runtime binding. They use the host's native ESM resolution
+and have its process permissions. The compiler calls synchronous transformers
+on immutable inputs, validates their returned trees and detects expansion
+cycles. Disabled content never reaches the loader or transformers.
 
 ### Generated program
 
@@ -90,14 +112,15 @@ External step functions remain separate from orchestration closures. Each step r
 
 The Node.js host supplies module formats, dependencies, startup flags, environment and any loaders or TypeScript tooling. Orcell passes resolution and loading through Node’s hooks. It neither reads project configuration or `.env` nor chooses a runner based on file extensions. Native TypeScript support is limited to the executing Node version and flags.
 
-Each build writes an independent artifact directory with one `workflow.gen.mjs` entry. Validation and build follow enabled XML references recursively, using canonical paths for cycle detection and logical absolute source paths for compilation reuse, definition identity and host resolution. Each distinct child compiles to a sibling JavaScript module. Relative static imports link them before each module registers its original XML location for host resolution. Only the entry supports direct CLI startup. External Step modules stay in place. Resource validation covers every reachable definition. Executable child index paths still identify nodes regardless of the source filename, and original node IDs remain metadata. External modules follow native ESM import and caching semantics, including shared module state when reused. Workflow identity remains the original XML source path.
+Each build writes an independent artifact directory with one `workflow.gen.mjs` entry. Validation and build follow enabled XML references recursively, using canonical paths for cycle detection and logical absolute source paths for compilation reuse, definition identity and host resolution. Each distinct child variant compiles to a sibling JavaScript module. Relative static imports link them before each module registers its original XML location for host resolution. Generated helper modules register the source XML of inserted evaluators and Step loaders, so native imports can use different logical parents within one definition. Only the entry supports direct CLI startup. External Step modules stay in place. Resource validation covers every reachable definition. Executable child index paths still identify nodes regardless of the source filename, and original node IDs remain metadata. External modules follow native ESM import and caching semantics, including shared module state when reused. Workflow identity remains the original XML source path.
 
 The CLI resolves `orcell/runtime` from the original XML location and enters that installation’s compiled CLI in the same process. With no installation it uses its own compiler and runtime. Generated entries reference the compiler’s runtime directly. A Node.js `module.registerHooks()` hook redirects generated expression imports to the XML location. During a running task, a missing bare `orcell/runtime` falls back to its owner, and a conflicting runtime URL fails explicitly. Unrelated library importers retain native resolution. Generated entries check the calling library’s runtime identity before starting. No context is shared across package copies.
 
 ```text
 artifact/
   workflow.gen.mjs
-  child-0.gen.mjs  (when referenced)
+  child-0.gen.mjs            (when referenced)
+  child-0-origin-0.gen.mjs   (when a child contains nodes from another XML source)
 ```
 
 ### Compiled data contracts
@@ -209,10 +232,10 @@ setup, dispatch and release sequence using these operations.
 These are implementation constraints for development, not user-facing reference guides. Public signatures and regression tests remain in `src/` and `tests/`.
 
 - Build and run are separate. Each build creates a fresh artifact containing `workflow.gen.mjs`. Importing the entry registers its source location without starting the workflow. Direct Node execution passes the already defined function and declared input names to the CLI execution path. The shared run implementation can call that function directly, avoiding a circular import of the evaluating entry. Moving the artifact directory is supported while the shared runtime, external modules and dependencies remain at their original locations.
-- CLI `validate` checks XML, structure and expressions without executing Step modules. Optional `validate <workflow.xml> --resources` or `validateWorkflow(path, { resources: true })` resolves enabled Step references from the XML under host ESM conditions. Built-ins must exist and file targets must be readable regular files. Other loader URLs are reported as unverifiable. It does not import modules or check their syntax, dependencies or exports. Files may change before execution. `exec` builds and runs; positional inputs are strings and named `--input` arguments are JSON. `status` replays JSONL. Current exit codes: success 0, error 1, invalid usage 2, cooperative cancellation 130. SIGINT/SIGTERM request cooperative cancellation. CLI `exec` reserves stdout for a single JSON result line, including quoted strings. Standard console methods and the log path go to stderr. Direct stream writes and subprocesses remain the caller’s responsibility. A failed run writes no result. Only a cancelled terminal event maps to 130. Output delivery failures after completion report `ORCELL_OUTPUT_ERROR` on stderr and exit 1 without changing the workflow outcome.
+- CLI `validate` checks XML, structure and expressions without executing Step modules. Optional `validate <workflow.xml> --resources` or `validateWorkflow(path, { resources: true })` resolves enabled Step references from the XML under host ESM conditions. Built-ins must exist and file targets must be readable regular files. Other loader URLs are reported as unverifiable. Extension modules are imported for compilation. Resource verification does not import business Step modules or check their syntax, dependencies or exports. Files may change before execution. `exec` builds and runs; positional inputs are strings and named `--input` arguments are JSON. `status` replays JSONL. Current exit codes: success 0, error 1, invalid usage 2, cooperative cancellation 130. SIGINT/SIGTERM request cooperative cancellation. CLI `exec` reserves stdout for a single JSON result line, including quoted strings. Standard console methods, including compiler extension diagnostics, and the log path go to stderr. Direct stream writes and subprocesses remain the caller’s responsibility. A failed run writes no result. Only a cancelled terminal event maps to 130. Output delivery failures after completion report `ORCELL_OUTPUT_ERROR` on stderr and exit 1 without changing the workflow outcome.
 - The host executes trusted JavaScript with process permissions. Context isolation is not sandboxing; process globals and native ESM module state are shared.
 - `startWorkflow()` returns a `RunHandle` immediately and logs to `.workflow/` by default. `runWorkflow()` does not log by default. Explicit `logPath` takes precedence over `logDirectory`; `logPath: false` disables file logs. The host waits for file closure and reports logging errors separately from the workflow outcome.
-- Events use schema v2, unique run IDs, increasing sequences and UTC timestamps. Task IDs distinguish repeated invocations; node keys identify static nodes. `workflow.definition` includes source positions and `definitionIdentity`, the SHA-256 of the JSON compiled model including source path and, when present, its local schema references and source digests. Legacy `programIdentity` remains an alias for that definition only. One root definition event catalogs all reachable nodes with their source path, location and owning definition identity. Root keys retain their index paths. Child keys prefix local paths with the owning definition identity. Each XML call site records its `src`, child source path and child definition identity. Repeated calls share static nodes. A child container links its instance and definition to the parent instance and calling task, using the root trace, sequence and sink. Only the root attaches its lifecycle and emits workflow-level events. Module steps record their `src` and effective `export` (defaulting to `default`). Replay preserves missing export names in older logs. Compare each executed Step’s terminal task `stepIdentity` separately. It hashes the direct module source returned by the Node load hook (SHA-256), retaining the digest across ESM cache hits. A preloaded or opaque module may report `unavailable`. Node 22/23 and Node 24 through 24.3 with startup preload or loader flags skips the source observer because synchronous hooks can reject the empty CommonJS source returned by asynchronous loaders. No Step identity is promised before a load attempt or for older artifacts/logs. These identifiers exclude transitive imports, other loader transformations, environment, inputs and runtime versions. Equality cannot prove complete program equivalence.
+- Events use schema v2, unique run IDs, increasing sequences and UTC timestamps. Task IDs distinguish repeated invocations; node keys identify static nodes. `workflow.definition` includes source positions and `definitionIdentity`, the SHA-256 of the JSON compiled model including source path and, when present, its local schema references and source digests. Expanded definitions also include the identities of their linked children, and callers include the identities of expanded child variants. Ordinary compositions retain their definition-local identity. Legacy `programIdentity` remains an alias for the root definition. One root definition event catalogs all reachable nodes with their source path, location and owning definition identity. Root keys retain their index paths. Child keys prefix local paths with the owning definition identity. Each XML call site records its `src`, child source path and child definition identity. Repeated calls to the same definition share static nodes. A child container links its instance and definition to the parent instance and calling task, using the root trace, sequence and sink. Only the root attaches its lifecycle and emits workflow-level events. Module steps record their `src` and effective `export` (defaulting to `default`). Replay preserves missing export names in older logs. Compare each executed Step’s terminal task `stepIdentity` separately. It hashes the direct module source returned by the Node load hook (SHA-256), retaining the digest across ESM cache hits. A preloaded or opaque module may report `unavailable`. Node 22/23 and Node 24 through 24.3 with startup preload or loader flags skips the source observer because synchronous hooks can reject the empty CommonJS source returned by asynchronous loaders. No Step identity is promised before a load attempt or for older artifacts/logs. These identifiers exclude transitive imports, other loader transformations, environment, inputs and runtime versions. Equality cannot prove complete program equivalence.
 - After a referenced workflow binds its supplied inputs and defaults, schema v2 can emit `container.input` with the child's `instanceId` and effective input. The calling task's `task.input` contains the prepared step arguments. The projector attaches effective input to the container record. With JSONL enabled, the live container record and replay use the same persisted input or `inputOmitted` reason. Older logs leave these optional fields absent.
 - Value snapshots are opt-in (`includeValues`). Runtime values and live events retain structured-clone types. CLI results and JSONL accept JSON trees of null, booleans, strings, finite numbers except negative zero, dense arrays and plain records. A non-JSON member (including undefined, BigInt, Map, Set, Date, cycles and aliases) omits the whole affected value. A completed CLI run still exits 0 and returns `{"$orcell":"omitted","reason":"…"}`. Data with an own top-level `$orcell` key is escaped as `{"$orcell":"value","value":…}`. JSONL keeps event metadata, `valuesOmitted: true` and `omissionReason`, and reports the encoding error. Replay preserves these markers and projects task `inputOmitted` or `outputOmitted`. Older logs cannot recover lost types. Console capture is independent, preserves terminal output and uses Node console diagnostics within the task binding (including bound callbacks), not direct streams or subprocess output. Log data and errors can contain secrets.
 - Event snapshots are isolated from execution and subscriptions start delivery in order outside the task binding. Subscriber promises do not block execution; `eventSink` writes, flush and close are awaited. Sinks must settle independently of the workflow. When JSONL signals backpressure or serial sink writes accumulate, producers can pause before starting managed tasks and after resource cleanup. Cancellation and draining wake paused producers. Delivery stays ordered and terminal flush waits for pending writes. This is cooperative flow control. Synchronous bursts, concurrent producers, individual large values and promises owned by subscribers have no fixed memory bound. A sink that never settles can prevent progress or final flush.
@@ -238,7 +261,7 @@ Only the current phase may be implemented; subsequent phases need separate instr
 | 9 | Direct JavaScript generator and external function module references. |
 | 10 | Integrated MVP acceptance. |
 
-The phase boundaries are planning commitments, not permission to pre-implement interfaces that have not been reviewed. Details left for their owning phase include exact task/error contracts and identifiers, release API, input sibling dependency rules, callback capability conveyance, cancellation/cleanup deadlines, runtime package/module signatures, expression compilation, file grouping limits and source mapping. Macro implementation, self-hosting, cross-language/distributed execution, persistence and Notebook UI are out of MVP scope.
+The phase boundaries are planning commitments, not permission to pre-implement interfaces that have not been reviewed. Details left for their owning phase include exact task/error contracts and identifiers, release API, input sibling dependency rules, callback capability conveyance, cancellation/cleanup deadlines, runtime package/module signatures, expression compilation, file grouping limits and source mapping. Self-hosting, cross-language/distributed execution, persistence and Notebook UI are out of MVP scope.
 
 ## Development checks
 
@@ -251,8 +274,8 @@ points, outside the literal module import graph. The Compiler may consume
 Kernel bindings and the host module-resolution adapter.
 
 The command compares package exports and packaging fields, reachable emitted
-declarations, runtime dependency metadata and the lockfile with the Phase
-14.6 baseline. It prints the diff and reports physical TypeScript and XML
+declarations, runtime dependency metadata and the lockfile with the approved
+Phase 15.1 baseline. It prints the diff and reports physical TypeScript and XML
 source lines under `src/`. Declaration and lockfile changes are review signals,
 including changes to declarations referenced by public entries and dev-only
 lockfile changes. Use `--base <ref>` to compare against another approved

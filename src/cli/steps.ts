@@ -1,5 +1,3 @@
-import { Console } from "node:console";
-import { syncBuiltinESMExports } from "node:module";
 import { startEntry, type EntryFunction } from "../workflow-run.js";
 import type { InputValues } from "../kernel/input-output.js";
 import { assertJsonValue } from "../kernel/json-value.js";
@@ -41,10 +39,6 @@ function encodeResult(value: unknown): string {
 export async function execute({ entryPath, input, includeValues }: {
   entryPath: string; input: InputValues; includeValues?: boolean;
 }, run?: EntryFunction): Promise<string | undefined> {
-  // This is a standalone process. Keep console diagnostics (including named
-  // node:console imports) on stderr for the entire lifetime of user code.
-  Object.assign(console, new Console(process.stderr));
-  syncBuiltinESMExports();
   const handle = startEntry(entryPath, input, {
     captureConsole: true,
     includeValues,

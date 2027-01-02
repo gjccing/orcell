@@ -4,7 +4,7 @@
 | --- | --- |
 | `src/language/` | XML and expression parsing, structural rules, metadata and model. Start with `xml-parse`, `structure-validate`, `metadata`, `model-transform` and `expression-evaluator`. |
 | `src/kernel/` | Execution, scheduling, task and resource ownership, cancellation, context isolation and event production. Start with `container-lifecycle`, `context`, `cancellation`, `runtime-control` and `runtime-stability`. |
-| `src/compiler/` | Load and validate definitions, resolve child workflows and schemas, generate JavaScript and emit artifacts. Start with `workflow-generator`, `composition`, `data-contracts` and `workflow-artifact`. |
+| `src/compiler/` | Load and expand XML, validate definitions, resolve child workflows and schemas, generate JavaScript and emit artifacts. Start with `extensions`, `slots`, `composition`, `data-contracts` or `workflow-artifact`. |
 | `src/observability/` | Project live and replayed events. Start with `observability`. |
 | `src/cli/`, `src/cli.ts`, `bin/` | Command routing, output, signals and project-local installation selection. Start with `cli`, `cli-runtime` and `host-project`. |
 | `tests/`, `examples/` | Runtime regression tests, compile-time API assertions, fixtures and runnable integration examples. Start with `acceptance`, `host` or `event-host` for end-to-end behavior. |
@@ -15,7 +15,9 @@ The package exports `orcell` (`src/index.ts`), `orcell/runtime` (`src/runtime.ts
 and resolves the appropriate installation's compiled `src/cli.ts`.
 `src/generated-runtime.ts` is the generated program's interface to the kernel.
 
-The compiler consumes Language and Kernel. Language owns XML and has no
+The compiler consumes Language and Kernel. Compiler steps in `extensions.ts` and
+`slots.ts` own expansion and composition. The public transformer types live in
+`src/compiler/extension-api.ts`. Language owns XML and has no
 dependency on execution. Kernel owns runtime operations and event production
 without the XML parser or CLI. Observability consumes kernel event types while
 its public adapter also invokes replay. CLI and package adapters compose these
@@ -32,7 +34,8 @@ layers. See [architecture.md](architecture.md) for the contracts.
 - Build runs TypeScript before `scripts/bootstrap.mjs` seeds the internal XML
   entries in `dist/` via the compiler's source, dependency and generator steps.
   `src/kernel/bootstrap.ts` loads those entries at runtime. Start with `bootstrap`
-  for packaging, relocated entries and seed behavior.
+  for relocated entries and seed behavior. Start with `host-project` for
+  installed extension resolution and CLI, library and direct artifact parity.
 
 ## Targeted lookup
 

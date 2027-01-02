@@ -1,6 +1,7 @@
 import { serialize } from "node:v8";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
+import { runWithoutRuntimeContext } from "../../kernel/runtime-binding.js";
 import type { StepNode, WorkflowNode } from "../../language/model.js";
 import { transformWorkflowNode } from "../../language/transform.js";
 import { validateExpansionSource, validateWorkflowStructure, type StructureIssue } from "../../language/semantics.js";
@@ -41,7 +42,7 @@ async function compileDocument(path: string, xml: string, fills?: SlotFills): Pr
   if (imports.length) {
     const issues = validateExpansionSource(document);
     if (issues.length) throw new WorkflowStructureError(path, issues);
-    expanded = await expandExtensions(document.root, path, imports);
+    expanded = await runWithoutRuntimeContext(() => expandExtensions(document.root, path, imports));
   }
   const root = composeSlots(expanded, path, fills, pending);
   const result = validateWorkflowStructure({

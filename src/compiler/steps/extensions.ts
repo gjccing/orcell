@@ -1,4 +1,3 @@
-import { runWithoutRuntimeContext } from "../../kernel/runtime-binding.js";
 import { isDisabledComment } from "../../language/metadata.js";
 import { isWorkflowReference } from "../../language/model.js";
 import { ALLOWED_ATTRIBUTES, CORE_ELEMENTS, METADATA_ELEMENTS, getAttribute, isBlank } from "../../language/syntax.js";
@@ -55,17 +54,17 @@ export async function expandExtensions(root: XmlElement, path: string, imports: 
       registerTag(path, alias, { kind: "alias", src, imported: node }, tags);
     } else {
       if (alias !== undefined) fail(path, node, "JavaScript imports do not accept as");
-      const module = await loadModule(path, node, src);
-      if (module.tags !== undefined) {
-        if (!isRecord(module.tags)) fail(path, node, "Extension tags must be an object");
-        for (const [name, transform] of Object.entries(module.tags)) {
+      const { tags: registeredTags, attributes } = await loadModule(path, node, src);
+      if (registeredTags !== undefined) {
+        if (!isRecord(registeredTags)) fail(path, node, "Extension tags must be an object");
+        for (const [name, transform] of Object.entries(registeredTags)) {
           if (typeof transform !== "function") fail(path, node, `Expected a transformer for tag "${name}"`);
           registerTag(path, name, { kind: "js", transform, imported: node }, tags);
         }
       }
-      if (module.attributes !== undefined) {
-        if (!Array.isArray(module.attributes)) fail(path, node, "Extension attributes must be an array");
-        attributeImports.push({ imported: node, entries: module.attributes });
+      if (attributes !== undefined) {
+        if (!Array.isArray(attributes)) fail(path, node, "Extension attributes must be an array");
+        attributeImports.push({ imported: node, entries: attributes });
       }
     }
   }
@@ -112,14 +111,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 async function loadModule(path: string, node: XmlElement, src: string): Promise<ExtensionModule> {
   try {
-    return await runWithoutRuntimeContext(async () => {
-      const url = resolveFromWorkflow(workflowModuleSpecifier(src), path);
-      const { default: extension } = await import(url);
-      if (!isRecord(extension)) {
-        throw new Error("Expected a default extension object");
-      }
-      return extension;
-    });
+    const url = resolveFromWorkflow(workflowModuleSpecifier(src), path);
+    const { default: extension } = await import(url);
+    if (!isRecord(extension)) throw new Error("Expected a default extension object");
+    return extension;
   } catch (cause) {
     const message = cause instanceof Error ? cause.message : String(cause);
     return fail(path, node, `Cannot load extension ${src}: ${message}`, cause);
@@ -190,7 +185,7 @@ function expand(
     const source = Object.freeze({ sourcePath: path, location: input.location });
     let result: unknown;
     try {
-      result = runWithoutRuntimeContext(() => transform(input, source));
+      result = transform(input, source);
     } catch (cause) {
       const message = cause instanceof Error ? cause.message : String(cause);
       const at = imported.location ? `:${imported.location.line}:${imported.location.column}` : "";
@@ -249,6 +244,10 @@ function expand(
       const location = originalPosition(output.location);
       if (output.type === "text" || output.type === "cdata" || output.type === "comment") {
         if (typeof output.value === "string") return { type: output.type, value: output.value, location };
+      }
+      if (output.type === "processing-instruction" && typeof output.target === "string"
+          && typeof output.value === "string") {
+        return { type: output.type, target: output.target, value: output.value, location };
       }
       if (output.type !== "element" || typeof output.name !== "string"
           || !Array.isArray(output.attributes) || !Array.isArray(output.children)) {

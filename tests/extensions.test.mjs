@@ -30,7 +30,7 @@ test("XML import aliases use regular child Workflow calls and caller-scoped slot
     </workflow>`,
     "lib/template.xml": '<workflow><input name="value"/><slot/></workflow>',
   });
-  assert.equal(await runWorkflow((await build()).entryPath, {}, { logPath: false }), 44);
+  assert.equal(await runWorkflow((await build()).entryPath), 44);
 });
 
 test("resolves compiler modules from the host and ignores imports in disabled comments", async t => {
@@ -91,7 +91,7 @@ test("JavaScript tags compose with nested tags and XML aliases using immutable s
     `,
   });
   await validate();
-  assert.equal(await runWorkflow((await build()).entryPath, {}, { logPath: false }), 42);
+  assert.equal(await runWorkflow((await build()).entryPath), 42);
 });
 
 test("rejects JS tag registration conflicts and does not leak names into a second document", async t => {
@@ -137,7 +137,7 @@ test("attributes compose on Core and custom tags in name order independent of XM
       <output name="core" triple="">5</output>
     </workflow>`);
     await validate();
-    assert.deepEqual(await runWorkflow((await build()).entryPath, {}, { logPath: false }), { custom: 7, core: 15 });
+    assert.deepEqual(await runWorkflow((await build()).entryPath), { custom: 7, core: 15 });
   }
 });
 
@@ -166,7 +166,7 @@ test("an attribute can wrap a call while its remaining attributes still transfor
       ] };
     `,
   });
-  assert.equal(await runWorkflow((await build()).entryPath, {}, { logPath: false }), 9);
+  assert.equal(await runWorkflow((await build()).entryPath), 9);
 });
 
 test("rejects collision with built-in, duplicate and pending modifier registrations", async t => {
