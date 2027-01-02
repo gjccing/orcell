@@ -51,7 +51,7 @@ pnpm repo:map related src/observability/projector.ts
 ```
 
 Dependencies cover static imports, re-exports, supported literal loads and URLs,
-and enabled XML step references. Related tests are suggestions from imports,
+and enabled module-step and external-scope references. Related tests are suggestions from imports,
 test names and integration ownership. Computed paths, generated strings and
 host-loader choices require judgment. The query does not execute analyzed code.
 

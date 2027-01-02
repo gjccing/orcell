@@ -12,14 +12,14 @@ const fixture = {
   "src/language/syntax.ts": grammar,
   "src/compiler/steps.ts": 'import "../../src/kernel/data.js"; export function run() {}',
   "src/compiler/root.xml": '<workflow><step src="./steps.js" export="run"/></workflow>',
-  "src/cli/exec.xml": '<workflow><step src="../compiler/root.xml"/></workflow>',
+  "src/cli/exec.xml": '<workflow><scope src="../compiler/root.xml"/></workflow>',
   "src/kernel/data.ts": 'import type { ValidateFunction } from "ajv";',
 };
 
 test("accepts compiler and CLI composition, Kernel type imports, and disabled references", () => {
   const files = {
     ...fixture,
-    "src/compiler/root.xml": '<workflow><comment disabled="true"><step src="./missing.xml"/></comment>'
+    "src/compiler/root.xml": '<workflow><comment disabled="true"><scope src="./missing.xml"/></comment>'
       + '<comment><step src="./steps.js" export="run"/></comment></workflow>',
   };
   assert.deepEqual(architectureIssues(buildGraph(new Map(Object.entries(files))), names), []);
@@ -32,7 +32,7 @@ test("reports layer violations, XML dependencies, grammar drift and broken workf
     "src/language/model.ts": 'export * from "../kernel/data.js";',
     "src/kernel/data.ts": 'export * from "../cli.js"; import("@xmldom/xmldom");',
     "src/cli.ts": "export const cli = true;",
-    "src/compiler/root.xml": '<workflow><step src="./missing.xml"/><step src="./root.xml"/>'
+    "src/compiler/root.xml": '<workflow><scope src="./missing.xml"/><scope src="./root.xml"/>'
       + '<step src="./steps.js" export="missing"/></workflow>',
   };
   const issues = architectureIssues(buildGraph(new Map(Object.entries(files))), names).join("\n");

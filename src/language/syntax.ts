@@ -10,7 +10,7 @@ export const STEP_CHILDREN = new Set(["input"]);
 
 const coreAttributes = {
   workflow: new Set<string>(),
-  scope: new Set(["id"]),
+  scope: new Set(["id", "src"]),
   step: new Set(["id", "src", "export"]),
   input: new Set(["name", "schema"]),
   output: new Set(["name", "schema"]),

@@ -5,6 +5,6 @@
     <input name="kind">input.kind</input>
     <input name="directory">input.directory</input>
   </step>
-  <step id="handler" src="./handler.xml"><input name="event"/></step>
+  <scope id="handler" src="./handler.xml"><input name="event"/></scope>
   <output>nodes.setup</output>
 </workflow>

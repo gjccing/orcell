@@ -1,9 +1,9 @@
 <workflow>
   <input name="workflow"/>
   <input name="outputDirectory"/>
-  <step id="program" src="./compile.xml">
+  <scope id="program" src="./compile.xml">
     <input name="workflow">input.workflow</input>
-  </step>
+  </scope>
   <step id="artifact" src="./steps/artifact.js" export="writeArtifact">
     <input name="inputs">input.workflow.inputs</input>
     <input name="program">nodes.program</input>

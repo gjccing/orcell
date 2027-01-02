@@ -1,9 +1,9 @@
 <workflow>
   <input name="file"/>
   <input name="runId"/>
-  <step id="snapshot" src="../observability/replay.xml">
+  <scope id="snapshot" src="../observability/replay.xml">
     <input name="path">input.file</input>
     <input name="runId">input.runId</input>
-  </step>
+  </scope>
   <output>nodes.snapshot</output>
 </workflow>

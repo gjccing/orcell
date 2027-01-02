@@ -6,6 +6,7 @@ import type {
   OutputDefinition,
   ScopeNode,
   StepNode,
+  ExternalScopeNode,
   WorkflowNode,
 } from "../../language/model.js";
 import {
@@ -31,7 +32,7 @@ export type WorkflowGeneratorOptions = {
   readonly file?: string;
   readonly composed?: boolean;
   readonly children?: ReadonlyMap<string, ChildDefinition>;
-  readonly links?: ReadonlyMap<StepNode, string>;
+  readonly links?: ReadonlyMap<ExternalScopeNode, string>;
   readonly runtimeModuleSpecifier: string;
   readonly resolveExternalStepModule: (
     reference: ExternalStepModuleReference,
@@ -159,11 +160,11 @@ function emitExecutableDeclarations(
       ...child.location,
     };
     state.catalog.push(info);
-    if (child.kind === "scope") {
+    if (!("source" in child)) {
       emitScopeDeclarations(state, child, path, nodeKey);
       continue;
     }
-    emitStepDeclarations(state, child, path, info);
+    emitCallDeclarations(state, child, path, info);
   }
 }
 
@@ -179,29 +180,29 @@ function emitScopeDeclarations(
   state.declarations.push(renderScopeRegistration(scope, path, nodeKey));
 }
 
-function emitStepDeclarations(
+function emitCallDeclarations(
   state: GenerationState,
-  step: StepNode,
+  call: StepNode | ExternalScopeNode,
   path: readonly number[],
   info: NodeInfo,
 ): void {
   const id = identifier(path);
   state.declarations.push(
-    `const inputs_${id} = ${generateInputBindings(step.inputs, bindingOptions(state))};`,
+    `const inputs_${id} = ${generateInputBindings(call.inputs, bindingOptions(state))};`,
   );
-  info.src = step.source.src;
-  if (step.source.kind === "workflow") {
-    const file = state.options.links?.get(step);
+  info.src = call.source.src;
+  if (call.kind === "scope") {
+    const file = state.options.links?.get(call);
     const child = file && state.options.children?.get(file);
-    if (!child) throw new Error(`Unresolved workflow: ${step.source.src}`);
+    if (!child) throw new Error(`Unresolved workflow: ${call.source.src}`);
     info.childSourcePath = child.sourcePath;
     info.childDefinitionIdentity = child.definitionIdentity;
     state.declarations.push(`import { runChild as child_${id} } from ${JSON.stringify("./" + file)};`);
   } else {
-    info.export = step.source.export ?? "default";
+    info.export = call.source.export ?? "default";
     state.declarations.push(renderStepModule(state, path));
   }
-  state.declarations.push(renderStepRegistration(step, path, info.nodeKey));
+  state.declarations.push(renderCallRegistration(call, path, info.nodeKey));
 }
 
 function emitContainerBindings(
@@ -292,23 +293,23 @@ function moduleHref(resolved: string | URL): string {
   return resolved.href;
 }
 
-function renderStepRegistration(step: StepNode, path: readonly number[], key: string): string {
+function renderCallRegistration(call: StepNode | ExternalScopeNode, path: readonly number[], key: string): string {
   const id = identifier(path);
   const node = renderRegisteredNode({
     key,
-    id: step.id,
-    kind: "step",
-    contractedInputs: step.inputs.some(input => input.schema !== undefined) ? `inputs_${id}` : undefined,
+    id: call.id,
+    kind: call.kind,
+    contractedInputs: call.inputs.some(input => input.schema !== undefined) ? `inputs_${id}` : undefined,
     execute: [
       "async execute(supplied, signal) {",
       "      throwIfAborted(signal);",
       `      const input = await prepareInputs(owner.context, inputs_${id}, supplied);`,
       "      throwIfAborted(signal);",
       "      owner.trace?.input?.(() => input);",
-      ...(step.source.kind === "workflow" ? [
+      ...(call.kind === "scope" ? [
         `      return child_${id}(input, signal, owner.trace, owner.instanceId);`,
       ] : [
-        `      const stepFunction = await loadStepFunction(module_${id}, owner.trace, ${JSON.stringify(step.source.export ?? "default")});`,
+        `      const stepFunction = await loadStepFunction(module_${id}, owner.trace, ${JSON.stringify(call.source.export ?? "default")});`,
         "      throwIfAborted(signal);",
         "      return executeStep(stepFunction, input);",
       ]),

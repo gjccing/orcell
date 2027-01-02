@@ -15,15 +15,19 @@ test("only explicit XML paths and file URLs are workflow sources", () => {
   const refs = ["./a.xml", "../b.xml", "/tmp/c.xml", "file:///tmp/d%2Exml?x"];
   const modules = ["a.xml", "pkg/x.xml", "node:path", "./x.ts", "./x.js"];
   const result = transformWorkflow(parseXml(`<workflow>
-    <comment text="enabled">${[...refs, ...modules].map(src => `<step src="${src}"/>`).join("")}</comment>
-    <comment text="skip" disabled="true"><step src="./missing.xml" export="x"/></comment>
+    <comment text="enabled">${refs.map(src => `<scope src="${src}"/>`).join("")}${modules.map(src => `<step src="${src}"/>`).join("")}</comment>
+    <comment text="skip" disabled="true"><scope src="./missing.xml" export="x"/></comment>
   </workflow>`), "main.xml");
   assert.equal(result.ok, true);
   assert.deepEqual(result.model.children.slice(0, refs.length).map(n => n.source),
     refs.map(src => ({ kind: "workflow", src })));
   assert.deepEqual(generateFunctionModules(result.model).modules.map(m => m.src), modules);
-  const invalid = transformWorkflow(parseXml('<workflow><step src="./a.xml" export="default"/></workflow>'), "main.xml");
-  assert.equal(invalid.issues[0].code, "workflow-export");
+  const invalid = transformWorkflow(parseXml('<workflow><scope src="./a.xml" export="default"/></workflow>'), "main.xml");
+  assert.equal(invalid.issues[0].code, "unknown-attribute");
+  for (const element of ['<step src="./a.xml"/>', '<scope src="pkg/a.xml"/>', '<scope src="./a.mjs"/>']) {
+    const rejected = transformWorkflow(parseXml(`<workflow>${element}</workflow>`), "main.xml");
+    assert.equal(rejected.issues[0].code, "invalid-workflow-reference");
+  }
 });
 
 async function project(t, xml, files = {}) {
@@ -37,11 +41,11 @@ async function project(t, xml, files = {}) {
   return { dir, source, build: () => buildWorkflow(source, join(dir, "out")) };
 }
 
-const parent = '<workflow>\n<scope><step src="./sub/child.xml"/></scope></workflow>';
+const parent = '<workflow>\n<scope><scope src="./sub/child.xml"/></scope></workflow>';
 test("compile validates the enabled graph without evaluating code, including resource checks", async t => {
   const { dir, source, build } = await project(t, parent, {
     "sub/child.xml": `<workflow>
-      <comment text="off" disabled="true"><step src="../root.xml"/><step src="./missing.xml"/></comment>
+      <comment text="off" disabled="true"><scope src="../root.xml"/><scope src="./missing.xml"/></comment>
       <step src="./boom.mjs"/><output>await import("./missing.mjs")</output>
     </workflow>`,
     "sub/boom.mjs": 'throw Error("evaluated")',
@@ -78,11 +82,11 @@ test("both validate and build diagnose nested read, parse, structure and express
 
 test("active canonical paths reject cycles through aliases and symlinks", async t => {
   const { dir, source, build } = await project(t, parent, {
-    "sub/child.xml": '<workflow><step src="./../third.xml"/></workflow>',
+    "sub/child.xml": '<workflow><scope src="./../third.xml"/></workflow>',
   });
   await symlink(source, join(dir, "link.xml"));
   for (const target of ["./sub/../root.xml", "./link.xml", pathToFileURL(source).href]) {
-    await writeFile(join(dir, "third.xml"), `<workflow><step src="${target}"/></workflow>`);
+    await writeFile(join(dir, "third.xml"), `<workflow><scope src="${target}"/></workflow>`);
     await assert.rejects(build(), /Circular workflow reference: .*root.xml -> .*child.xml -> .*third.xml -> .*root.xml/);
   }
 });
@@ -102,10 +106,10 @@ test("moved artifacts reuse compiled children and preserve each XML module paren
   await symlink(path, join(dir, "alias.xml"));
   await writeFile(source, `<workflow>
     <step id="x" src="./x.mjs"/>
-    <step id="a" src="${path}"/>
-    <step id="b" src="${pathToFileURL(path)}"/>
-    <step id="c" src="./alias.xml"/>
-    <step id="d" src="./sub/child #.xml"/>
+    <scope id="a" src="${path}"/>
+    <scope id="b" src="${pathToFileURL(path)}"/>
+    <scope id="c" src="./alias.xml"/>
+    <scope id="d" src="./sub/child #.xml"/>
     <output>[nodes.x, nodes.a, nodes.b, nodes.c, nodes.d]</output>
   </workflow>`);
   const { directory } = await build();
@@ -124,16 +128,16 @@ test("moved artifacts reuse compiled children and preserve each XML module paren
 test("three levels bind defaults locally and isolate overrides, same IDs and structured data", async t => {
   const { build } = await project(t, `<workflow>
     <input name="job"/><input name="secret">42</input>
-    <step id="x" src="./sub/child.xml"><input name="job">input.job</input></step>
+    <scope id="x" src="./sub/child.xml"><input name="job">input.job</input></scope>
     <output>[nodes.x, input.job]</output>
   </workflow>`, {
     "sub/child.xml": `<workflow>
       <input name="job">await import("./must-not-run.mjs")</input>
       <input name="tag">input.job.tag + 1</input>
-      <step id="x" src="../leaf.xml">
+      <scope id="x" src="../leaf.xml">
         <input name="data">input.job</input>
         <input name="tag">input.tag</input>
-      </step>
+      </scope>
       <output>[nodes.x, input.job, Object.hasOwn(input, "secret")]</output>
     </workflow>`,
     "leaf.xml": `<workflow>
@@ -155,7 +159,7 @@ test("three levels bind defaults locally and isolate overrides, same IDs and str
 test("parallel calls and repeated runs keep explicit results separate from default results", async t => {
   const { build } = await project(t, `<workflow>
     <input name="n"/>
-    <step id="x" src="./child.xml"><input name="n">input.n</input></step>
+    <scope id="x" src="./child.xml"><input name="n">input.n</input></scope>
     <step id="calls" src="./driver.mjs"/>
     <output>[nodes.x, nodes.calls]</output>
   </workflow>`, {
@@ -179,7 +183,7 @@ test("parallel calls and repeated runs keep explicit results separate from defau
 });
 
 test("child input binding rejects unknown and missing names and cannot use the parent runtime", async t => {
-  const { build, dir } = await project(t, '<workflow><step src="./child.xml"><input name="n">1</input></step></workflow>');
+  const { build, dir } = await project(t, '<workflow><scope src="./child.xml"><input name="n">1</input></scope></workflow>');
   for (const [body, reason] of [
     ["", /Unknown|Unexpected|not declared/],
     ['<input name="n"/><input name="missing"/>', /Missing required input/],
@@ -231,7 +235,7 @@ test("aborting the root drains active child work and cleanup before propagating 
 test("explicit cancellation waits for child cleanup before release and leaves the root running", async t => {
   const { build } = await project(t, `<workflow>
     <step id="driver" src="./driver.mjs"/>
-    <step id="work" src="./sub/child.xml"/>
+    <scope id="work" src="./sub/child.xml"/>
     <output>nodes.driver</output>
   </workflow>`, {
     "sub/child.xml": '<workflow><step src="./block.mjs"/></workflow>',
@@ -282,13 +286,13 @@ test("child background and resource failures fail the calling task and root", as
 
 test("one definition, ordered sink and replay preserve call sites, instances and distinct static keys", async t => {
   const { dir, source, build } = await project(t, `<workflow>
-    <step id="same" src="./sub/child.xml"/>
+    <scope id="same" src="./sub/child.xml"/>
     <step id="driver" src="./driver.mjs"/>
-    <step id="again" src="./sub/child.xml"/>
+    <scope id="again" src="./sub/child.xml"/>
     <output>nodes.same</output>
   </workflow>`, {
     "sub/child.xml": `<workflow>
-      <step id="same" src="../leaf.xml"/>
+      <scope id="same" src="../leaf.xml"/>
       <output>nodes.same</output>
     </workflow>`,
     "leaf.xml": '<workflow><step id="same" src="./leaf.mjs"/><output>nodes.same</output></workflow>',
@@ -328,6 +332,7 @@ test("one definition, ordered sink and replay preserve call sites, instances and
   const root = same.find(n => n.sourcePath === source);
   assert.equal(root.definitionIdentity, snapshot.definitionIdentity);
   assert.equal(root.visits, 3);
+  assert.equal(root.nodeKind, "scope");
   assert.equal(root.childSourcePath, join(dir, "sub/child.xml"));
   assert.equal(root.childDefinitionIdentity, nodes.find(n => n.nodeId === "again").childDefinitionIdentity);
   assert.equal(root.childDefinitionIdentity, same.find(n => n.sourcePath === root.childSourcePath).definitionIdentity);
@@ -359,7 +364,7 @@ test("one definition, ordered sink and replay preserve call sites, instances and
 test("CLI validation, exec, build and direct Node execution keep the child's host loader and one log", async t => {
   const { dir, source } = await project(t, `<workflow>
     <input name="order"/>
-    <step id="process" src="./sub/child.xml"><input name="order">input.order</input></step>
+    <scope id="process" src="./sub/child.xml"><input name="order">input.order</input></scope>
     <output>nodes.process</output>
   </workflow>`, {
     "sub/child.xml": `<workflow>
@@ -403,7 +408,7 @@ test("CLI validation, exec, build and direct Node execution keep the child's hos
 test("a child cannot wait, cancel or release a task from its caller", async t => {
   const { build } = await project(t, `<workflow>
     <step id="driver" src="./driver.mjs"/>
-    <step id="child" src="./child.xml"><input name="other"/></step>
+    <scope id="child" src="./child.xml"><input name="other"/></scope>
     <step id="other" src="./other.mjs"/>
     <output>nodes.driver</output>
   </workflow>`, {
@@ -435,7 +440,7 @@ test("a child cannot wait, cancel or release a task from its caller", async t =>
 
 test("JavaScript runWorkflow inside an XML child keeps its own independent run", async t => {
   const { dir, build } = await project(t, `<workflow>
-    <step id="call" src="./child.xml"/><output>nodes.call</output>
+    <scope id="call" src="./child.xml"/><output>nodes.call</output>
   </workflow>`, {
     "child.xml": '<workflow><step id="js" src="./js.mjs"/><output>nodes.js</output></workflow>',
     "other.xml": "<workflow><output>7</output></workflow>",
@@ -459,7 +464,7 @@ test("JavaScript runWorkflow inside an XML child keeps its own independent run",
 test("repeated child calls drain resources under sink pressure with bounded history", async t => {
   const { build } = await project(t, `<workflow>
     <step src="./driver.mjs"/>
-    <step id="child" src="./child.xml"><input name="n"/></step>
+    <scope id="child" src="./child.xml"><input name="n"/></scope>
   </workflow>`, {
     "driver.mjs": `
       import { invoke, releaseTask, unschedule, wait } from "orcell/runtime";
@@ -519,10 +524,10 @@ test("a child cleanup error during parent cancellation remains a failure", async
 
 test("symlink entry and child definitions resolve each logical host project's imports and workflows", async t => {
   const { dir, source, build } = await project(t, `<workflow>
-    <step id="a" src="./a/link.xml"/><step id="b" src="./b/link.xml"/>
+    <scope id="a" src="./a/link.xml"/><scope id="b" src="./b/link.xml"/>
     <output>[nodes.a,nodes.b]</output></workflow>`, {
     "shared.xml": `<workflow><step id="local" src="./step.mjs"/><step id="pkg" src="fixture-pkg"/>
-      <step id="nested" src="./nested.xml"/>
+      <scope id="nested" src="./nested.xml"/>
       <output>[nodes.local, nodes.pkg, nodes.nested, (await import("./expr.mjs")).value]</output></workflow>`,
   });
   const expected = [];
@@ -557,11 +562,11 @@ test("symlink entry and child definitions resolve each logical host project's im
 });
 
 test("cached descendants cannot re-enter the physical XML of a new ancestor", async t => {
-  const { dir, source, build } = await project(t, '<workflow><step src="./cached.xml"/><step src="./sub/link.xml"/></workflow>', {
-    "cached.xml": '<workflow><step src="./shared.xml"/></workflow>',
-    "shared.xml": '<workflow><step src="./next.xml"/></workflow>',
+  const { dir, source, build } = await project(t, '<workflow><scope src="./cached.xml"/><scope src="./sub/link.xml"/></workflow>', {
+    "cached.xml": '<workflow><scope src="./shared.xml"/></workflow>',
+    "shared.xml": '<workflow><scope src="./next.xml"/></workflow>',
     "next.xml": "<workflow/>",
-    "sub/next.xml": '<workflow><step src="../cached.xml"/></workflow>',
+    "sub/next.xml": '<workflow><scope src="../cached.xml"/></workflow>',
   });
   await symlink(join(dir, "shared.xml"), join(dir, "sub/link.xml"));
   for (const run of [build, () => validateWorkflow(source)]) {
@@ -573,13 +578,13 @@ test("effective input belongs to each nested invocation after defaults and overr
   const { dir, build } = await project(t, `<workflow>
     <input name="root">"root"</input>
     <step id="driver" src="./driver.mjs"/>
-    <step id="call" src="./child.xml"><input name="label">"default call"</input></step>
+    <scope id="call" src="./child.xml"><input name="label">"default call"</input></scope>
     <output>nodes.driver</output></workflow>`, {
     "driver.mjs": `
       import { invoke, wait } from "orcell/runtime";
       export default () => Promise.all(["one", "two"].map(label => wait(invoke("call", { label }))));`,
     "child.xml": `<workflow><input name="label"/><input name="options">({ tag: input.label })</input>
-      <step id="leaf" src="./leaf.xml"><input name="options">input.options</input></step>
+      <scope id="leaf" src="./leaf.xml"><input name="options">input.options</input></scope>
       <output>nodes.leaf</output></workflow>`,
     "leaf.xml": `<workflow><input name="options">({ tag: "unused" })</input><input name="count">2</input>
       <output>input.options.tag</output></workflow>`,
@@ -626,7 +631,7 @@ test("effective input belongs to each nested invocation after defaults and overr
 });
 
 test("non-JSON child defaults retain live event types and replay the container omission", async t => {
-  const { dir, build } = await project(t, '<workflow><step id="child" src="./child.xml"/><output>nodes.child</output></workflow>', {
+  const { dir, build } = await project(t, '<workflow><scope id="child" src="./child.xml"/><output>nodes.child</output></workflow>', {
     "child.xml": '<workflow><input name="n">1n</input><output>42</output></workflow>',
   });
   const errors = [], inputs = [];

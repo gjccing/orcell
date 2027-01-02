@@ -3,18 +3,18 @@
   <input name="json"/>
   <input name="args"/>
   <input name="includeValues"/>
-  <step id="model" src="../compiler/load.xml">
+  <scope id="model" src="../compiler/load.xml">
     <input name="sourcePath">input.sourcePath</input>
-  </step>
+  </scope>
   <step id="supplied" src="./steps.js" export="parseInputs">
     <input name="json">input.json</input>
     <input name="args">input.args</input>
     <input name="names">nodes.model.inputs.map(i => i.name)</input>
   </step>
-  <step id="artifact" src="../compiler/emit.xml">
+  <scope id="artifact" src="../compiler/emit.xml">
     <input name="workflow">nodes.model</input>
     <input name="outputDirectory">".workflow"</input>
-  </step>
+  </scope>
   <step id="result" src="./steps.js" export="execute">
     <input name="entryPath">nodes.artifact.entryPath</input>
     <input name="input">nodes.supplied</input>

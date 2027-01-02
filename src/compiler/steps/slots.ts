@@ -44,22 +44,22 @@ export function composeSlots(
         declared.add(name);
         return fills?.get(name) ?? [];
       }
-      return [node.name === "scope" || node.name === "comment" ? substitute(node) : node];
+      return [(node.name === "scope" && getAttribute(node, "src") === undefined) || node.name === "comment" ? substitute(node) : node];
     });
     return withChildren(container, children);
   }
 
   function splitCalls(node: XmlElement): XmlElement {
     if (isDisabledComment(node)) return node;
-    const src = node.name === "step" && getAttribute(node, "src");
+    const src = node.name === "scope" && getAttribute(node, "src");
     if (src && isWorkflowReference(src)) {
       const fills: SlotFills = new Map();
       const origin = node.location?.sourcePath ?? path;
       const { kept, payload } = partition(node.children, fills, origin);
       if (payload.length) fills.set("", payload.map(child => fromSource(child, origin)));
-      const step = withChildren(node, kept);
-      if (fills.size) calls.set(step, fills);
-      return step;
+      const scope = withChildren(node, kept);
+      if (fills.size) calls.set(scope, fills);
+      return scope;
     }
     return withChildren(node, node.children.map(child => child.type === "element" ? splitCalls(child) : child));
   }

@@ -209,9 +209,9 @@ async function extensionAcceptance(cwd) {
           <amount id="first" base="2" multiply="2" increment="1"/>
         </slot>
         <comment text="nested call">
-          <step id="nested" src="./nested.xml">
+          <scope id="nested" src="./nested.xml">
             <input name="n">nodes.first</input><input name="mode">input.mode</input>
-          </step>
+          </scope>
         </comment>
         <slot name="after"><output>[nodes.first, nodes.nested, !Object.hasOwn(input, "secret")]</output></slot>
       </pipeline>

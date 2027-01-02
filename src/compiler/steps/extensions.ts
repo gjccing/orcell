@@ -151,12 +151,12 @@ function expand(
     if (tag?.kind === "js") return apply(node, `tag ${node.name}`, tag.imported, tag.transform);
     if (tag?.kind === "alias") {
       if (getAttribute(node, "src") !== undefined) fail(path, node, `${node.name} does not accept attribute src`);
-      const step = {
-        ...node, name: "step",
+      const scope = {
+        ...node, name: "scope",
         attributes: [...node.attributes, { name: "src", value: tag.src, location: node.location }],
       };
-      inheritTrail(node, step);
-      return visit(step);
+      inheritTrail(node, scope);
+      return visit(scope);
     }
     // Core validation will diagnose unknown elements and their content.
     if (!reserved.has(node.name)) return [node];

@@ -3,7 +3,7 @@ import { access, constants, realpath, stat } from "node:fs/promises";
 import { isBuiltin } from "node:module";
 import { fileURLToPath } from "node:url";
 import { dirname, isAbsolute, resolve } from "node:path";
-import type { ExecutableNode, InputDefinition, OutputDefinition, ScopeNode, StepNode, WorkflowNode } from "../../language/model.js";
+import type { ExecutableNode, ExternalScopeNode, InputDefinition, OutputDefinition, WorkflowNode } from "../../language/model.js";
 import { resolveFromWorkflow, workflowModuleSpecifier } from "../../module-resolution.js";
 import { runWithoutRuntimeContext } from "../../kernel/runtime-binding.js";
 import { readModel, WorkflowStructureError, type LoadedDefinition } from "./source.js";
@@ -11,18 +11,19 @@ import { contractKey } from "./expression-generator.js";
 import { generateWorkflow, type ChildDefinition, type GeneratedWorkflow } from "./workflow-generator.js";
 import { XmlParseError, type SourceLocation } from "../../language/xml.js";
 
-function* references(children: ExecutableNode[]): Generator<StepNode> {
+function* references(children: ExecutableNode[]): Generator<ExternalScopeNode> {
   for (const child of children) {
-    if (child.kind === "scope") yield* references(child.children);
-    else if (child.source.kind === "workflow") yield child;
+    if (child.kind !== "scope") continue;
+    if ("source" in child) yield child;
+    else yield* references(child.children);
   }
 }
 
 function* dataBindings(
-  node: WorkflowNode | ScopeNode | StepNode,
+  node: WorkflowNode | ExecutableNode,
 ): Generator<InputDefinition | OutputDefinition> {
   yield* node.inputs;
-  if (node.kind === "step") return;
+  if ("source" in node) return;
   yield* node.outputs;
   for (const child of node.children) yield* dataBindings(child);
 }
@@ -47,7 +48,7 @@ function diagnostic(error: unknown) {
 
 // Keep step objects and their link keys in the same clone. Only in-memory
 // compiler data crosses this boundary. Published modules are ordinary JS.
-type Definition = { file: string; workflow: WorkflowNode; links: Map<StepNode, string>; composed?: boolean };
+type Definition = { file: string; workflow: WorkflowNode; links: Map<ExternalScopeNode, string>; composed?: boolean };
 type SchemaCache = Map<string, string>;
 export type ModuleSource = Pick<GeneratedWorkflow, "sourcePath" | "entrySource" | "origins">;
 export async function resolveDependencies({ root, resources }: { root: Uint8Array; resources: boolean }) {
@@ -91,21 +92,21 @@ export async function walkDefinitions(
 
   async function visit(definition: LoadedDefinition, dependencies: Dependency[]): Promise<Definition> {
     const { workflow, calls } = definition;
-    const links = new Map<StepNode, string>();
-    for (const step of references(workflow.children)) {
+    const links = new Map<ExternalScopeNode, string>();
+    for (const scope of references(workflow.children)) {
       if (definition === root && !active.size) {
         const canonical = await realpath(workflow.sourcePath);
         active.set(canonical, canonical);
         origins.set(workflow.sourcePath, canonical);
       }
-      const sourcePath = step.location?.sourcePath ?? workflow.sourcePath;
-      let target = step.source.src;
+      const sourcePath = scope.location?.sourcePath ?? workflow.sourcePath;
+      let target = scope.source.src;
       try {
         target = /^file:/i.test(target) ? resolve(fileURLToPath(new URL(target)))
           : resolve(dirname(sourcePath), target);
         const canonical = await realpath(target);
         origins.set(target, canonical);
-        const fills = calls?.get(step);
+        const fills = calls?.get(scope);
         const slots = fills && [...fills].sort(([a], [b]) => a < b ? -1 : Number(a > b));
         const key = slots ? JSON.stringify([target, slots]) : target;
         // Resolve resources from logical paths, but do not let a recursive
@@ -130,10 +131,10 @@ export async function walkDefinitions(
           dependency = { file: child.file, canonical, key: activeKey, children: nested };
           completed.set(key, dependency);
         }
-        links.set(step, dependency.file);
+        links.set(scope, dependency.file);
         dependencies.push(dependency);
       } catch (cause) {
-        throw new Error(`${sourcePath}${at(step.location)} -> ${target}${diagnostic(cause)}`, { cause });
+        throw new Error(`${sourcePath}${at(scope.location)} -> ${target}${diagnostic(cause)}`, { cause });
       }
     }
     const file = definition === root ? "workflow.gen.mjs" : `child-${completed.size}.gen.mjs`;

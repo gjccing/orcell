@@ -57,7 +57,7 @@ test("logical XML paths locate schemas and moved artifacts share prepared defini
   await put("physical/child.xml", '<workflow><output schema="./alias.json">"ok"</output></workflow>');
   await symlink(join(dir, "physical/child.xml"), join(dir, "alias.xml"));
   await put("root.xml", `<workflow><input name="x" schema="${contract}">"ok"</input>
-    <step id="call" src="./alias.xml"/><output schema="${pathToFileURL(contract)}">nodes.call</output></workflow>`);
+    <scope id="call" src="./alias.xml"/><output schema="${pathToFileURL(contract)}">nodes.call</output></workflow>`);
   const { directory } = await build();
   assert.equal((await readdir(directory)).filter(f => f.startsWith("schema-")).length, 1);
   const moved = join(dir, "moved");
@@ -68,7 +68,7 @@ test("logical XML paths locate schemas and moved artifacts share prepared defini
 
 test("each graph reads a canonical schema once across children and root", async t => {
   const { dir, source, put, build } = await fixture(t,
-    '<workflow><step src="./a.xml"/><step src="./b.xml"/><output schema="./schema.json">2</output></workflow>', {
+    '<workflow><scope src="./a.xml"/><scope src="./b.xml"/><output schema="./schema.json">2</output></workflow>', {
       "schema.json": '{"type":"integer"}',
       "a.xml": '<workflow><output schema="./schema.json">1</output></workflow>',
       "b.xml": '<workflow><output schema="./alias.json">2</output></workflow>',
@@ -97,7 +97,7 @@ test("each graph reads a canonical schema once across children and root", async 
 });
 
 test("schema changes update the declaring definition identity", async t => {
-  const { put, build } = await fixture(t, '<workflow><step src="./child.xml"/></workflow>', {
+  const { put, build } = await fixture(t, '<workflow><scope src="./child.xml"/></workflow>', {
     "child.xml": '<workflow><output schema="./c.json">42</output></workflow>',
   });
   async function identity(schema) {
@@ -175,8 +175,8 @@ test("scope, step and child contracts fail before dispatch or result publication
     ['<scope id="n"><input name="x" schema="./c">null</input><step src="./boom.mjs"/></scope>', /input x/],
     ['<step id="n" src="./boom.mjs"><input name="x" schema="./c">"1"</input></step>', /input x/],
     ['<scope id="n"><output schema="./c">"secret"</output></scope>', /output \(unnamed\)/],
-    ['<step id="n" src="./child.xml"><input name="n">"x"</input></step>', /child.xml:1:\d+ input n/],
-    ['<step id="n" src="./child.xml"><input name="n">1</input></step>', /child.xml:1:\d+ output bad/],
+    ['<scope id="n" src="./child.xml"><input name="n">"x"</input></scope>', /child.xml:1:\d+ input n/],
+    ['<scope id="n" src="./child.xml"><input name="n">1</input></scope>', /child.xml:1:\d+ output bad/],
   ]) {
     await put("root.xml", `<workflow>${body}</workflow>`);
     const events = [];

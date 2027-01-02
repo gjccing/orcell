@@ -11,8 +11,8 @@
     <input name="port"><![CDATA[nodes.serve]]></input>
   </step>
 
-  <step id="handler" src="./handler.xml">
+  <scope id="handler" src="./handler.xml">
     <input name="request"/>
     <input name="failOnPath"/>
-  </step>
+  </scope>
 </workflow>

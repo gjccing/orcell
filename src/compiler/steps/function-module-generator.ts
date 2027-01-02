@@ -42,7 +42,7 @@ function collectModules(
 ): void {
   for (const [index, child] of children.entries()) {
     const childIdentity = [...identityPath, index];
-    if (child.kind === "scope") {
+    if (!("source" in child)) {
       collectModules(child.children, childIdentity, sourcePath, modules);
       continue;
     }

@@ -78,7 +78,7 @@ test("depth-first validation finishes earlier children before reading a missing 
   const dir = await mkdtemp(join(tmpdir(), "orcell-order-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const path = join(dir, "root.xml");
-  await writeFile(path, '<workflow><step src="./child.xml"/><step src="./missing.xml"/></workflow>');
+  await writeFile(path, '<workflow><scope src="./child.xml"/><scope src="./missing.xml"/></workflow>');
   const child = join(dir, "child.xml");
   await writeFile(child, "<workflow><output>1 +</output></workflow>");
   await assert.rejects(validateWorkflow(path), /root.xml:1:.*child.xml.*Invalid expression/);

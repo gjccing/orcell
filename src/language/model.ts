@@ -31,10 +31,6 @@ export function isWorkflowReference(src: string): boolean {
 }
 
 export type StepSource = {
-  kind: "workflow";
-  src: string;
-  export?: never;
-} | {
   kind: "external";
   src: string;
   export?: string;
@@ -59,7 +55,12 @@ export type ScopeNode = {
   location?: SourceLocation;
 };
 
-export type ExecutableNode = StepNode | ScopeNode;
+export type ExternalScopeNode = Omit<StepNode, "kind" | "source"> & {
+  kind: "scope";
+  source: { kind: "workflow"; src: string };
+};
+
+export type ExecutableNode = StepNode | ScopeNode | ExternalScopeNode;
 
 export type WorkflowNode = {
   kind: "workflow";

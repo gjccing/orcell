@@ -1,9 +1,9 @@
 <workflow>
   <input name="sourcePath"/>
   <input name="resources"/>
-  <step src="../compiler/validate.xml">
+  <scope src="../compiler/validate.xml">
     <input name="sourcePath">input.sourcePath</input>
     <input name="resources">input.resources</input>
-  </step>
+  </scope>
   <output>"Valid workflow: " + input.sourcePath</output>
 </workflow>

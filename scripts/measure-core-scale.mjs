@@ -67,7 +67,7 @@ if (process.argv[2] === "--sample") {
           await writeFile(join(fixture, `child-${i}.xml`),
             `<workflow><output schema="./${schema}">${i}</output></workflow>`);
         }
-        const steps = Array.from({ length: size }, (_, i) => `<step src="./child-${i % count}.xml"/>`);
+        const steps = Array.from({ length: size }, (_, i) => `<scope src="./child-${i % count}.xml"/>`);
         await writeFile(join(fixture, "root.xml"), `<workflow>${steps.join("\n")}</workflow>`);
         cases.push({ mode: "build", layout, size, fixture, expected: `${count},${distinct ? count : 1}` });
       }

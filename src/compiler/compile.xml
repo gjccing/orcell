@@ -6,12 +6,12 @@
     <input name="root">input.workflow.encoded</input>
     <input name="resources">input.resources</input>
   </step>
-  <step id="root" src="./generate.xml">
+  <scope id="root" src="./generate.xml">
     <input name="definition">nodes.graph.definition</input>
     <input name="children">nodes.graph.catalog</input>
     <input name="contracts">nodes.graph.contracts</input>
     <input name="resources">input.resources</input>
-  </step>
+  </scope>
   <output name="entry">nodes.root</output>
   <output name="children">nodes.graph.children</output>
   <output name="schemas">nodes.graph.schemas</output>

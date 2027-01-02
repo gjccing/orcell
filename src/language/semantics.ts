@@ -31,7 +31,7 @@ export type StructureIssueCode =
   | "multiple-unnamed-outputs"
   | "mixed-outputs"
   | "duplicate-output-name"
-  | "workflow-export"
+  | "invalid-workflow-reference"
   | "missing-step-source"
   | "empty-attribute-value"
   | "missing-comment-text"
@@ -189,6 +189,11 @@ function validateContainer(
 function validateScope(element: XmlElement, issues: StructureIssue[]): void {
   validateKnownAttributes(element, issues);
   validateNonBlankAttribute(element, "id", issues);
+  const src = getAttribute(element, "src");
+  if (src !== undefined && !isWorkflowReference(src)) {
+    issues.push({ code: "invalid-workflow-reference", message: "scope src requires an explicit local XML workflow reference",
+      element: element.name, location: element.location });
+  }
   validateContainer(element, issues);
 }
 
@@ -269,10 +274,10 @@ function validateStep(element: XmlElement, issues: StructureIssue[]): void {
   }
 
   const src = getAttribute(element, "src");
-  if (src !== undefined && isWorkflowReference(src) && getAttribute(element, "export") !== undefined) {
+  if (src !== undefined && isWorkflowReference(src)) {
     issues.push({
-      code: "workflow-export",
-      message: "Workflow references do not accept export",
+      code: "invalid-workflow-reference",
+      message: "Use scope src for XML workflow references",
       location: element.location,
       element: "step",
     });

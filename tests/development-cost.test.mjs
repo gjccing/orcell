@@ -14,7 +14,7 @@ const files = new Map(Object.entries({
   "src/index.ts": 'export { run } from "./compiler/steps.js";',
   "src/compiler/steps.ts": 'export function run(input: string) { return input; }',
   "src/compiler/compile.xml": '<workflow><step src="./steps.js" export="run"/></workflow>',
-  "src/cli/build.xml": '<workflow><step src="../compiler/compile.xml"/></workflow>',
+  "src/cli/build.xml": '<workflow><scope src="../compiler/compile.xml"/></workflow>',
   "tests/compiler.test.mjs": 'import { run } from "../dist/compiler/steps.js";',
   "tests/bootstrap.test.mjs": "",
   "tests/unrelated.test.mjs": "",

@@ -11,14 +11,14 @@ The language has five core execution elements, two metadata elements, and the co
 | Element | Parent | Attributes | Content |
 | --- | --- | --- | --- |
 | `workflow` | document root only | none | input, scope, step, output, description |
-| `scope` | workflow, scope | id (optional) | input, scope, step, output, description |
-| `step` | workflow, scope | id (optional), src (required), export (modules only, optional) | input and, for XML calls, slot fillings |
+| `scope` | workflow, scope | id, src (optional) | inline container children or external workflow arguments and slot fills |
+| `step` | workflow, scope | id (optional), src (required), export (modules only, optional) | input |
 | `input` | workflow, scope, step | name (required), schema (optional) | optional JavaScript expression |
 | `output` | workflow, scope | name (optional), schema (optional) | JavaScript expression |
 | `description` | logical child of workflow or scope | none | text, CDATA, XML comments |
 | `comment` | any element content except the document root | text (required), type (optional), disabled (optional) | transparent wrapper around parent content; `disabled="true"` omits inner content from execution |
 
-A `workflow` element is a document root. A step may call a separate workflow document and supply content for its slots. Calling the library from JavaScript starts an independent root run.
+A `workflow` element is a document root. A scope may call a separate workflow document and supply content for its slots. Calling the library from JavaScript starts an independent root run.
 
 User IDs are unique among the direct executable children of their container. Anonymous nodes still execute and receive stable internal identities, but cannot be targeted by user-defined IDs. Input names must be unique within their owner. Output names follow the rules below.
 
@@ -126,7 +126,7 @@ The supported reference namespaces are `input.name` and `nodes.id` (including su
 
 - Workflow input is resolved in its own container at entry, using the caller's arguments.
 - Scope input is evaluated in the parent container immediately before each invocation; its resolved arguments are transferred to a new child context.
-- Step input is evaluated in the current container immediately before each execution and passed as an ordinary input object to its function or referenced workflow.
+- Step input is evaluated in the current container immediately before each execution and passed as an ordinary input object to its function.
 - Input declarations are processed in declaration order. Workflow inputs are written into the workflow context as each one completes, so a later workflow input expression may read an earlier bound input. A later input is not available until it has been bound.
 - Scope and step input expressions are evaluated in declaration order against the source container context. Newly prepared values are not written back to that source context and are not an implicit data source for sibling input expressions.
 - An explicitly supplied invocation argument takes precedence over the corresponding declared expression. When an own property is supplied for that name, the declared expression is not evaluated. A supplied `undefined` own property still counts as provided data. Presence is not determined by truthiness, and prototype-inherited properties are not treated as supplied arguments.
@@ -154,9 +154,9 @@ The output phase is independent of where the output elements appear in the XML.
 
 A module step calls an ordinary JavaScript function with one named input object and awaits its result in the owning container.
 
-A workflow step is a task of its owner. Each invocation passes the prepared step inputs as supplied arguments to a fresh workflow instance. Its defaults bind in the child context, which cannot implicitly access caller inputs, node results or runtime bindings. The child output is the task result. Only default execution publishes a named result in the parent. Explicit calls return results through `wait(taskId)` and may run concurrently.
+An external scope is a task of its owner. Each invocation passes the prepared scope inputs as supplied arguments to a fresh workflow instance. Its defaults bind in the child context, which cannot implicitly access caller inputs, node results or runtime bindings. The child output is the task result. Only default execution publishes a named result in the parent. Explicit calls return results through `wait(taskId)` and may run concurrently.
 
-A step requires a non-blank `src`. An explicit relative path (`./` or `../`), absolute path or file URL ending in `.xml` references a workflow. File URLs use the decoded pathname. A workflow reference forbids `export`. Bare specifiers, including names ending in `.xml`, retain module resolution.
+A step requires a native module specifier. For an external scope, `src` must be an explicit relative path (`./` or `../`), absolute path or file URL ending in `.xml`. File URLs use the decoded pathname. A workflow reference forbids `export`. On steps, bare specifiers, including names ending in `.xml`, retain module resolution.
 
 For a module step, optional `export` selects one literal own name from the native module namespace and defaults to `default`. No property traversal, expression evaluation, class instantiation, argument adaptation or extra CommonJS export inference occurs. Missing or non-callable targets fail at execution.
 
@@ -242,14 +242,14 @@ case-sensitive. An unfilled slot contributes no nodes.
 
 ```xml
 <workflow>
-  <step id="work" src="./template.xml">
+  <scope id="work" src="./template.xml">
     <input name="value">100</input>
     <slot name="before"><step src="./prepare.mjs"/></slot>
     <step id="compute" src="./compute.mjs">
       <input name="value">input.value</input>
     </step>
     <slot name="after"><output>nodes.compute</output></slot>
-  </step>
+  </scope>
   <output>nodes.work</output>
 </workflow>
 ```
@@ -281,7 +281,7 @@ uses. XML imports take an explicit workflow path and a tag name in `as`.
 </workflow>
 ```
 
-The alias expands to a workflow step and uses the same arguments and slots.
+The alias expands to an external scope and uses the same arguments and slots.
 The compiler reads the template when it compiles a call. Each document has
 its own imports. Nested workflows declare their own extensions, and supplied
 slot content uses the imports in the document where it was written.

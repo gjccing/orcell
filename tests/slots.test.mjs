@@ -23,14 +23,14 @@ test("composes default and named slots in template order with optional empty slo
   const { source, run } = await project(t, {
     "root.xml": `<workflow>
       <input name="value">42</input>
-      <step id="work" src="./template.xml">
+      <scope id="work" src="./template.xml">
         <slot name="after"><output>nodes.process</output></slot>
         <input name="value">input.value + 1</input>
         <step id="process" src="./compute.mjs"><input name="n">nodes.prepare</input></step>
         <comment text="enabled"><slot name="before">
           <step id="prepare" src="./compute.mjs"><input name="n">input.value</input></step>
         </slot></comment>
-      </step>
+      </scope>
       <output>nodes.work</output>
     </workflow>`,
     "template.xml": `<workflow>
@@ -61,7 +61,8 @@ test("rejects undeclared and repeated slots, malformed declarations and JS step 
     ["template.xml", "<slot/>", "<slot/>", /Use unwrapped children/],
     ["x.mjs", '<slot name="x"/>', "", /Unknown element slot/],
   ]) {
-    await writeFile(source, `<workflow><step src="./${src}">${call}</step></workflow>`);
+    const tag = src.endsWith(".xml") ? "scope" : "step";
+    await writeFile(source, `<workflow><${tag} src="./${src}">${call}</${tag}></workflow>`);
     await writeFile(join(dir, "template.xml"), `<workflow>${template}</workflow>`);
     await assert.rejects(validateWorkflow(source), error =>
       expected.test(error.message) || error.issues?.some(issue => expected.test(issue.message)));
@@ -72,18 +73,18 @@ test("uses each XML origin for modules, contracts, imports and child references"
   const { dir, source, build } = await project(t, {
     "root.xml": `<workflow>
       <input name="secret">19</input>
-      <step id="first" src="./templates/template.xml">
+      <scope id="first" src="./templates/template.xml">
         <input name="value">input.secret</input>
         <step id="fromCaller" src="./local.mjs"><input name="v" schema="./value.json">input.value</input></step>
-        <step id="nested" src="./nested.xml"/>
+        <scope id="nested" src="./nested.xml"/>
         <slot name="out"><output name="provided" schema="./value.json">
           await import("./value.mjs").then(x => nodes.fromCaller + x.value + nodes.nested)
         </output></slot>
-      </step>
-      <step id="second" src="./templates/template.xml">
+      </scope>
+      <scope id="second" src="./templates/template.xml">
         <input name="value">5</input>
         <slot name="out"><output name="provided">input.value * 2</output></slot>
-      </step>
+      </scope>
       <output>[nodes.first, nodes.second]</output>
     </workflow>`,
     "templates/template.xml": `<workflow>
@@ -133,19 +134,19 @@ test("reports inserted source locations and rejects cycles through inserted refe
   const { source } = await project(t, {
     "root.xml": "<workflow/>",
     "templates/template.xml": "<workflow><slot/></workflow>",
-    "inner.xml": '<workflow><step src="./root.xml"/></workflow>',
+    "inner.xml": '<workflow><scope src="./root.xml"/></workflow>',
   });
   for (const [inserted, reason] of [
     ['<output schema="./absent.json">1</output>', /root.xml:3:\d+ schema \.\/absent.json/],
     ['<step src="./absent.mjs"/>', /root.xml:3:\d+.*absent.mjs/],
     ['<output>1 +</output>', /Invalid expression at .*root.xml:3:\d+/],
     ['<unknown/>', /root.xml:3:\d+: Unknown element unknown/],
-    ['<step src="./inner.xml"/>', /Circular workflow reference: .*root.xml -> .*template.xml -> .*inner.xml -> .*root.xml/],
+    ['<scope src="./inner.xml"/>', /Circular workflow reference: .*root.xml -> .*template.xml -> .*inner.xml -> .*root.xml/],
   ]) {
     await writeFile(source, `<workflow>
-      <step src="./templates/template.xml">
+      <scope src="./templates/template.xml">
         ${inserted}
-      </step>
+      </scope>
     </workflow>`);
     await assert.rejects(validateWorkflow(source, { resources: true }), reason);
   }
@@ -154,10 +155,10 @@ test("reports inserted source locations and rejects cycles through inserted refe
 test("permits finite nesting of the same template through authored slot content", async t => {
   const { run } = await project(t, {
     "root.xml": `<workflow>
-      <step id="outer" src="./template.xml">
-        <step id="inner" src="./template.xml"><output>27</output></step>
+      <scope id="outer" src="./template.xml">
+        <scope id="inner" src="./template.xml"><output>27</output></scope>
         <output>nodes.inner</output>
-      </step>
+      </scope>
       <output>nodes.outer</output>
     </workflow>`,
     "template.xml": "<workflow><slot/></workflow>",
@@ -167,9 +168,9 @@ test("permits finite nesting of the same template through authored slot content"
 
 test("detects recursive slot variants when the same template is reached through growing symlink paths", async t => {
   const { dir, source } = await project(t, {
-    "root.xml": '<workflow><step src="./templates/template.xml"/></workflow>',
+    "root.xml": '<workflow><scope src="./templates/template.xml"/></workflow>',
     "templates/template.xml": `<workflow>
-      <step src="./again/template.xml"><output>17</output></step>
+      <scope src="./again/template.xml"><output>17</output></scope>
       <slot/>
     </workflow>`,
   });

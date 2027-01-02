@@ -77,11 +77,9 @@ function xmlReferences(text) {
   const result = [];
   function visit(node) {
     if (node.tagName === "description" || node.tagName === "comment" && node.getAttribute("disabled") === "true") return;
-    if (node.tagName === "step") {
+    if (node.tagName === "step" || node.tagName === "scope" && node.hasAttribute("src")) {
       const specifier = node.getAttribute("src");
-      const local = /^(?:\.{1,2}[\\/]|\/|file:)/i.test(specifier ?? "");
-      const pathname = /^file:/i.test(specifier ?? "") ? decodeURIComponent(new URL(specifier).pathname) : specifier;
-      const kind = local && pathname?.endsWith(".xml") ? "workflow" : "step";
+      const kind = node.tagName === "scope" ? "workflow" : "step";
       result.push({ kind, specifier, line: node.lineNumber,
         ...(kind === "step" && { export: node.getAttribute("export") ?? "default" }) });
     }

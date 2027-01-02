@@ -2,7 +2,7 @@ import { serialize } from "node:v8";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { runWithoutRuntimeContext } from "../../kernel/runtime-binding.js";
-import type { StepNode, WorkflowNode } from "../../language/model.js";
+import type { ExternalScopeNode, WorkflowNode } from "../../language/model.js";
 import { transformWorkflowNode } from "../../language/transform.js";
 import { validateExpansionSource, validateWorkflowStructure, type StructureIssue } from "../../language/semantics.js";
 import { collectImports, expandExtensions } from "./extensions.js";
@@ -27,7 +27,7 @@ export async function readSource({ sourcePath }: { sourcePath: string }) {
 }
 
 // Fills are compiler data keyed by call site, outside the Core model.
-export type LoadedDefinition = { workflow: WorkflowNode; calls?: Map<StepNode, SlotFills>; composed?: boolean };
+export type LoadedDefinition = { workflow: WorkflowNode; calls?: Map<ExternalScopeNode, SlotFills>; composed?: boolean };
 
 export async function readModel(sourcePath: string, fills?: SlotFills): Promise<LoadedDefinition> {
   const { path, xml } = await readSource({ sourcePath });
@@ -50,10 +50,10 @@ async function compileDocument(path: string, xml: string, fills?: SlotFills): Pr
   });
   if (!result.ok) throw new WorkflowStructureError(path, result.issues);
 
-  const calls = new Map<StepNode, SlotFills>();
-  const workflow = transformWorkflowNode(root, path, (step, node) => {
+  const calls = new Map<ExternalScopeNode, SlotFills>();
+  const workflow = transformWorkflowNode(root, path, (scope, node) => {
     const args = pending.get(node);
-    if (args) calls.set(step, args);
+    if (args) calls.set(scope, args);
   });
   return { workflow, calls, composed: fills !== undefined || expanded !== document.root };
 }

@@ -1,11 +1,11 @@
 import { getAttribute, isBlank } from "./syntax.js";
-import { isWorkflowReference } from "./model.js";
 import type {
   ExecutableNode,
   InputDefinition,
   MetadataNode,
   OutputDefinition,
   ScopeNode,
+  ExternalScopeNode,
   StepNode,
   StepSource,
   WorkflowNode,
@@ -53,14 +53,14 @@ export function transformWorkflow(
   };
 }
 
-type OnStep = (step: StepNode, element: XmlElement) => void;
+type OnCall = (scope: ExternalScopeNode, element: XmlElement) => void;
 
 export function transformWorkflowNode(
   element: XmlElement,
   sourcePath: string,
-  onStep?: OnStep,
+  onCall?: OnCall,
 ): WorkflowNode {
-  const container = transformContainer(element, onStep);
+  const container = transformContainer(element, onCall);
   const workflow: WorkflowNode = {
     kind: "workflow",
     sourcePath,
@@ -73,8 +73,15 @@ export function transformWorkflowNode(
   return workflow;
 }
 
-function transformScope(element: XmlElement, onStep?: OnStep): ScopeNode {
-  const container = transformContainer(element, onStep);
+function transformScope(element: XmlElement, onCall?: OnCall): ScopeNode | ExternalScopeNode {
+  const src = getAttribute(element, "src");
+  if (src !== undefined) {
+    const scope: ExternalScopeNode = { kind: "scope", inputs: callInputs(element), source: { kind: "workflow", src } };
+    assignCallProperties(scope, element);
+    onCall?.(scope, element);
+    return scope;
+  }
+  const container = transformContainer(element, onCall);
   const scope: ScopeNode = {
     kind: "scope",
     inputs: container.inputs,
@@ -92,7 +99,7 @@ function transformScope(element: XmlElement, onStep?: OnStep): ScopeNode {
   return scope;
 }
 
-function transformStep(element: XmlElement): StepNode {
+function callInputs(element: XmlElement): InputDefinition[] {
   const inputs: InputDefinition[] = [];
   for (const child of expandCommentChildren(element.children)) {
     if (child.type === "element" && child.name === "input") {
@@ -100,12 +107,21 @@ function transformStep(element: XmlElement): StepNode {
     }
   }
 
+  return inputs;
+}
+
+function transformStep(element: XmlElement): StepNode {
   const step: StepNode = {
     kind: "step",
-    inputs,
+    inputs: callInputs(element),
     source: transformStepSource(element),
   };
 
+  assignCallProperties(step, element);
+  return step;
+}
+
+function assignCallProperties(step: StepNode | ExternalScopeNode, element: XmlElement) {
   const id = getAttribute(element, "id");
   if (id !== undefined) {
     step.id = id;
@@ -113,10 +129,9 @@ function transformStep(element: XmlElement): StepNode {
 
   assignLocation(step, element.location);
   assignMetadata(step, element);
-  return step;
 }
 
-function transformContainer(element: XmlElement, onStep?: OnStep): {
+function transformContainer(element: XmlElement, onCall?: OnCall): {
   inputs: InputDefinition[];
   children: ExecutableNode[];
   outputs: OutputDefinition[];
@@ -145,14 +160,12 @@ function transformContainer(element: XmlElement, onStep?: OnStep): {
     }
 
     if (child.name === "step") {
-      const step = transformStep(child);
-      onStep?.(step, child);
-      children.push(step);
+      children.push(transformStep(child));
       continue;
     }
 
     if (child.name === "scope") {
-      children.push(transformScope(child, onStep));
+      children.push(transformScope(child, onCall));
     }
   }
 
@@ -195,7 +208,6 @@ function transformOutput(element: XmlElement): OutputDefinition {
 
 function transformStepSource(element: XmlElement): StepSource {
   const src = getAttribute(element, "src")!;
-  if (isWorkflowReference(src)) return { kind: "workflow", src };
   const name = getAttribute(element, "export");
   return {
     kind: "external",

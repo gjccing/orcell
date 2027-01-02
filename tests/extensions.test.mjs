@@ -158,7 +158,7 @@ test("an attribute can wrap a call while its remaining attributes still transfor
         { tag: "task", name: "surround", transform: (node, { attribute }) => element("scope", [attr("id", attribute.value)], [
           node, element("output", [], [text("nodes.inner")]),
         ]) },
-        { tag: "step", name: "binding", transform: (node, { attribute }) => ({ ...node, attributes: [],
+        { tag: "scope", name: "binding", transform: (node, { attribute }) => ({ ...node, attributes: [],
           children: [element("input", [attr("name", "n")], [text(attribute.value)])] }) },
         { tag: "task", name: "value", transform: (node, { attribute }) => ({
           ...node, attributes: [...node.attributes, attr("binding", attribute.value)],
@@ -215,7 +215,7 @@ test("traces and rejects JS cycles, including cycles crossing an XML alias", asy
           newImport: node => ({ ...node, name: "import", attributes: [{ name: "src", value: "missing" }] }),
         },
         attributes: [
-          { tag: "step", name: "loop", transform: (node, { attribute }) => ({
+          { tag: "scope", name: "loop", transform: (node, { attribute }) => ({
             node: { ...node, name: "alias", attributes: [attribute] }, remove: ["src"],
           }) },
           { tag: "step", name: "drop", transform: () => ({ type: "element",
@@ -226,7 +226,7 @@ test("traces and rejects JS cycles, including cycles crossing an XML alias", asy
   });
   for (const [usage, expected] of [
     ["<a/>", /Recursive extension expansion: tag a -> tag b -> tag a/],
-    ['<alias loop=""/>', /Recursive extension expansion: attribute step.loop -> attribute step.loop/],
+    ['<alias loop=""/>', /Recursive extension expansion: attribute scope.loop -> attribute scope.loop/],
     ["<cyclic/>", /tag cyclic transformer returned a cyclic XML tree/],
     ["<duplicate/>", /tag duplicate transformer returned duplicate attribute "id"/],
     ["<asyncTag/>", /tag asyncTag transformer must return synchronously/],
