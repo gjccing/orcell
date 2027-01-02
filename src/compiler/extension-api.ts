@@ -22,6 +22,17 @@ export type TagTransformer = (
   node: ExtensionNode, source: ExtensionSource,
 ) => ExtensionNode | readonly ExtensionNode[];
 
+export type AttributeTransformer = (
+  node: ExtensionNode, source: ExtensionSource & { readonly attribute: ExtensionAttribute },
+) => ExtensionNode | { readonly node: ExtensionNode; readonly remove?: readonly string[] };
+
+export type AttributeExtension = {
+  readonly tag: string;
+  readonly name: string;
+  readonly transform: AttributeTransformer;
+};
+
 export type ExtensionModule = {
   readonly tags?: Readonly<Record<string, TagTransformer>>;
+  readonly attributes?: readonly AttributeExtension[];
 };

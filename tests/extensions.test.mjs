@@ -109,3 +109,86 @@ test("rejects JS tag registration conflicts and does not leak names into a secon
   await write("main.xml", '<workflow><import src="./extension.mjs"/><import src="./x.xml" as="sample"/></workflow>');
   await assert.rejects(validate(), /Conflicting extension tag "sample"/);
 });
+
+test("attributes compose on Core and custom tags in name order independent of XML order", async t => {
+  const { build, validate, write } = await project(t, {
+    "main.xml": "",
+    "extension.mjs": `
+      const text = value => ({ type: "text", value });
+      const edit = (node, op) => ({
+        type: "element", name: node.name, attributes: [],
+        children: [text(op(node.children[0].value))],
+      });
+      export default {
+        tags: { number: node => ({ ...node, name: "output" }) },
+        attributes: [
+          { tag: "number", name: "plus", transform: (node, { attribute }) =>
+            edit(node, value => "(" + value + ")+" + attribute.value) },
+          { tag: "number", name: "double", transform: node => edit(node, value => "(" + value + ")*2") },
+          { tag: "output", name: "triple", transform: node => edit(node, value => "(" + value + ")*3") },
+        ],
+      };
+    `,
+  });
+  for (const attrs of ['plus="1" double=""', 'double="" plus="1"']) {
+    await write("main.xml", `<workflow>
+      <import src="./extension.mjs"/>
+      <number name="custom" ${attrs}>3</number>
+      <output name="core" triple="">5</output>
+    </workflow>`);
+    await validate();
+    assert.deepEqual(await runWorkflow((await build()).entryPath, {}, { logPath: false }), { custom: 7, core: 15 });
+  }
+});
+
+test("an attribute can wrap a call while its remaining attributes still transform the original tag", async t => {
+  const { build } = await project(t, {
+    "main.xml": `<workflow>
+      <import src="./extension.mjs"/>
+      <import src="./template.xml" as="task"/>
+      <task id="inner" surround="outer" value="9"/>
+      <output>nodes.outer</output>
+    </workflow>`,
+    "template.xml": '<workflow><input name="n"/><output>input.n</output></workflow>',
+    "extension.mjs": `
+      const attr = (name, value) => ({ name, value });
+      const element = (name, attributes, children) => ({ type: "element", name, attributes, children });
+      const text = value => ({ type: "text", value });
+      export default { attributes: [
+        { tag: "task", name: "surround", transform: (node, { attribute }) => element("scope", [attr("id", attribute.value)], [
+          node, element("output", [], [text("nodes.inner")]),
+        ]) },
+        { tag: "step", name: "binding", transform: (node, { attribute }) => ({ ...node, attributes: [],
+          children: [element("input", [attr("name", "n")], [text(attribute.value)])] }) },
+        { tag: "task", name: "value", transform: (node, { attribute }) => ({
+          ...node, attributes: [...node.attributes, attr("binding", attribute.value)],
+        }) },
+      ] };
+    `,
+  });
+  assert.equal(await runWorkflow((await build()).entryPath, {}, { logPath: false }), 9);
+});
+
+test("rejects collision with built-in, duplicate and pending modifier registrations", async t => {
+  const { validate, write } = await project(t, {
+    "main.xml": '<workflow><import src="./extension.mjs"/></workflow>',
+  });
+  for (const [registrations, expected] of [
+    ['{ tag: "step", name: "src", transform: node => node }', /Invalid or reserved attribute "src"/],
+    ['{ tag: "unregistered", name: "x", transform: node => node }', /Unknown attribute target tag "unregistered"/],
+    ['{ tag: "output", name: "x", transform: node => node }, { tag: "output", name: "x", transform: node => node }',
+      /Conflicting attribute "x" for tag "output"/],
+  ]) {
+    // Each fixture uses a separate URL to respect Node's ESM cache.
+    const fresh = `extension-${expected.source.split(" ")[0]}.mjs`;
+    await write(fresh, `export default { attributes: [${registrations}] };`);
+    await write("main.xml", `<workflow><import src="./${fresh}"/></workflow>`);
+    await assert.rejects(validate(), expected);
+  }
+  await write("main.xml", '<workflow><import src="./pending.mjs"/><step a="" b="" src="./unit.mjs"/></workflow>');
+  await write("pending.mjs", `export default { attributes: [
+    { tag: "step", name: "a", transform: node => ({ node: { ...node, name: "scope" }, remove: ["src"] }) },
+    { tag: "step", name: "b", transform: node => node },
+  ] };`);
+  await assert.rejects(validate(), /attribute step.a conflicts with pending attribute "b"/);
+});

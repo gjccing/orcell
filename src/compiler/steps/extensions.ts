@@ -1,9 +1,9 @@
 import { runWithoutRuntimeContext } from "../../kernel/runtime-binding.js";
 import { expandCommentChildren, isDisabledComment } from "../../language/metadata.js";
 import { isWorkflowReference } from "../../language/model.js";
-import { CORE_ELEMENTS, METADATA_ELEMENTS, getAttribute, isBlank } from "../../language/syntax.js";
-import type { ExtensionChild, ExtensionModule, ExtensionNode, TagTransformer } from "../extension-api.js";
-import type { SourceLocation, XmlChild, XmlElement } from "../../language/xml.js";
+import { ALLOWED_ATTRIBUTES, CORE_ELEMENTS, METADATA_ELEMENTS, getAttribute, isBlank } from "../../language/syntax.js";
+import type { AttributeTransformer, ExtensionChild, ExtensionModule, ExtensionNode, ExtensionSource, TagTransformer } from "../extension-api.js";
+import type { SourceLocation, XmlAttribute, XmlChild, XmlElement } from "../../language/xml.js";
 import { resolveFromWorkflow, workflowModuleSpecifier } from "../../module-resolution.js";
 
 const reserved = new Set([...CORE_ELEMENTS, ...METADATA_ELEMENTS, "import", "slot"]);
@@ -17,6 +17,9 @@ function fail(path: string, node: { location?: SourceLocation }, message: string
 type Tag = { kind: "alias"; src: string; imported: XmlElement }
   | { kind: "js"; transform: TagTransformer; imported: XmlElement };
 
+type Attributes = Map<string, Map<string, AttributeTransformer>>;
+type AttributeImport = { imported: XmlElement; entries: readonly unknown[] };
+
 export async function expandExtensions(root: XmlElement, path: string): Promise<XmlElement> {
   if (root.name !== "workflow") return root;
   const imports = expandCommentChildren(root.children).filter(
@@ -25,6 +28,7 @@ export async function expandExtensions(root: XmlElement, path: string): Promise<
   if (!imports.length) return root;
 
   const tags = new Map<string, Tag>();
+  const attributeImports: AttributeImport[] = [];
   for (const node of imports) {
     const src = getAttribute(node, "src");
     const alias = getAttribute(node, "as");
@@ -43,21 +47,52 @@ export async function expandExtensions(root: XmlElement, path: string): Promise<
     } else {
       if (alias !== undefined) fail(path, node, "JavaScript imports do not accept as");
       const module = await loadModule(path, node, src);
-      if (module.tags === undefined) continue;
-      if (!isRecord(module.tags)) fail(path, node, "Extension tags must be an object");
-      for (const [name, transform] of Object.entries(module.tags)) {
-        if (typeof transform !== "function") fail(path, node, `Expected a transformer for tag "${name}"`);
-        registerTag(path, name, { kind: "js", transform, imported: node }, tags);
+      if (module.tags !== undefined) {
+        if (!isRecord(module.tags)) fail(path, node, "Extension tags must be an object");
+        for (const [name, transform] of Object.entries(module.tags)) {
+          if (typeof transform !== "function") fail(path, node, `Expected a transformer for tag "${name}"`);
+          registerTag(path, name, { kind: "js", transform, imported: node }, tags);
+        }
+      }
+      if (module.attributes !== undefined) {
+        if (!Array.isArray(module.attributes)) fail(path, node, "Extension attributes must be an array");
+        attributeImports.push({ imported: node, entries: module.attributes });
       }
     }
   }
-  return expand(root, tags, new Set(imports), path);
+  return expand(root, tags, registerAttributes(path, attributeImports, tags), new Set(imports), path);
 }
 
 function registerTag(path: string, name: string, tag: Tag, tags: Map<string, Tag>) {
   if (!namePattern.test(name) || reserved.has(name)) fail(path, tag.imported, `Invalid or reserved extension tag "${name}"`);
   if (tags.has(name)) fail(path, tag.imported, `Conflicting extension tag "${name}"`);
   tags.set(name, tag);
+}
+
+function registerAttributes(path: string, modules: AttributeImport[], tags: Map<string, Tag>): Attributes {
+  const targets: Attributes = new Map();
+  for (const { imported, entries } of modules) {
+    for (const registration of entries) {
+      if (!isRecord(registration) || typeof registration.tag !== "string"
+          || typeof registration.name !== "string" || typeof registration.transform !== "function") {
+        fail(path, imported, "Expected an attribute registration with tag, name and transform");
+      }
+      const { tag, name, transform } = registration;
+      if (!CORE_ELEMENTS.has(tag) && !tags.has(tag)) fail(path, imported, `Unknown attribute target tag "${tag}"`);
+      if (!namePattern.test(name) || name === "xmlns" || (CORE_ELEMENTS.has(tag) && ALLOWED_ATTRIBUTES[tag].has(name))) {
+        fail(path, imported, `Invalid or reserved attribute "${name}" for tag "${tag}"`);
+      }
+      let attributes = targets.get(tag);
+      if (!attributes) targets.set(tag, attributes = new Map());
+      if (attributes.has(name)) fail(path, imported, `Conflicting attribute "${name}" for tag "${tag}"`);
+      attributes.set(name, transform as AttributeTransformer);
+    }
+  }
+  return targets;
+}
+
+function compareAttributes(a: XmlAttribute, b: XmlAttribute) {
+  return a.name < b.name ? -1 : Number(a.name > b.name);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -82,50 +117,102 @@ async function loadModule(path: string, node: XmlElement, src: string): Promise<
   }
 }
 
-function expand(root: XmlElement, tags: Map<string, Tag>, imports: Set<XmlElement>, path: string): XmlElement {
+function expand(
+  root: XmlElement, tags: Map<string, Tag>, attributes: Attributes, imports: Set<XmlElement>, path: string,
+): XmlElement {
   const trails = new WeakMap<XmlElement, readonly string[]>();
 
   function visit(node: XmlChild): XmlChild[] {
     if (node.type !== "element" || isDisabledComment(node)) return [node];
     if (imports.has(node)) return [];
     if (node.name === "import") fail(path, node, "import is only allowed at the workflow root");
+    const modifiers = attributes.get(node.name);
+    const attribute = modifiers && node.attributes.filter(a => modifiers.has(a.name)).sort(compareAttributes)[0];
+    if (attribute) {
+      const transform = modifiers!.get(attribute.name)!;
+      const key = `attribute ${node.name}.${attribute.name}`;
+      return apply(node, key, (input, source) => transform(input, {
+        ...source, attribute: frozenAttribute(attribute),
+      }), attribute);
+    }
+
     const tag = tags.get(node.name);
-    if (tag?.kind === "js") return apply(node, tag.transform);
+    if (tag?.kind === "js") return apply(node, `tag ${node.name}`, tag.transform);
     if (tag?.kind === "alias") {
       if (getAttribute(node, "src") !== undefined) fail(path, node, `${node.name} does not accept attribute src`);
-      node = {
+      return visit({
         ...node, name: "step",
         attributes: [...node.attributes, { name: "src", value: tag.src, location: node.location }],
-      };
+      });
     }
     const children = node.children.flatMap(visit);
     return [{ ...node, children }];
   }
 
-  function apply(node: XmlElement, transform: TagTransformer): XmlChild[] {
-    const key = `tag ${node.name}`;
+  function apply(
+    node: XmlElement, key: string, transform: (input: ExtensionNode, source: ExtensionSource) => unknown,
+    attribute?: XmlAttribute,
+  ): XmlChild[] {
     const trail = trails.get(node) ?? [];
     if (trail.includes(key)) fail(path, node, `Recursive extension expansion: ${[...trail, key].join(" -> ")}`);
+    const next = [...trail, key];
     const originals = new WeakMap<object, XmlChild>();
-    const input = snapshot(node, originals) as ExtensionNode;
+    const prepared = attribute ? { ...node, attributes: node.attributes.filter(a => a !== attribute) } : node;
+    const input = snapshot(prepared, originals) as ExtensionNode;
     originals.delete(input); // A returned root is a new expansion of this node.
     const source = Object.freeze({ sourcePath: path, location: input.location });
-    let result: ReturnType<TagTransformer>;
+    let result: unknown;
     try {
       result = runWithoutRuntimeContext(() => transform(input, source));
     } catch (cause) {
       const message = cause instanceof Error ? cause.message : String(cause);
       return fail(path, node, `${key} transformer failed: ${message}`, cause);
     }
-    const outputs = Array.isArray(result) ? result : [result];
+    let remove: unknown;
+    if (attribute && isRecord(result) && "node" in result) {
+      remove = result.remove;
+      result = result.node;
+    }
+    const outputs = !attribute && Array.isArray(result) ? result : [result];
     const active = new Set<object>();
+    let continuations = 0;
     return outputs.flatMap(output => {
-      if (output?.type !== "element") fail(path, node, `${key} transformer must return Workflow elements`);
-      return visit(materialize(output));
+      const expanded = materialize(output);
+      if (expanded.type !== "element") fail(path, node, `${key} transformer must return Workflow elements`);
+      return visit(attribute ? keepAttributes(expanded) : expanded);
     });
+
+    function keepAttributes(expanded: XmlElement) {
+      if (continuations > 1 || (continuations && remove !== undefined)) {
+        fail(path, node, `${key} must preserve a single input node when wrapping it`);
+      }
+      if (continuations) return expanded;
+      if (remove !== undefined && (!Array.isArray(remove) || remove.some(name =>
+        !prepared.attributes.some(a => a.name === name)))) {
+        fail(path, node, `${key} remove must list existing unconsumed attributes`);
+      }
+      const dropped = new Set(remove as string[] | undefined);
+      const targets = attributes.get(node.name);
+      for (const { name } of prepared.attributes) {
+        if (targets?.has(name) && (expanded.name !== node.name || dropped.has(name))) {
+          fail(path, node, `${key} conflicts with pending attribute "${name}"`);
+        }
+      }
+      const inherited = new Map(prepared.attributes.filter(a => !dropped.has(a.name)).map(a => [a.name, a]));
+      for (const a of expanded.attributes) inherited.set(a.name, a);
+      const replacement = { ...expanded, attributes: [...inherited.values()] };
+      const inheritedTrail = trails.get(expanded);
+      if (inheritedTrail) trails.set(replacement, inheritedTrail);
+      return replacement;
+    }
 
     function materialize(output: unknown): XmlChild {
       if (!isRecord(output)) return fail(path, node, `${key} transformer returned an invalid XML node`);
+      if (attribute && output === input) {
+        continuations++;
+        trails.set(prepared, next);
+        return prepared;
+      }
       const original = originals.get(output);
       if (original) return original;
       const location = node.location;
@@ -147,13 +234,23 @@ function expand(root: XmlElement, tags: Map<string, Tag>, imports: Set<XmlElemen
       const expanded: XmlElement = {
         type: "element", name: output.name, attributes, children: output.children.map(materialize), location,
       };
-      trails.set(expanded, [...trail, key]);
+      trails.set(expanded, next);
       active.delete(output);
       return expanded;
     }
   }
 
-  return visit(root)[0] as XmlElement;
+  const expanded = visit(root);
+  if (expanded.length !== 1 || expanded[0].type !== "element") {
+    fail(path, root, "Expansion must produce a single workflow root");
+  }
+  return expanded[0];
+}
+
+function frozenAttribute(attribute: XmlAttribute) {
+  return Object.freeze({
+    ...attribute, location: attribute.location && Object.freeze({ ...attribute.location }),
+  });
 }
 
 function snapshot(node: XmlChild, originals: WeakMap<object, XmlChild>): ExtensionChild {
@@ -161,9 +258,7 @@ function snapshot(node: XmlChild, originals: WeakMap<object, XmlChild>): Extensi
   const copy: ExtensionChild = node.type === "element"
     ? {
       type: "element", name: node.name, location,
-      attributes: Object.freeze(node.attributes.map(attribute => Object.freeze({
-        ...attribute, location: attribute.location && Object.freeze({ ...attribute.location }),
-      }))),
+      attributes: Object.freeze([...node.attributes].sort(compareAttributes).map(frozenAttribute)),
       children: Object.freeze(node.children.map(child => snapshot(child, originals))),
     }
     : { ...node, location };

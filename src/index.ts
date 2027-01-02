@@ -20,5 +20,6 @@ export function startWorkflow(
 }
 
 export type {
-  ExtensionAttribute, ExtensionChild, ExtensionModule, ExtensionNode, ExtensionSource, TagTransformer,
+  AttributeExtension, AttributeTransformer, ExtensionAttribute, ExtensionChild, ExtensionModule,
+  ExtensionNode, ExtensionSource, TagTransformer,
 } from "./compiler/extension-api.js";
