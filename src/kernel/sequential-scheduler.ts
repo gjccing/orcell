@@ -11,7 +11,7 @@ import {
   taskBinding,
   type RuntimeOwner,
 } from "./runtime-binding.js";
-import type { Task } from "./task.js";
+import type { Task, TaskOutcome } from "./task.js";
 import type { TaskRegistry } from "./task-registry.js";
 
 export type InvokeOptions = { readonly failure?: "isolated" | "fail-fast" };
@@ -19,6 +19,7 @@ export type InvokeOptions = { readonly failure?: "isolated" | "fail-fast" };
 export type SequentialScheduler = {
   run(): Promise<void>;
   invoke(id: string, supplied: InputValues, options?: InvokeOptions): string;
+  settle(taskId: string): Promise<TaskOutcome>;
   wait(taskId: string): Promise<unknown>;
   releaseTask(taskId: string): void;
   cancel(taskId: string, reason?: unknown): Promise<void>;
@@ -48,6 +49,10 @@ export function createSequentialScheduler(
       throw new Error(`Unknown task id: ${taskId}`);
     }
     return task;
+  }
+
+  function settle(taskId: string): Promise<TaskOutcome> {
+    return requireTask(taskId).waitForOutcome();
   }
 
   return {
@@ -88,9 +93,9 @@ export function createSequentialScheduler(
       startManagedExecution(context, task, node, isolatedSupplied, getOwner);
       return task.taskId;
     },
+    settle,
     async wait(taskId) {
-      const task = requireTask(taskId);
-      const outcome = await task.waitForOutcome();
+      const outcome = await settle(taskId);
       if (outcome.status === "failed") {
         throw outcome.error;
       }

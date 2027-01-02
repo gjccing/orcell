@@ -8,10 +8,10 @@ import {
   bindRuntimeCallback,
   requireRuntimeContext,
 } from "./kernel/runtime-binding.js";
-
+import type { TaskOutcome } from "./kernel/task.js";
 import type { InvokeOptions } from "./kernel/sequential-scheduler.js";
 
-export type { InputValues, InvokeOptions };
+export type { InputValues, InvokeOptions, TaskOutcome };
 export type { ResourceCleanup, ResourceOutcome, ResourceRelease };
 
 function requireRunningBinding() {
@@ -52,6 +52,12 @@ export async function wait(taskId: string): Promise<unknown> {
   const binding = requireManageableBinding();
   rejectCurrentTask(taskId, binding.taskId, "wait for");
   return binding.scheduler.wait(taskId);
+}
+
+export async function settle(taskId: string): Promise<TaskOutcome> {
+  const binding = requireManageableBinding();
+  rejectCurrentTask(taskId, binding.taskId, "wait for");
+  return binding.scheduler.settle(taskId);
 }
 
 export function releaseTask(taskId: string): void {

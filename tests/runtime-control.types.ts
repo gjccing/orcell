@@ -62,3 +62,9 @@ export { createSequentialScheduler } from "../src/runtime.js";
 
 // @ts-expect-error public runtime module does not export runtime binding internals
 export { requireRuntimeContext } from "../src/runtime.js";
+
+import { settle, type TaskOutcome } from "../src/runtime.js";
+const settled: Promise<TaskOutcome> = settle(invoke("prepare", supplied, { failure: "isolated" }));
+void settled;
+// @ts-expect-error invocation policy is a closed union
+invoke("prepare", {}, { failure: "retry" });

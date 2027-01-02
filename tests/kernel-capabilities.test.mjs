@@ -106,3 +106,37 @@ test("external shutdown cancels an isolated task and drains its owner", async ()
   await assert.rejects(run, error => error.reason === "stop");
   assert.equal(owner.lifecycle.getStatus(), "cancelled");
 });
+
+test("settle exposes the recorded terminal state, copies results and forgets released IDs", async () => {
+  const owner = createWorkflowInstance("settle.xml");
+  const shared = new CancellationError("reason");
+  step(owner, "driver", async () => {
+    for (const name of ["success", "failure"]) runtime.unschedule(name);
+    const self = owner.tasks.listActive()[0].taskId;
+    await assert.rejects(runtime.settle(self), /current task/);
+    const failed = runtime.invoke("failure", {}, { failure: "isolated" });
+    const id = runtime.invoke("success");
+    const cancelled = runtime.invoke("success");
+    const pending = runtime.settle(cancelled);
+    await runtime.cancel(cancelled, shared);
+    const first = await runtime.settle(failed);
+    assert.equal(first.status, "failed");
+    assert.equal(first.error, shared);
+    await runtime.cancel(failed, shared);
+    assert.deepEqual(await runtime.settle(failed), first);
+    const a = await runtime.settle(id);
+    a.result.value = 0;
+    assert.deepEqual(await runtime.settle(id), { status: "completed", result: { value: 1 } });
+    for (const task of [failed, id, cancelled]) {
+      runtime.releaseTask(task);
+      await assert.rejects(runtime.settle(task), /Unknown task id/);
+    }
+    const outcome = await pending;
+    assert.equal(outcome.status, "cancelled");
+    assert.equal(outcome.reason, shared);
+  });
+  step(owner, "failure", () => { throw shared; });
+  step(owner, "success", () => ({ value: 1 }));
+  await owner.lifecycle.run();
+  assert.equal(owner.tasks.list().length, 1);
+});
