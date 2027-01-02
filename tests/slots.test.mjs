@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { buildWorkflow, runWorkflow, validateWorkflow } from "orcell";
+import { buildWorkflow, runWorkflow, startWorkflow, validateWorkflow } from "orcell";
+import { replayRunEvents } from "orcell/events";
 
 async function project(t, files) {
   const dir = await mkdtemp(join(tmpdir(), "orcell-slots-"));
@@ -65,4 +66,101 @@ test("rejects undeclared and repeated slots, malformed declarations and JS step 
     await assert.rejects(validateWorkflow(source), error =>
       expected.test(error.message) || error.issues?.some(issue => expected.test(issue.message)));
   }
+});
+
+test("uses each XML origin for modules, contracts, imports and child references", async t => {
+  const { dir, source, build } = await project(t, {
+    "root.xml": `<workflow>
+      <input name="secret">19</input>
+      <step id="first" src="./templates/template.xml">
+        <input name="value">input.secret</input>
+        <step id="fromCaller" src="./local.mjs"><input name="v" schema="./value.json">input.value</input></step>
+        <step id="nested" src="./nested.xml"/>
+        <slot name="out"><output name="provided" schema="./value.json">
+          await import("./value.mjs").then(x => nodes.fromCaller + x.value + nodes.nested)
+        </output></slot>
+      </step>
+      <step id="second" src="./templates/template.xml">
+        <input name="value">5</input>
+        <slot name="out"><output name="provided">input.value * 2</output></slot>
+      </step>
+      <output>[nodes.first, nodes.second]</output>
+    </workflow>`,
+    "templates/template.xml": `<workflow>
+      <input name="value"/>
+      <step id="fromTemplate" src="./local.mjs"><input name="v" schema="./value.json">
+        (await import("./value.mjs")).value
+      </input></step>
+      <slot/>
+      <output name="native" schema="./value.json">nodes.fromTemplate</output>
+      <output name="isolated">!Object.hasOwn(input, "secret")</output>
+      <slot name="out"/>
+    </workflow>`,
+    "nested.xml": "<workflow><output>100</output></workflow>",
+    "local.mjs": "export default ({ v }) => v + 1;",
+    "templates/local.mjs": "export default ({ v }) => v + '!';",
+    "value.mjs": "export const value = 2;",
+    "templates/value.mjs": "export const value = 'template';",
+    "value.json": '{"type":"integer"}',
+    "templates/value.json": '{"type":"string"}',
+  });
+  await validateWorkflow(source, { resources: true });
+  const { entryPath } = await build();
+  const logPath = join(dir, "slot.jsonl");
+  const handle = startWorkflow(entryPath, {}, { logPath });
+  assert.deepEqual(await handle.result, [
+    { native: "template!", isolated: true, provided: 122 },
+    { native: "template!", isolated: true, provided: 10 },
+  ]);
+  const live = handle.getRunSnapshot();
+  const replay = await replayRunEvents(logPath);
+  assert.equal(replay.status, "completed");
+  assert.equal(replay.definitionIdentity, live.definitionIdentity);
+  const definition = live.history.find(e => e.type === "workflow.definition");
+  const first = definition.nodes.find(n => n.nodeId === "first");
+  const second = definition.nodes.find(n => n.nodeId === "second");
+  assert.notEqual(first.childDefinitionIdentity, second.childDefinitionIdentity);
+  assert.equal(definition.nodes.find(n => n.nodeId === "fromCaller").sourcePath, source);
+  assert.equal(definition.nodes.find(n => n.nodeId === "fromCaller").definitionIdentity, first.childDefinitionIdentity);
+  assert.equal(definition.nodes.find(n => n.nodeId === "fromTemplate").sourcePath, join(dir, "templates/template.xml"));
+  await writeFile(source, (await readFile(source, "utf8")).replace("* 2", "* 3"));
+  const changed = startWorkflow((await build()).entryPath, {}, { logPath: false });
+  await changed.result;
+  assert.notEqual(changed.getRunSnapshot().definitionIdentity, live.definitionIdentity);
+});
+
+test("reports inserted source locations and rejects cycles through inserted references", async t => {
+  const { source } = await project(t, {
+    "root.xml": "<workflow/>",
+    "templates/template.xml": "<workflow><slot/></workflow>",
+    "inner.xml": '<workflow><step src="./root.xml"/></workflow>',
+  });
+  for (const [inserted, reason] of [
+    ['<output schema="./absent.json">1</output>', /root.xml:3:\d+ schema \.\/absent.json/],
+    ['<step src="./absent.mjs"/>', /root.xml:3:\d+.*absent.mjs/],
+    ['<output>1 +</output>', /Invalid expression at .*root.xml:3:\d+/],
+    ['<unknown/>', /root.xml\):3:\d+: Unknown element unknown/],
+    ['<step src="./inner.xml"/>', /Circular workflow reference: .*root.xml -> .*template.xml -> .*inner.xml -> .*root.xml/],
+  ]) {
+    await writeFile(source, `<workflow>
+      <step src="./templates/template.xml">
+        ${inserted}
+      </step>
+    </workflow>`);
+    await assert.rejects(validateWorkflow(source, { resources: true }), reason);
+  }
+});
+
+test("permits finite nesting of the same template through authored slot content", async t => {
+  const { run } = await project(t, {
+    "root.xml": `<workflow>
+      <step id="outer" src="./template.xml">
+        <step id="inner" src="./template.xml"><output>27</output></step>
+        <output>nodes.inner</output>
+      </step>
+      <output>nodes.outer</output>
+    </workflow>`,
+    "template.xml": "<workflow><slot/></workflow>",
+  });
+  assert.equal(await run(), 27);
 });

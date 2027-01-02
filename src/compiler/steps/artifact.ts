@@ -32,16 +32,14 @@ export async function writeArtifact({
     const entryUrl = pathToFileURL(entryPath).href;
     const contractedInputs = inputs.filter(input => input.schema !== undefined);
     if (contractedInputs.length) {
-      const labels = contractedInputs.map(input => [input.name, bindingLabel(entry.sourcePath, "input", input)]);
+      const labels = contractedInputs.map(input => [input.name, bindingLabel(input.location?.sourcePath ?? entry.sourcePath, "input", input)]);
       await writeFile(entryPath + ".inputs.json", JSON.stringify(labels));
     }
     for (const [digest, module] of schemas) {
       await writeFile(join(directory, `schema-${digest}.gen.mjs`), module);
     }
-    for (const [file, child] of children) {
-      await writeFile(join(directory, file), attachArtifactRegistration(child));
-    }
-    await writeFile(entryPath, attachArtifactRegistration(entry, inputs.map(i => i.name)));
+    for (const [file, child] of children) await writeModule(directory, file, child);
+    await writeModule(directory, ENTRY_FILENAME, entry, inputs.map(i => i.name));
 
     return {
       sourcePath: entry.sourcePath,
@@ -53,6 +51,13 @@ export async function writeArtifact({
     await rm(directory, { recursive: true, force: true });
     throw error;
   }
+}
+
+async function writeModule(directory: string, file: string, module: ModuleSource, inputNames?: string[]) {
+  for (const [name, origin] of module.origins ?? []) {
+    await writeFile(join(directory, name), attachArtifactRegistration(origin));
+  }
+  await writeFile(join(directory, file), attachArtifactRegistration(module, inputNames));
 }
 
 function attachArtifactRegistration(

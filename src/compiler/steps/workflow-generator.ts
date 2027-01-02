@@ -28,6 +28,8 @@ export type ExternalStepModuleReference = {
 export type WorkflowGeneratorOptions = {
   readonly contracts?: ReadonlyMap<string, string>;
   readonly child?: boolean;
+  readonly file?: string;
+  readonly composed?: boolean;
   readonly children?: ReadonlyMap<string, ChildDefinition>;
   readonly links?: ReadonlyMap<StepNode, string>;
   readonly runtimeModuleSpecifier: string;
@@ -36,7 +38,7 @@ export type WorkflowGeneratorOptions = {
   ) => string | URL;
 };
 
-export type ChildDefinition = Pick<GeneratedWorkflow, "sourcePath" | "definitionIdentity" | "catalog">;
+export type ChildDefinition = Pick<GeneratedWorkflow, "sourcePath" | "definitionIdentity" | "catalog" | "composed">;
 
 export type GeneratedWorkflow = {
   readonly catalog: readonly NodeInfo[];
@@ -44,7 +46,12 @@ export type GeneratedWorkflow = {
   readonly sourcePath: string;
   readonly entrySource: string;
   readonly modules: FunctionModulePlan;
+  readonly origins?: Map<string, SourceModule>;
+  readonly composed?: boolean;
 };
+
+export type SourceModule = { sourcePath: string; entrySource: string };
+type Origin = { file: string; namespace: string; declarations: string[]; resolvers?: true };
 
 type GenerationState = {
   readonly definitionIdentity: string;
@@ -53,6 +60,7 @@ type GenerationState = {
   readonly options: WorkflowGeneratorOptions;
   readonly declarations: string[];
   readonly catalog: NodeInfo[];
+  readonly origins: Map<string, Origin>;
 };
 
 export function generateWorkflow(
@@ -64,6 +72,14 @@ export function generateWorkflow(
   const modules = generateFunctionModules(workflow);
   const identity = createHash("sha256").update(JSON.stringify(workflow));
   for (const contract of options.contracts ?? []) identity.update(JSON.stringify(contract));
+  let composed = options.composed;
+  for (const [index, file] of [...(options.links?.values() ?? [])].entries()) {
+    const child = options.children?.get(file);
+    if (child && (options.composed || child.composed)) {
+      identity.update(JSON.stringify([index, child.definitionIdentity]));
+      composed = true;
+    }
+  }
   const state: GenerationState = {
     definitionIdentity: identity.digest("hex"),
     sourcePath: workflow.sourcePath,
@@ -72,6 +88,7 @@ export function generateWorkflow(
     declarations: [...new Set(options.contracts?.values())].map(digest =>
       `import schema_${digest} from "./schema-${digest}.gen.mjs";`),
     catalog: [],
+    origins: new Map(),
   };
 
   emitContainerBindings(
@@ -83,7 +100,10 @@ export function generateWorkflow(
   emitExecutableDeclarations(state, workflow.children, []);
 
   if (!options.child && options.children) {
+    const included = new Set<string>();
     for (const child of options.children.values()) {
+      if (included.has(child.definitionIdentity)) continue;
+      included.add(child.definitionIdentity);
       for (const node of child.catalog) state.catalog.push(node);
     }
   }
@@ -93,6 +113,9 @@ export function generateWorkflow(
     sourcePath: workflow.sourcePath,
     entrySource: renderEntryModule(workflow, state),
     modules,
+    ...(composed && { composed }),
+    ...(state.origins.size && { origins: new Map([...state.origins].map(([sourcePath, origin]) =>
+      [origin.file, { sourcePath, entrySource: origin.declarations.join("\n") }])) }),
   };
 }
 
@@ -164,7 +187,7 @@ function emitStepDeclarations(
 ): void {
   const id = identifier(path);
   state.declarations.push(
-    `const inputs_${id} = ${generateInputBindings(step.inputs, { sourcePath: state.sourcePath, contracts: state.options.contracts })};`,
+    `const inputs_${id} = ${generateInputBindings(step.inputs, bindingOptions(state))};`,
   );
   info.src = step.source.src;
   if (step.source.kind === "workflow") {
@@ -188,10 +211,10 @@ function emitContainerBindings(
   outputs: readonly OutputDefinition[],
 ): void {
   state.declarations.push(
-    `const inputs_${id} = ${generateInputBindings(inputs, { sourcePath: state.sourcePath, contracts: state.options.contracts })};`,
+    `const inputs_${id} = ${generateInputBindings(inputs, bindingOptions(state))};`,
   );
   state.declarations.push(
-    `const outputs_${id} = ${generateOutputBindings(outputs, { sourcePath: state.sourcePath, contracts: state.options.contracts })};`,
+    `const outputs_${id} = ${generateOutputBindings(outputs, bindingOptions(state))};`,
   );
 }
 
@@ -211,10 +234,51 @@ function renderStepModule(
     path: module.path,
   });
   const specifier = JSON.stringify(moduleHref(resolved));
+  if (module.sourcePath !== state.sourcePath) {
+    const origin = originModule(state, module.sourcePath);
+    if (!origin.resolvers) {
+      origin.declarations.push(
+        "export const resolve = specifier => import.meta.resolve(specifier);",
+        "export const load = specifier => import(specifier);",
+      );
+      origin.resolvers = true;
+    }
+    return `const module_${id} = {
+  resolve: () => ${origin.namespace}.resolve(${specifier}),
+  load: () => ${origin.namespace}.load(${specifier}),
+};`;
+  }
   return `const module_${id} = {
   resolve: () => import.meta.resolve(${specifier}),
   load: () => import(${specifier}),
 };`;
+}
+
+// Evaluators and module loaders keep native import semantics in a module
+// registered to their own logical XML parent, even inside a mixed definition.
+function originModule(state: GenerationState, sourcePath: string): Origin {
+  let origin = state.origins.get(sourcePath);
+  if (!origin) {
+    const index = state.origins.size;
+    const owner = (state.options.file ?? "workflow.gen.mjs").replace(/\.gen\.mjs$/, "");
+    origin = { file: `${owner}-origin-${index}.gen.mjs`, namespace: `origin_${index}`, declarations: [] };
+    state.origins.set(sourcePath, origin);
+    state.declarations.push(`import * as ${origin.namespace} from ${JSON.stringify("./" + origin.file)};`);
+  }
+  return origin;
+}
+
+function bindingOptions(state: GenerationState) {
+  return {
+    sourcePath: state.sourcePath,
+    contracts: state.options.contracts,
+    foreignEvaluator(source: string, sourcePath: string) {
+      const origin = originModule(state, sourcePath);
+      const name = `evaluate_${origin.declarations.length}`;
+      origin.declarations.push(`export const ${name} = ${source};`);
+      return `${origin.namespace}.${name}`;
+    },
+  };
 }
 
 function moduleHref(resolved: string | URL): string {

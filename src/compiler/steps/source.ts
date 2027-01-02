@@ -25,7 +25,7 @@ export async function readSource({ sourcePath }: { sourcePath: string }) {
 }
 
 // Fills are compiler data keyed by call site, outside the Core model.
-export type LoadedDefinition = { workflow: WorkflowNode; calls?: Map<StepNode, SlotFills> };
+export type LoadedDefinition = { workflow: WorkflowNode; calls?: Map<StepNode, SlotFills>; composed?: boolean };
 
 export async function readModel(sourcePath: string, fills?: SlotFills): Promise<LoadedDefinition> {
   const { path, xml } = await readSource({ sourcePath });
@@ -46,7 +46,7 @@ function compileDocument(path: string, xml: string, fills?: SlotFills): LoadedDe
     const args = pending.get(node);
     if (args) calls.set(step, args);
   });
-  return { workflow, calls };
+  return { workflow, calls, composed: fills !== undefined };
 }
 
 export function loadModel({ path, xml }: { path: string; xml: string }) {

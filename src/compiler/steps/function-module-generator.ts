@@ -1,3 +1,4 @@
+import type { SourceLocation } from "../../language/xml.js";
 import type {
   ExecutableNode,
   WorkflowNode,
@@ -12,6 +13,7 @@ export type ExternalFunctionModule = {
   readonly src: string;
   readonly export?: string;
   readonly sourcePath: string;
+  readonly location?: SourceLocation;
 };
 
 export type FunctionModule = ExternalFunctionModule;
@@ -49,7 +51,8 @@ function collectModules(
       modules.push({
         ...child.source,
         path: childIdentity,
-        sourcePath,
+        sourcePath: child.location?.sourcePath ?? sourcePath,
+        ...(child.location?.sourcePath && { location: child.location }),
         ...(child.id !== undefined && { id: child.id }),
       });
     }

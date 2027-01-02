@@ -92,7 +92,7 @@ export async function runCli(entry?: DirectEntry): Promise<void> {
       if (error instanceof WorkflowStructureError) {
         for (const { message, location } of error.issues) {
           const at = location ? `:${location.line}:${location.column}` : "";
-          console.error(`${error.sourcePath}${at}: ${message}`);
+          console.error(`${location?.sourcePath ?? error.sourcePath}${at}: ${message}`);
         }
       } else if (error instanceof XmlParseError && error.location) {
         console.error(`${process.argv[3]}:${error.location.line}:${error.location.column}: ${error.message}`);

@@ -6,6 +6,7 @@ import type { XmlChild, XmlElement } from "../../language/xml.js";
 export type SlotFills = Map<string, XmlChild[]>;
 
 function fail(path: string, node: XmlElement, message: string): never {
+  path = node.location?.sourcePath ?? path;
   const at = node.location ? `:${node.location.line}:${node.location.column}` : "";
   throw new Error(`${path}${at}: ${message}`);
 }
@@ -53,8 +54,9 @@ export function composeSlots(
     const src = node.name === "step" && getAttribute(node, "src");
     if (src && isWorkflowReference(src)) {
       const fills: SlotFills = new Map();
-      const { kept, payload } = partition(node.children, fills, path);
-      if (payload.length) fills.set("", payload);
+      const origin = node.location?.sourcePath ?? path;
+      const { kept, payload } = partition(node.children, fills, origin);
+      if (payload.length) fills.set("", payload.map(child => fromSource(child, origin)));
       const step = withChildren(node, kept);
       if (fills.size) calls.set(step, fills);
       return step;
@@ -79,7 +81,7 @@ function partition(children: XmlChild[], fills: SlotFills, path: string) {
       const name = slotName(path, child);
       if (!name) fail(path, child, "Use unwrapped children to fill the default slot");
       if (fills.has(name)) fail(path, child, `Duplicate fill for ${label(name)}`);
-      fills.set(name, child.children);
+      fills.set(name, child.children.map(node => fromSource(node, path)));
     } else if (child.name === "comment") {
       const nested = partition(child.children, fills, path);
       kept.push(withChildren(child, nested.kept));
@@ -95,4 +97,18 @@ function withChildren(node: XmlElement, children: XmlChild[]): XmlElement {
   return children.length === node.children.length && children.every((child, i) => child === node.children[i])
     ? node
     : { ...node, children };
+}
+
+// Only transplanted XML needs an explicit logical parent. Keep an earlier
+// origin when a supplied step, in turn, supplies nodes to another template.
+function fromSource(node: XmlChild, path: string): XmlChild {
+  const location = node.location && { sourcePath: path, ...node.location };
+  if (node.type !== "element") return { ...node, location };
+  return {
+    ...node, location,
+    attributes: node.attributes.map(attribute => ({
+      ...attribute, location: attribute.location && { sourcePath: path, ...attribute.location },
+    })),
+    children: node.children.map(child => fromSource(child, path)),
+  };
 }

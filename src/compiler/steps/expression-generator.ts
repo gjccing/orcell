@@ -9,20 +9,29 @@ export function generateExpressionEvaluator(expression: string): string {
   return wrapExpression(expression);
 }
 
-type Contracts = { sourcePath: string; contracts?: ReadonlyMap<string, string> };
+type BindingOptions = {
+  sourcePath: string;
+  contracts?: ReadonlyMap<string, string>;
+  foreignEvaluator?: (source: string, origin: string) => string;
+};
 
-function contractField(kind: string, binding: InputDefinition | OutputDefinition, options?: Contracts) {
+export function contractKey(binding: InputDefinition | OutputDefinition, sourcePath: string): string {
+  const origin = binding.location?.sourcePath;
+  return origin && origin !== sourcePath ? JSON.stringify([origin, binding.schema]) : binding.schema!;
+}
+
+function contractField(kind: string, binding: InputDefinition | OutputDefinition, options?: BindingOptions) {
   if (binding.schema === undefined) return "";
-  const digest = options?.contracts?.get(binding.schema);
+  const digest = options?.contracts?.get(contractKey(binding, options.sourcePath));
   if (!options || !digest) throw new Error(`Unresolved schema: ${binding.schema}`);
-  const label = bindingLabel(options.sourcePath, kind, binding);
+  const label = bindingLabel(binding.location?.sourcePath ?? options.sourcePath, kind, binding);
   const field = kind === "input" ? `label: ${JSON.stringify(label)}, ` : "";
   return `${field}validate: dataContract(schema_${digest}, ${JSON.stringify(label)}), `;
 }
 
 export function generateInputBindings(
   inputs: readonly InputDefinition[],
-  options?: Contracts,
+  options?: BindingOptions,
 ): string {
   if (inputs.length === 0) {
     return "[]";
@@ -38,7 +47,7 @@ export function generateInputBindings(
     return [
       "  {",
       `    ${contract}name: ${name},`,
-      `    ${bindingEvaluator(input.expression, input.location)}`,
+      `    ${bindingEvaluator(input.expression, input.location, options)}`,
       "  }",
     ].join("\n");
   });
@@ -48,14 +57,14 @@ export function generateInputBindings(
 
 export function generateOutputBindings(
   outputs: readonly OutputDefinition[],
-  options?: Contracts,
+  options?: BindingOptions,
 ): string {
   if (outputs.length === 0) {
     return "[]";
   }
 
   const entries = outputs.map((output) => {
-    const evaluate = contractField("output", output, options) + bindingEvaluator(output.expression, output.location);
+    const evaluate = contractField("output", output, options) + bindingEvaluator(output.expression, output.location, options);
     if (output.name === undefined) {
       return ["  {", `    ${evaluate}`, "  }"].join("\n");
     }
@@ -73,13 +82,14 @@ export function generateOutputBindings(
 
 // Only narrow a snapshot when every namespace access is statically known.
 // Calls, computed keys, whole namespaces and other syntax keep the full view.
-function bindingEvaluator(expression: string, location?: SourceLocation): string {
+function bindingEvaluator(expression: string, location?: SourceLocation, options?: BindingOptions): string {
   let body: Expression;
   try {
     body = assertValidExpression(expression);
   } catch (cause) {
     if (!location) throw cause;
-    throw new Error(`Invalid expression at ${location.line}:${location.column}`, { cause });
+    const file = location.sourcePath ? `${location.sourcePath}:` : "";
+    throw new Error(`Invalid expression at ${file}${location.line}:${location.column}`, { cause });
   }
   const keys = { input: new Set<string>(), nodes: new Set<string>() };
   function collect(node: Expression): boolean {
@@ -102,5 +112,10 @@ function bindingEvaluator(expression: string, location?: SourceLocation): string
   }
   const selection = collect(body)
     ? `keys: ${JSON.stringify({ input: [...keys.input], nodes: [...keys.nodes] })}, ` : "";
-  return `${selection}evaluate: ${wrapExpression(expression)}`;
+  let evaluator = wrapExpression(expression);
+  const origin = location?.sourcePath;
+  if (origin && options?.foreignEvaluator && origin !== options.sourcePath) {
+    evaluator = options.foreignEvaluator(evaluator, origin);
+  }
+  return `${selection}evaluate: ${evaluator}`;
 }

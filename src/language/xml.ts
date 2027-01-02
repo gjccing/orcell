@@ -9,6 +9,7 @@ import {
 export type SourceLocation = {
   line: number;
   column: number;
+  sourcePath?: string;
 };
 
 export type XmlAttribute = {
