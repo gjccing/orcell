@@ -160,3 +160,82 @@ test("cancelling under sink pressure settles pending work before the sink resume
   await assert.rejects(handle.result, CancellationError);
   assert.equal(written, handle.getRunSnapshot().sequence);
 });
+
+test("concurrent isolated scopes recover, fail or cancel during disposal with bounded records", async t => {
+  const { replayRunEvents } = await import("orcell/events");
+  const { cancel, defer, invoke, releaseTask, settle, unschedule } = await import("orcell/runtime");
+  const { createWorkflowInstance, createScopeInstance } = await import("../dist/kernel/container-instance.js");
+  const { startEntry } = await import("../dist/workflow-run.js");
+  const dir = await mkdtemp(join(tmpdir(), "orcell-isolation-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const rounds = 100;
+  const modes = ["recover", "propagate", "dispose", "cancel"];
+  const execution = Error("execution");
+  const cleanup = Error("cleanup");
+  let disposed = 0;
+  let ready, finish;
+  const handle = startEntry("stability.xml", {}, { logPath: join(dir, "run.jsonl"), historyLimit: 4 },
+    async (_, { trace, signal }) => {
+      const owner = createWorkflowInstance("stability.xml", trace);
+      owner.registry.register({ key: "driver", kind: "step", async execute() {
+        unschedule("operation");
+        for (let round = 0; round < rounds; round++) {
+          ready = Promise.withResolvers();
+          finish = Promise.withResolvers();
+          const ids = modes.map(mode => invoke("operation", { mode }, { failure: "isolated" }));
+          await ready.promise;
+          const cancelling = cancel(ids[3], "closing");
+          finish.resolve();
+          const [recovered, failed, disposal, cancelled] = await Promise.all(ids.map(settle));
+          await cancelling;
+          assert.deepEqual(recovered, { status: "completed", result: "ok" });
+          assert.equal(failed.status, "failed");
+          assert.equal(failed.error, execution);
+          assert.equal(disposal.status, "failed");
+          assert.equal(disposal.error, cleanup);
+          assert.equal(cancelled.status, "cancelled");
+          assert.equal(cancelled.reason.reason, "closing");
+          for (const id of ids) releaseTask(id);
+          assert.equal(owner.tasks.list().length, 1);
+          assert.equal(disposed, (round + 1) * modes.length);
+        }
+        return rounds;
+      } });
+      owner.registry.register({ key: "operation", id: "operation", kind: "scope", async execute({ mode }, signal) {
+        const child = createScopeInstance(owner, "operation");
+        child.registry.register({ key: "attempt", kind: "step", async execute() {
+          defer(async () => {
+            if (mode === "cancel") {
+              ready.resolve();
+              await finish.promise;
+            }
+            disposed++;
+            if (mode === "propagate" || mode === "dispose") throw cleanup;
+          });
+          unschedule("leaf");
+          const id = invoke("leaf", {}, { failure: "isolated" });
+          const failed = await settle(id);
+          releaseTask(id);
+          assert.equal(failed.status, "failed");
+          if (mode === "propagate") throw failed.error;
+        } });
+        child.registry.register({ key: "leaf", id: "leaf", kind: "step", execute() { throw execution; } });
+        try {
+          return await child.lifecycle.run({ signal, resolveOutput: () => "ok" });
+        } finally {
+          assert.equal(child.resources.hasActiveResources(), false);
+          assert.equal(child.tasks.list().length, 1);
+        }
+      } });
+      return owner.lifecycle.run({ signal, resolveOutput: () => rounds });
+    });
+  assert.equal(await handle.result, rounds);
+  const snapshot = handle.getRunSnapshot();
+  assert.equal(snapshot.status, "completed");
+  assert.equal(snapshot.totals.containers.failed, rounds * 2);
+  assert.equal(snapshot.totals.containers.cancelled, rounds);
+  assert.equal(snapshot.totals.tasks.failed, rounds * 7);
+  assert.equal(snapshot.tasks.length, 4);
+  assert.equal(snapshot.resources.length, 4);
+  assert.deepEqual(await replayRunEvents(handle.logPath, { limit: 4 }), snapshot);
+});

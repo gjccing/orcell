@@ -67,6 +67,27 @@ async function resources() {
   assert.equal((await handles[0]()).status, "released");
 }
 
+async function deferredResources() {
+  const owner = createWorkflowInstance("defer.xml");
+  const handles = [];
+  const samples = [];
+  const start = await heap();
+  owner.registry.register({ key: "setup", kind: "step", execute() {
+    for (let i = 0; i < 10000; i++) {
+      const data = Array(256).fill(i);
+      if (i % 100 === 0) samples.push(new WeakRef(data));
+      handles.push(runtime.defer(cleanup(data)));
+    }
+    assert.equal(owner.resources.hasActiveResources(), true);
+    assert.equal(owner.resources.hasRetainedResources(), false);
+  } });
+  await owner.lifecycle.run();
+  assert.equal(owner.resources.hasActiveResources(), false);
+  const bytes = await heap() - start;
+  console.log({ deferredHandles: handles.length, bytes, cleanupSamplesHeld: samples.filter(r => r.deref()).length });
+  assert.equal((await handles[0]()).status, "released");
+}
+
 async function callback() {
   const owner = createWorkflowInstance("callback.xml");
   let late;
@@ -128,6 +149,7 @@ for (const release of verify ? [true] : [false, true]) {
   await tasks(2000, 32768, release);
 }
 await resources();
+if (runtime.defer) await deferredResources();
 const { late, context } = await callback();
 await heap();
 console.log({ contextHeld: !!context.deref() });
