@@ -6,7 +6,7 @@ import { dirname, isAbsolute, resolve } from "node:path";
 import type { ExecutableNode, InputDefinition, OutputDefinition, ScopeNode, StepNode, WorkflowNode } from "../../language/model.js";
 import { resolveFromWorkflow } from "../../module-resolution.js";
 import { runWithoutRuntimeContext } from "../../kernel/runtime-binding.js";
-import { readModel, WorkflowStructureError } from "./source.js";
+import { readModel, WorkflowStructureError, type LoadedDefinition } from "./source.js";
 import { generateWorkflow, type ChildDefinition, type ExternalStepModuleReference, type GeneratedWorkflow } from "./workflow-generator.js";
 import { XmlParseError, type SourceLocation } from "../../language/xml.js";
 
@@ -69,7 +69,7 @@ export async function resolveDependencies({ root, resources }: { root: Uint8Arra
 }
 
 export async function walkDefinitions(
-  root: WorkflowNode, load: typeof readModel, onChild: (definition: Definition) => Promise<void>,
+  root: LoadedDefinition, load: typeof readModel, onChild: (definition: Definition) => Promise<void>,
 ) {
   type Dependency = { canonical: string; file: string; children: Dependency[] };
   const completed = new Map<string, Dependency>();
@@ -87,10 +87,11 @@ export async function walkDefinitions(
     path.pop();
   }
 
-  async function visit(workflow: WorkflowNode, dependencies: Dependency[]): Promise<Definition> {
+  async function visit(definition: LoadedDefinition, dependencies: Dependency[]): Promise<Definition> {
+    const { workflow, calls } = definition;
     const links = new Map<StepNode, string>();
     for (const step of references(workflow.children)) {
-      if (workflow === root && !active.size) active.add(await realpath(root.sourcePath));
+      if (definition === root && !active.size) active.add(await realpath(workflow.sourcePath));
       let target = step.source.src;
       try {
         target = /^file:/i.test(target) ? resolve(fileURLToPath(new URL(target)))
@@ -99,7 +100,9 @@ export async function walkDefinitions(
         if (active.has(canonical)) {
           throw new Error(`Circular workflow reference: ${[...active, canonical].join(" -> ")}`);
         }
-        let dependency = completed.get(target);
+        const fills = calls?.get(step);
+        const key = fills ? JSON.stringify([target, [...fills]]) : target;
+        let dependency = completed.get(key);
         if (dependency) {
           checkCached(dependency, new Set(), []);
         } else {
@@ -108,11 +111,11 @@ export async function walkDefinitions(
           }
           active.add(canonical);
           const nested: Dependency[] = [];
-          const child = await visit(await load(target), nested);
+          const child = await visit(await load(target, fills), nested);
           await onChild(child);
           active.delete(canonical);
           dependency = { file: child.file, canonical, children: nested };
-          completed.set(target, dependency);
+          completed.set(key, dependency);
         }
         links.set(step, dependency.file);
         dependencies.push(dependency);
@@ -120,7 +123,7 @@ export async function walkDefinitions(
         throw new Error(`${workflow.sourcePath}${at(step.location)} -> ${target}${diagnostic(cause)}`, { cause });
       }
     }
-    const file = workflow === root ? "workflow.gen.mjs" : `child-${completed.size}.gen.mjs`;
+    const file = definition === root ? "workflow.gen.mjs" : `child-${completed.size}.gen.mjs`;
     return { file, workflow, links };
   }
   return visit(root, []);

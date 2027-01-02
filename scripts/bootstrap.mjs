@@ -24,7 +24,7 @@ async function emit(entry) {
   const root = await load(resolve("src", entry + ".xml"));
   const files = new Map();
   async function generate({ file, workflow, links }) {
-    const child = workflow !== root;
+    const child = workflow !== root.workflow;
     const sourcePath = local("src", workflow.sourcePath);
     const output = sourcePath.replace(/\.xml$/, child ? ".child.mjs" : ".gen.mjs");
     const parent = dirname(output);

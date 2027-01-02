@@ -53,11 +53,14 @@ export function transformWorkflow(
   };
 }
 
+type OnStep = (step: StepNode, element: XmlElement) => void;
+
 export function transformWorkflowNode(
   element: XmlElement,
   sourcePath: string,
+  onStep?: OnStep,
 ): WorkflowNode {
-  const container = transformContainer(element);
+  const container = transformContainer(element, onStep);
   const workflow: WorkflowNode = {
     kind: "workflow",
     sourcePath,
@@ -70,8 +73,8 @@ export function transformWorkflowNode(
   return workflow;
 }
 
-function transformScope(element: XmlElement): ScopeNode {
-  const container = transformContainer(element);
+function transformScope(element: XmlElement, onStep?: OnStep): ScopeNode {
+  const container = transformContainer(element, onStep);
   const scope: ScopeNode = {
     kind: "scope",
     inputs: container.inputs,
@@ -113,7 +116,7 @@ function transformStep(element: XmlElement): StepNode {
   return step;
 }
 
-function transformContainer(element: XmlElement): {
+function transformContainer(element: XmlElement, onStep?: OnStep): {
   inputs: InputDefinition[];
   children: ExecutableNode[];
   outputs: OutputDefinition[];
@@ -142,12 +145,14 @@ function transformContainer(element: XmlElement): {
     }
 
     if (child.name === "step") {
-      children.push(transformStep(child));
+      const step = transformStep(child);
+      onStep?.(step, child);
+      children.push(step);
       continue;
     }
 
     if (child.name === "scope") {
-      children.push(transformScope(child));
+      children.push(transformScope(child, onStep));
     }
   }
 

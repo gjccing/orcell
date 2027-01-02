@@ -1,10 +1,11 @@
-import { deserialize, serialize } from "node:v8";
+import { serialize } from "node:v8";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
-import type { WorkflowNode } from "../../language/model.js";
-import { transformWorkflow, transformWorkflowNode } from "../../language/transform.js";
+import type { StepNode, WorkflowNode } from "../../language/model.js";
+import { transformWorkflowNode } from "../../language/transform.js";
 import { validateWorkflowStructure, type StructureIssue } from "../../language/semantics.js";
-import { parseXml, type XmlDocument } from "../../language/xml.js";
+import { composeSlots, type SlotFills } from "./slots.js";
+import { parseXml, type XmlElement } from "../../language/xml.js";
 
 export class WorkflowStructureError extends Error {
   readonly sourcePath: string;
@@ -23,33 +24,38 @@ export async function readSource({ sourcePath }: { sourcePath: string }) {
   return { path, xml: await readFile(path, "utf8") };
 }
 
-// A graph traversal needs the current child model before it can continue.
-export async function readModel(sourcePath: string): Promise<WorkflowNode> {
+// Fills are compiler data keyed by call site, outside the Core model.
+export type LoadedDefinition = { workflow: WorkflowNode; calls?: Map<StepNode, SlotFills> };
+
+export async function readModel(sourcePath: string, fills?: SlotFills): Promise<LoadedDefinition> {
   const { path, xml } = await readSource({ sourcePath });
-  const result = transformWorkflow(parseXml(xml), path);
+  return compileDocument(path, xml, fills);
+}
+
+function compileDocument(path: string, xml: string, fills?: SlotFills): LoadedDefinition {
+  const document = parseXml(xml);
+  const pending = new Map<XmlElement, SlotFills>();
+  const root = composeSlots(document.root, path, fills, pending);
+  const result = validateWorkflowStructure({
+    ...document, root, children: document.children.map(node => node === document.root ? root : node),
+  });
   if (!result.ok) throw new WorkflowStructureError(path, result.issues);
-  return result.model;
+
+  const calls = new Map<StepNode, SlotFills>();
+  const workflow = transformWorkflowNode(root, path, (step, node) => {
+    const args = pending.get(node);
+    if (args) calls.set(step, args);
+  });
+  return { workflow, calls };
 }
 
-export function parse({ xml }: { xml: string }) {
-  // The immutable parse tree fans out to two consumers. Copy its bytes
-  // through the kernel instead of rewalking every XML node at each boundary.
-  return serialize(parseXml(xml));
-}
-
-type Source = { document: Uint8Array; path: string };
-
-export function validateStructure({ document, path }: Source) {
-  const result = validateWorkflowStructure(deserialize(document));
-  if (!result.ok) throw new WorkflowStructureError(path, result.issues);
-}
-
-export function transform({ document, path }: Source) {
-  return packModel(transformWorkflowNode((deserialize(document) as XmlDocument).root, path));
+export function loadModel({ path, xml }: { path: string; xml: string }) {
+  const { workflow, calls } = compileDocument(path, xml);
+  return packModel(workflow, calls);
 }
 
 // Only declaration order and contract labels are needed outside the graph.
-export function packModel(workflow: WorkflowNode) {
+export function packModel(workflow: WorkflowNode, calls?: Map<StepNode, SlotFills>) {
   const inputs = workflow.inputs.map(({ name, schema, location }) => ({ name, schema, location }));
-  return { inputs, encoded: serialize(workflow) };
+  return { inputs, encoded: serialize({ workflow, calls } satisfies LoadedDefinition) };
 }
