@@ -1,14 +1,14 @@
 import { deserialize, serialize } from "node:v8";
 import { access, constants, realpath, stat } from "node:fs/promises";
 import { isBuiltin } from "node:module";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { dirname, isAbsolute, resolve } from "node:path";
 import type { ExecutableNode, InputDefinition, OutputDefinition, ScopeNode, StepNode, WorkflowNode } from "../../language/model.js";
-import { resolveFromWorkflow } from "../../module-resolution.js";
+import { resolveFromWorkflow, workflowModuleSpecifier } from "../../module-resolution.js";
 import { runWithoutRuntimeContext } from "../../kernel/runtime-binding.js";
 import { readModel, WorkflowStructureError, type LoadedDefinition } from "./source.js";
 import { contractKey } from "./expression-generator.js";
-import { generateWorkflow, type ChildDefinition, type ExternalStepModuleReference, type GeneratedWorkflow } from "./workflow-generator.js";
+import { generateWorkflow, type ChildDefinition, type GeneratedWorkflow } from "./workflow-generator.js";
 import { XmlParseError, type SourceLocation } from "../../language/xml.js";
 
 function* references(children: ExecutableNode[]): Generator<StepNode> {
@@ -174,7 +174,8 @@ function generateDefinition(
 ) {
   return generateWorkflow(workflow, {
     runtimeModuleSpecifier: new URL("../../generated-runtime.js", import.meta.url).href,
-    resolveExternalStepModule, contracts, links, children, child, file, composed,
+    resolveExternalStepModule: ({ src }) => workflowModuleSpecifier(src),
+    contracts, links, children, child, file, composed,
   });
 }
 
@@ -186,19 +187,6 @@ export function generate({ definition, contracts, children, resources }: {
 }) {
   const { sourcePath, entrySource, origins, modules } = generateDefinition(deserialize(definition), contracts, children, false);
   return { module: { sourcePath, entrySource, origins }, modules: resources ? modules : undefined };
-}
-
-function resolveExternalStepModule(
-  reference: ExternalStepModuleReference,
-): string {
-  const { src } = reference;
-  if (isAbsolute(src)) return pathToFileURL(src).href;
-  if (/^\.{1,2}(?:[\\/]|$)/.test(src)) {
-    // Keep the specifier relative for host loaders, escaping literal filename
-    // characters that URL resolution would interpret or strip.
-    return src.replace(/[%?#\s]/gu, encodeURIComponent);
-  }
-  return src;
 }
 
 export async function validateResources({ modules }: { modules?: GeneratedWorkflow["modules"] }) {
@@ -216,7 +204,7 @@ export async function validateResources({ modules }: { modules?: GeneratedWorkfl
 async function validateModule(step: GeneratedWorkflow["modules"]["modules"][number]) {
   // Static host resolution must not inherit the compiler task's runtime fallback.
   const url = runWithoutRuntimeContext(() =>
-    resolveFromWorkflow(resolveExternalStepModule(step), step.sourcePath));
+    resolveFromWorkflow(workflowModuleSpecifier(step.src), step.sourcePath));
   if (isBuiltin(url)) return;
   if (url.startsWith("node:")) throw new Error(`Unknown Node.js built-in: ${url}`);
   if (!url.startsWith("file:")) {

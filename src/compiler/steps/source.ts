@@ -4,6 +4,7 @@ import { resolve } from "node:path";
 import type { StepNode, WorkflowNode } from "../../language/model.js";
 import { transformWorkflowNode } from "../../language/transform.js";
 import { validateWorkflowStructure, type StructureIssue } from "../../language/semantics.js";
+import { expandExtensions } from "./extensions.js";
 import { composeSlots, type SlotFills } from "./slots.js";
 import { parseXml, type XmlElement } from "../../language/xml.js";
 
@@ -32,10 +33,11 @@ export async function readModel(sourcePath: string, fills?: SlotFills): Promise<
   return compileDocument(path, xml, fills);
 }
 
-function compileDocument(path: string, xml: string, fills?: SlotFills): LoadedDefinition {
+async function compileDocument(path: string, xml: string, fills?: SlotFills): Promise<LoadedDefinition> {
   const document = parseXml(xml);
   const pending = new Map<XmlElement, SlotFills>();
-  const root = composeSlots(document.root, path, fills, pending);
+  const expanded = await expandExtensions(document.root, path);
+  const root = composeSlots(expanded, path, fills, pending);
   const result = validateWorkflowStructure({
     ...document, root, children: document.children.map(node => node === document.root ? root : node),
   });
@@ -49,8 +51,8 @@ function compileDocument(path: string, xml: string, fills?: SlotFills): LoadedDe
   return { workflow, calls, composed: fills !== undefined };
 }
 
-export function loadModel({ path, xml }: { path: string; xml: string }) {
-  const { workflow, calls } = compileDocument(path, xml);
+export async function loadModel({ path, xml }: { path: string; xml: string }) {
+  const { workflow, calls } = await compileDocument(path, xml);
   return packModel(workflow, calls);
 }
 

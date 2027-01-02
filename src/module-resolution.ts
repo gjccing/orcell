@@ -1,5 +1,6 @@
 import { realpathSync } from "node:fs";
 import { registerHooks } from "node:module";
+import { isAbsolute } from "node:path";
 import { pathToFileURL } from "node:url";
 export { registerGeneratedModules } from "./kernel/module-hooks.js";
 
@@ -18,6 +19,15 @@ export function resolveFromWorkflow(specifier: string, sourcePath: string): stri
   } finally {
     hook.deregister();
   }
+}
+
+export function workflowModuleSpecifier(src: string): string {
+  if (isAbsolute(src)) return pathToFileURL(src).href;
+  if (/^\.{1,2}(?:[\\/]|$)/.test(src)) {
+    // Preserve relative host lookups and literal filename characters.
+    return src.replace(/[%?#\s]/gu, encodeURIComponent);
+  }
+  return src;
 }
 
 // import.meta.main was added after the minimum supported Node 22.15.
