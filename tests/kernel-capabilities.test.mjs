@@ -244,3 +244,41 @@ test("isolated module failure leaves cleanup with the enclosing container", asyn
   await owner.lifecycle.run();
   assert.equal(closed, true);
 });
+
+test("conditional background calls race, cancel one loser and publish only the default result", async () => {
+  const owner = createWorkflowInstance("race.xml");
+  const gates = new Map(["slow", "fast", "other"].map(name => [name, Promise.withResolvers()]));
+  const started = Promise.withResolvers();
+  const calls = [];
+  step(owner, "driver", async () => {
+    const ids = new Map();
+    for (const lane of ["slow", "skip", "fast", "other"]) {
+      if (lane !== "skip") ids.set(lane, runtime.invoke("work", { lane }));
+    }
+    await started.promise;
+    const race = Promise.race(["slow", "fast"].map(async name => [name, await runtime.wait(ids.get(name))]));
+    gates.get("fast").resolve();
+    const winner = await race;
+    await runtime.cancel(ids.get("slow"), "lost race");
+    assert.equal((await runtime.settle(ids.get("slow"))).reason.reason, "lost race");
+    gates.get("other").resolve();
+    const results = [winner, await runtime.wait(ids.get("other"))];
+    for (const id of ids.values()) runtime.releaseTask(id);
+    assert.deepEqual(Object.keys(owner.context.snapshot().nodes), []);
+    return results;
+  });
+  step(owner, "work", async ({ lane = "default" }, signal) => {
+    calls.push(lane);
+    if (lane !== "default") {
+      if (calls.length === 3) started.resolve();
+      const gate = gates.get(lane);
+      signal.addEventListener("abort", gate.resolve, { once: true });
+      try { await gate.promise; } finally { signal.removeEventListener("abort", gate.resolve); }
+    }
+    return lane;
+  });
+  await owner.lifecycle.run();
+  assert.deepEqual(calls, ["slow", "fast", "other", "default"]);
+  assert.deepEqual({ ...owner.context.snapshot().nodes }, { driver: [["fast", "fast"], "other"], work: "default" });
+  assert.equal(owner.tasks.list().length, 2);
+});
