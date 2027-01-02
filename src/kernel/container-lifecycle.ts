@@ -292,7 +292,7 @@ export function createContainerLifecycle(
         continue;
       }
 
-      if (resources.hasActiveResources()) {
+      if (resources.hasRetainedResources()) {
         await waitForWake();
         continue;
       }

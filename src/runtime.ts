@@ -81,15 +81,23 @@ export function getSignal(): AbortSignal {
   return requireRuntimeContext().signal;
 }
 
-export function retain(cleanup: ResourceCleanup): ResourceRelease {
+function registerCleanup(cleanup: ResourceCleanup, keepsAlive: boolean): ResourceRelease {
   const binding = requireRuntimeContext();
   if (binding.lifecycle.getStatus() !== "running") {
-    throw new Error("Cannot retain a resource unless the owner is running");
+    throw new Error("Cannot register cleanup unless the owner is running");
   }
   if (typeof cleanup !== "function") {
     throw new Error("Resource cleanup must be a function");
   }
-  return binding.resources.retain(bindRuntimeCallback(cleanup));
+  return binding.resources.retain(bindRuntimeCallback(cleanup), keepsAlive);
+}
+
+export function retain(cleanup: ResourceCleanup): ResourceRelease {
+  return registerCleanup(cleanup, true);
+}
+
+export function defer(cleanup: ResourceCleanup): ResourceRelease {
+  return registerCleanup(cleanup, false);
 }
 
 export function bindCallback<TThis, TArgs extends unknown[], TResult>(

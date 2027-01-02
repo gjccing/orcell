@@ -140,3 +140,54 @@ test("settle exposes the recorded terminal state, copies results and forgets rel
   await owner.lifecycle.run();
   assert.equal(owner.tasks.list().length, 1);
 });
+
+test("deferred cleanup drains once after output and cannot admit new work", async () => {
+  const owner = createWorkflowInstance("defer.xml");
+  const gate = Promise.withResolvers();
+  const entered = Promise.withResolvers();
+  let release;
+  let calls = 0;
+  step(owner, "register", () => {
+    assert.throws(() => runtime.defer(1), /function/);
+    const signal = runtime.getSignal();
+    release = runtime.defer(async () => {
+      calls++;
+      assert.equal(runtime.getSignal(), signal);
+      assert.throws(() => runtime.defer(() => {}), /running/);
+      entered.resolve();
+      await gate.promise;
+    });
+  });
+  const run = owner.lifecycle.run({ resolveOutput() {
+    assert.equal(calls, 0);
+    assert.equal(owner.resources.hasActiveResources(), true);
+    return 10;
+  } });
+  await entered.promise;
+  assert.equal(owner.lifecycle.getStatus(), "closing");
+  const early = release();
+  gate.resolve();
+  assert.equal(await run, 10);
+  assert.equal(await early, await release());
+  assert.equal(calls, 1);
+  assert.equal(owner.resources.hasActiveResources(), false);
+});
+
+test("deferred cleanup shares failure precedence on normal, failed and cancelled exits", async () => {
+  for (const mode of ["success", "fail", "cancel"]) {
+    const owner = createWorkflowInstance("precedence.xml");
+    const cleanup = Error("dispose");
+    const execution = Error("work");
+    const controller = new AbortController();
+    let calls = 0;
+    step(owner, "acquire", () => {
+      runtime.defer(() => { calls++; throw cleanup; });
+      if (mode === "fail") throw execution;
+      if (mode === "cancel") controller.abort("external");
+    });
+    await assert.rejects(owner.lifecycle.run({ signal: controller.signal }),
+      error => error === (mode === "fail" ? execution : cleanup));
+    assert.equal(calls, 1);
+    assert.equal(owner.resources.hasActiveResources(), false);
+  }
+});

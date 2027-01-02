@@ -41,7 +41,7 @@ type EventData =
   | (ContainerInfo & { type: "container.started" | "container.draining" |
       `container.${Terminal}` | "output.started" | `output.${Terminal}`; durationMs?: number })
   | { type: "resource.retained" | "resource.releasing" | "resource.released" | "resource.failed";
-      instanceId: string; resourceId: number; taskId?: string; durationMs?: number }
+      instanceId: string; resourceId: number; keepsAlive?: boolean; taskId?: string; durationMs?: number }
   | (TaskIdentity & { type: "stdout" | "stderr"; level: ConsoleLevel; text: string; parentTaskId?: string })
   | (TaskIdentity & { type: "context.node.committed"; nodeId: string })
   | (ContainerInfo & { type: "container.returned" })
@@ -289,11 +289,11 @@ export function createTrace(entryPath: string, options: ObservationOptions, moni
           if (!parentInstanceId && outcome.status === "cancelled") rootCancellation = outcome;
           emit({ ...fields, type: `container.${outcome.status}`, durationMs: performance.now() - start }, outcome.status === "completed" ? undefined : outcome);
         },
-        retain(resourceId: number) {
+        retain(resourceId: number, keepsAlive = true) {
           const taskId = getRuntimeContext()?.taskId;
           const resource = { instanceId, resourceId, ...(taskId && { taskId }) };
           let releasing = 0;
-          emit({ ...resource, type: "resource.retained" });
+          emit({ ...resource, type: "resource.retained", ...(!keepsAlive && { keepsAlive }) });
           return {
             release() {
               releasing = performance.now();

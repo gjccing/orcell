@@ -12,9 +12,10 @@ export type ResourceOutcome =
 export type ResourceRelease = () => Promise<ResourceOutcome>;
 
 export type ResourceRegistry = {
-  retain(cleanup: ResourceCleanup): ResourceRelease;
+  retain(cleanup: ResourceCleanup, keepsAlive?: boolean): ResourceRelease;
 
   hasActiveResources(): boolean;
+  hasRetainedResources(): boolean;
 
   waitForChange(): Promise<void>;
 
@@ -31,6 +32,7 @@ type ResourceState = "active" | "releasing" | "released" | "failed";
 
 type ResourceRecord = {
   readonly cleanup: ResourceCleanup;
+  readonly keepsAlive: boolean;
   state: ResourceState;
   readonly order: number;
   readonly observation?: ReturnType<ContainerTrace["retain"]>;
@@ -50,6 +52,7 @@ function createRelease(current: ResourceRelease | ResourceOutcome): ResourceRele
 export function createResourceRegistry(trace?: ContainerTrace): ResourceRegistry {
   const resources = new Set<ResourceRecord>();
   let nextOrder = 0;
+  let retained = 0;
   let failure: { order: number; reason: unknown } | undefined;
   let admissionClosed = false;
   let pendingChange = false;
@@ -95,6 +98,7 @@ export function createResourceRegistry(trace?: ContainerTrace): ResourceRegistry
 
     record.observation?.end(outcome);
     resources.delete(record);
+    if (record.keepsAlive) retained--;
     const pause = !admissionClosed && trace?.backpressure();
     if (pause) void pause.then(() => record.resolve(outcome));
     else record.resolve(outcome);
@@ -112,16 +116,16 @@ export function createResourceRegistry(trace?: ContainerTrace): ResourceRegistry
     void executeCleanup(record);
   }
 
-  function createRecord(cleanup: ResourceCleanup): ResourceRecord {
+  function createRecord(cleanup: ResourceCleanup, keepsAlive: boolean): ResourceRecord {
     let resolve!: (outcome: ResourceOutcome) => void;
     const completion = new Promise<ResourceOutcome>((res) => {
       resolve = res;
     });
 
     const record: ResourceRecord = {
-      cleanup,
+      cleanup, keepsAlive,
       state: "active",
-      observation: trace?.retain(nextOrder),
+      observation: trace?.retain(nextOrder, keepsAlive),
       order: nextOrder++,
       resolve,
       release: createRelease(() => {
@@ -134,12 +138,13 @@ export function createResourceRegistry(trace?: ContainerTrace): ResourceRegistry
   }
 
   return {
-    retain(cleanup) {
+    retain(cleanup, keepsAlive = true) {
       if (admissionClosed) {
         throw new Error("Cannot retain a resource after admission is closed");
       }
 
-      const record = createRecord(cleanup);
+      const record = createRecord(cleanup, keepsAlive);
+      if (keepsAlive) retained++;
       resources.add(record);
       notifyChange();
       return record.release;
@@ -147,6 +152,10 @@ export function createResourceRegistry(trace?: ContainerTrace): ResourceRegistry
 
     hasActiveResources() {
       return resources.size > 0;
+    },
+
+    hasRetainedResources() {
+      return retained > 0;
     },
 
     waitForChange() {

@@ -787,10 +787,12 @@ test("public runtime API export contains only confirmed functions", async () => 
   assert.deepEqual(Object.keys(runtime).sort(), [
     "bindCallback",
     "cancel",
+    "defer",
     "getSignal",
     "invoke",
     "releaseTask",
     "retain",
+    "settle",
     "unschedule",
     "wait",
   ]);
