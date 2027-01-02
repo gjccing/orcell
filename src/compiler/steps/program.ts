@@ -77,6 +77,7 @@ export async function walkDefinitions(
   const completed = new Map<string, Dependency>();
   const active = new Map<string, string>();
   const origins = new Map<string, string>();
+  const activeSites = new Set<string>();
 
   // A previously compiled subtree can contain a symlink to a new caller.
   function checkCached(node: Dependency, visited: Set<Dependency>, path: string[]) {
@@ -123,11 +124,23 @@ export async function walkDefinitions(
           if (!(await stat(target)).isFile()) {
             throw new Error("Workflow source is not a regular file");
           }
+          // Template-owned calls are produced afresh on every load, before
+          // substitution. Re-entering their lexical site can grow new fills
+          // indefinitely. Transplanted calls consume an already finite tree.
+          const location = scope.location;
+          const site = slots && location && !location.sourcePath
+            ? JSON.stringify([origins.get(workflow.sourcePath), location.line, location.column, canonical])
+            : undefined;
+          if (site && activeSites.has(site)) {
+            throw new Error(`Circular workflow reference: ${[...active.values(), canonical].join(" -> ")}`);
+          }
+          if (site) activeSites.add(site);
           active.set(activeKey, canonical);
           const nested: Dependency[] = [];
           const child = await visit(await load(target, fills), nested);
           await onChild(child);
           active.delete(activeKey);
+          if (site) activeSites.delete(site);
           dependency = { file: child.file, canonical, key: activeKey, children: nested };
           completed.set(key, dependency);
         }

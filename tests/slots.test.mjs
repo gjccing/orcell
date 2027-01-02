@@ -177,3 +177,37 @@ test("detects recursive slot variants when the same template is reached through 
   await symlink(".", join(dir, "templates/again"));
   await assert.rejects(validateWorkflow(source), /Circular workflow reference: .*root.xml -> .*template.xml -> .*template.xml/);
 });
+
+test("rejects a template-generated recursive call whose slot changes on every load", async t => {
+  const { source, build } = await project(t, {
+    "root.xml": '<workflow><scope src="./template.xml"/></workflow>',
+    "template.xml": '<workflow><import src="./vary.mjs"/><slot/><again/></workflow>',
+    "vary.mjs": `
+      let n = 0;
+      export default { tags: { again(node) {
+        if (++n > 8) throw Error("fixture stop");
+        return { ...node, name: "scope", attributes: [{ name: "src", value: "./template.xml" }],
+          children: [{ ...node, name: "scope", attributes: [{ name: "id", value: "v" + n }] }] };
+      } } };
+    `,
+  });
+  for (const compile of [() => validateWorkflow(source), build]) {
+    await assert.rejects(compile(), /template\.xml:1:\d+ -> .*Circular workflow reference/);
+  }
+});
+
+test("finite generated caller nesting may share one source position and one template", async t => {
+  const { run } = await project(t, {
+    "root.xml": '<workflow><import src="./finite.mjs"/><nest/></workflow>',
+    "template.xml": '<workflow><slot/></workflow>',
+    "finite.mjs": `export default { tags: { nest(node) {
+      const output = value => ({ ...node, name: "output", children: [{ type: "text", value }] });
+      const call = children => ({ ...node, name: "scope",
+        attributes: [{ name: "id", value: "x" }, { name: "src", value: "./template.xml" }], children });
+      let children = [output("42")];
+      for (let i = 0; i < 5; i++) children = [call(children), output("nodes.x")];
+      return children;
+    } } };`,
+  });
+  assert.equal(await run(), 42);
+});

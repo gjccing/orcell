@@ -94,7 +94,13 @@ and then passes the result through the same language validator and transform.
 
 Dependencies retain a logical path for resolution and a canonical path for
 cycle detection. Compilation reuse also keys on the filling content and its
-origins. Distinct fills can produce different child definitions for one
+origins. When compilation would load another variant, a template-owned
+call with fills is checked against active reference sites by canonical source,
+lexical position and canonical target. Calls transplanted from caller slots
+consume the caller's finite tree, even when nested calls share a template
+and source position. The check covers compiler graph traversal. Host code
+executed by a JavaScript transformer must itself return.
+Distinct fills can produce different child definitions for one
 template path. The ordinary child workflow calling convention still owns
 argument transfer, Context isolation, resource lifetime and tracing.
 
