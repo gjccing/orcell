@@ -8,6 +8,7 @@ import {
   WorkflowStructureError,
   XmlParseError,
   CancellationError,
+  type ExtensionModule,
   type InputValues,
   type WorkflowArtifact,
   type WorkflowEvent,
@@ -98,3 +99,24 @@ void total;
 handle.abort("stop");
 // @ts-expect-error a handle's identity cannot be overwritten
 handle.runId = "other";
+
+const extension = {
+  tags: {
+    sample(node, source) {
+      const origin: string = source.sourcePath;
+      void origin;
+      // @ts-expect-error the compiler provides an immutable input tree
+      node.children.push({ type: "text", value: "42" });
+      return { ...node, name: "output", children: [{ type: "text", value: "42" }] };
+    },
+  },
+  attributes: [{
+    tag: "step", name: "replace",
+    transform(node, { attribute }) {
+      const value: string = attribute.value;
+      void value;
+      return { node: { ...node, name: "scope" }, remove: ["src"] };
+    },
+  }],
+} satisfies ExtensionModule;
+void extension;

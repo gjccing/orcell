@@ -16,14 +16,47 @@ async function install(t) {
       npm_config_offline: "true", npm_config_cache: join(cwd, ".npm"),
     },
   }).trim();
-  await writeFile(join(cwd, "package.json"), '{"name":"host","type":"module","private":true}');
+  await writeFile(join(cwd, "package.json"), JSON.stringify({
+    name: "host", type: "module", private: true, imports: { "#compiler-extension": "@host/functions/extension" },
+  }));
   const functions = join(cwd, "functions");
   await mkdir(functions);
   await writeFile(join(functions, "package.json"), JSON.stringify({
     name: "@host/functions", version: "1.0.0", type: "module",
-    exports: { "./math": { host: "./math.js", default: "./wrong.js" } },
+    exports: {
+      "./math": { host: "./math.js", default: "./wrong.js" },
+      "./extension": { host: "./extension.js", default: "./wrong.js" },
+    },
   }));
   await writeFile(join(functions, "math.js"), "export const double = ({ n }) => n * 2;");
+  await writeFile(join(functions, "extension.js"), `
+    const attr = (name, value) => ({ name, value });
+    const valueOf = (node, name) => node.attributes.find(a => a.name === name)?.value;
+    const text = value => ({ type: "text", value });
+    const input = (name, value) => ({ type: "element", name: "input", attributes: [attr("name", name)],
+      children: [text(value)] });
+    const adjust = op => (node, { attribute }) => ({ ...node, attributes: [
+      ...node.attributes.filter(a => a.name !== "base"),
+      attr("base", String(op(Number(valueOf(node, "base")), Number(attribute.value)))),
+    ] });
+    export default {
+      tags: {
+        amount: node => ({
+          ...node, name: "step",
+          attributes: [attr("id", valueOf(node, "id")), attr("src", "./extension-business.js")],
+          children: [input("value", "input.n + " + valueOf(node, "base"))],
+        }),
+      },
+      attributes: [
+        { tag: "amount", name: "multiply", transform: adjust((a, b) => a * b) },
+        { tag: "amount", name: "increment", transform: adjust((a, b) => a + b) },
+        { tag: "step", name: "offset", transform: (node, { attribute }) => ({ ...node,
+          children: node.children.map(child => child.type === "element" && valueOf(child, "name") === "value"
+            ? input("value", child.children[0].value + " + " + attribute.value) : child),
+        }) },
+      ],
+    };
+  `);
   // Use real tarballs from the frozen install so the test needs no registry.
   const installed = execFileSync("pnpm", ["list", "--prod", "--depth", "Infinity", "--parseable"],
     { encoding: "utf8" }).trim().split(/\r?\n/);
@@ -48,6 +81,7 @@ test("a packed local install exposes the CLI and library in an existing project"
   `), "host");
 
   await t.test("installed CLI, global CLI, direct artifact and library agree", () => acceptance(cwd));
+  await t.test("installed extensions preserve execution and replay without the compiler inputs", () => extensionAcceptance(cwd));
 });
 
 async function acceptance(cwd) {
@@ -144,6 +178,112 @@ async function acceptance(cwd) {
       if (mode === "fail") assert.equal(events.at(-1).error, "host failure");
       const comparable = events.map(({ type, sequence, definitionIdentity, nodeKey, stepIdentity, text }) =>
         ({ type, sequence, definitionIdentity, nodeKey, stepIdentity, text }));
+      expected ??= comparable;
+      assert.deepEqual(comparable, expected);
+    }
+  }
+}
+
+async function extensionAcceptance(cwd) {
+  const files = {
+    "extension.xml": `<workflow>
+      <description>Installed extension composition</description>
+      <import src="#compiler-extension"/>
+      <import src="./templates/pipeline.xml" as="pipeline"/>
+      <input name="n"/><input name="mode"/><input name="secret">42</input>
+      <comment disabled="true" text="ignored"><import src="missing-extension"/><unused/></comment>
+      <pipeline id="job">
+        <input name="n">input.n</input><input name="mode">input.mode</input>
+        <slot name="before">
+          <amount id="first" base="2" multiply="2" increment="1"/>
+        </slot>
+        <comment text="nested call">
+          <step id="nested" src="./nested.xml">
+            <input name="n">nodes.first</input><input name="mode">input.mode</input>
+          </step>
+        </comment>
+        <slot name="after"><output>[nodes.first, nodes.nested, !Object.hasOwn(input, "secret")]</output></slot>
+      </pipeline>
+      <output>nodes.job</output>
+    </workflow>`,
+    "templates/pipeline.xml": `<workflow>
+      <input name="n"/><input name="mode"/>
+      <slot name="before"/><slot/><slot name="after"/>
+    </workflow>`,
+    "nested.xml": `<workflow>
+      <import src="#compiler-extension"/>
+      <input name="n"/><input name="mode"/>
+      <step id="last" src="./extension-business.js" offset="3">
+        <input name="value">input.n</input><input name="mode">input.mode</input>
+      </step>
+      <output>nodes.last</output>
+    </workflow>`,
+    "extension-business.js": `
+      import { writeFileSync } from "node:fs";
+      import { retain } from "orcell/runtime";
+      writeFileSync("extension-business-loaded", "");
+      export default ({ value, mode }) => {
+        if (mode === "cancel") {
+          const timer = setInterval(() => {}, 1000);
+          retain(() => clearInterval(timer));
+          setImmediate(() => process.kill(process.pid, "SIGINT"));
+        }
+        return value;
+      };
+    `,
+    "extension-library.mjs": `
+      import assert from "node:assert/strict";
+      import { startWorkflow } from "orcell";
+      import { replayRunEvents } from "orcell/events";
+      const input = JSON.parse(process.argv[3]);
+      const handle = startWorkflow(process.argv[2], input);
+      process.once("SIGINT", () => handle.abort("SIGINT"));
+      console.error("Log: " + handle.logPath);
+      try { console.log(JSON.stringify(await handle.result)); }
+      catch { process.exitCode = handle.getRunSnapshot().status === "cancelled" ? 130 : 1; }
+      assert.deepEqual(await replayRunEvents(handle.logPath), handle.getRunSnapshot());
+      assert.equal(input.n, 4);
+    `,
+  };
+  await mkdir(join(cwd, "templates"));
+  for (const [name, content] of Object.entries(files)) await writeFile(join(cwd, name), content);
+  const local = join(cwd, "node_modules/orcell/bin/orcell.mjs");
+  const node = (status, ...args) => {
+    const run = spawnSync(process.execPath, args, {
+      cwd, encoding: "utf8", timeout: 15000, env: { ...process.env, NODE_OPTIONS: "--conditions=host" },
+    });
+    assert.equal(run.status, status, run.error?.message ?? run.stderr);
+    return run;
+  };
+  node(0, local, "validate", "extension.xml", "--resources");
+  const entry = node(0, local, "build", "extension.xml").stdout.trim();
+  await assert.rejects(readFile(join(cwd, "extension-business-loaded")), { code: "ENOENT" });
+
+  const modes = [["ok", 0, "completed"], ["cancel", 130, "cancelled"]];
+  const cli = new Map(modes.map(([mode, status]) => [
+    mode, node(status, local, "exec", "extension.xml", "--input", JSON.stringify({ mode, n: 4 })),
+  ]));
+  for (const compiled of ["extension.xml", "nested.xml", "templates/pipeline.xml",
+    "node_modules/@host/functions/extension.js"]) {
+    await rm(join(cwd, compiled));
+  }
+  for (const [mode, status, terminal] of modes) {
+    const input = JSON.stringify({ mode, n: 4 });
+    const direct = node(status, entry, "--input", input);
+    const library = node(status, "extension-library.mjs", entry, input);
+    let expected;
+    for (const { stdout, stderr } of [cli.get(mode), direct, library]) {
+      assert.equal(stdout, status ? "" : "[10,13,true]\n");
+      const path = stderr.match(/^Log: (.+)$/m)[1];
+      const events = (await readFile(path, "utf8")).trim().split("\n").map(line => JSON.parse(line));
+      assert.equal(events.at(-1).type, "workflow." + terminal);
+      assert.equal(new Set(events.map(event => event.runId)).size, 1);
+      assert.equal(events.filter(event => event.type === "workflow.started").length, 1);
+      assert.equal(events.filter(event => event.type === "workflow.definition").length, 1);
+      assert.equal(events.filter(event => event.type === "task.started").length, 4);
+      assert.equal(events.some(event => event.type === "resource.released"), mode === "cancel");
+      const comparable = events.map(({ type, sequence, definitionIdentity, nodeKey }) =>
+        ({ type, sequence, definitionIdentity, nodeKey }));
       expected ??= comparable;
       assert.deepEqual(comparable, expected);
     }
