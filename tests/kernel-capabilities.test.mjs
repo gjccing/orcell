@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import * as runtime from "orcell/runtime";
 import { CancellationError } from "../dist/kernel/cancellation.js";
-import { createWorkflowInstance } from "../dist/kernel/container-instance.js";
+import { createScopeInstance, createWorkflowInstance } from "../dist/kernel/container-instance.js";
 
 function step(owner, id, execute) {
   owner.registry.register({ key: id, id, kind: "step", execute });
@@ -190,4 +190,57 @@ test("deferred cleanup shares failure precedence on normal, failed and cancelled
     assert.equal(calls, 1);
     assert.equal(owner.resources.hasActiveResources(), false);
   }
+});
+
+test("scope settlement bounds acquire, release and fallback across setup failure", async () => {
+  const owner = createWorkflowInstance("finally.xml");
+  const events = [];
+  const error = Error("setup failed");
+  step(owner, "driver", async () => {
+    runtime.unschedule("operation");
+    const id = runtime.invoke("operation", {}, { failure: "isolated" });
+    try {
+      return await runtime.wait(id);
+    } catch (reason) {
+      assert.equal(reason, error);
+      events.push("fallback");
+      return 42;
+    } finally {
+      runtime.releaseTask(id);
+      events.push("finally");
+    }
+  });
+  owner.registry.register({ key: "operation", id: "operation", kind: "scope", execute(_, signal) {
+    const child = createScopeInstance(owner, "operation");
+    step(child, "setup", () => {
+      events.push("acquire");
+      runtime.defer(async () => {
+        await new Promise(resolve => setImmediate(resolve));
+        events.push("release");
+      });
+      throw error;
+    });
+    step(child, "later", () => events.push("later"));
+    return child.lifecycle.run({ signal });
+  } });
+  assert.equal(await owner.lifecycle.run({ resolveOutput: () => owner.context.snapshot().nodes.driver }), 42);
+  assert.deepEqual(events, ["acquire", "release", "fallback", "finally"]);
+});
+
+test("isolated module failure leaves cleanup with the enclosing container", async () => {
+  const owner = createWorkflowInstance("step-resource.xml");
+  let closed = false;
+  step(owner, "driver", async () => {
+    runtime.unschedule("work");
+    const id = runtime.invoke("work", {}, { failure: "isolated" });
+    assert.equal((await runtime.settle(id)).status, "failed");
+    runtime.releaseTask(id);
+    assert.equal(closed, false);
+  });
+  step(owner, "work", () => {
+    runtime.defer(() => { closed = true; });
+    throw Error("work");
+  });
+  await owner.lifecycle.run();
+  assert.equal(closed, true);
 });
