@@ -1,5 +1,6 @@
 import type { ContainerTrace } from "./observability.js";
 import {
+  executingScopes,
   isRecordedCancellationFailure,
   toCancellationError,
   type CancellationError,
@@ -424,6 +425,7 @@ export function createContainerLifecycle(
         commitTerminal("completed");
         return isolated;
       } finally {
+        if (primaryFailure && signal && executingScopes.has(signal)) executingScopes.set(signal, "failed");
         unsubscribeRegistries();
         if (signal !== undefined) {
           signal.removeEventListener("abort", onAbort);

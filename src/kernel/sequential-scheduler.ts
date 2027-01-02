@@ -1,4 +1,4 @@
-import { isCancellationFailure } from "./cancellation.js";
+import { executingScopes, isCancellationFailure } from "./cancellation.js";
 import { cloneIsolated, type Context } from "./context.js";
 import {
   snapshotInputValues,
@@ -178,6 +178,7 @@ async function executeTask(
   }
 
   task.start();
+  if (node.kind === "scope") executingScopes.set(task.signal, "running");
 
   try {
     const result = await executeNode(task, node, supplied, getOwner);
@@ -202,12 +203,14 @@ async function executeTask(
     }
     task.complete(isolated);
   } catch (error) {
-    if (isCancellationFailure(error, task.signal)) {
+    if (executingScopes.get(task.signal) !== "failed" && isCancellationFailure(error, task.signal)) {
       finishCancelledTask(task);
       return;
     }
     failRunningTask(task, error);
     throw error;
+  } finally {
+    if (node.kind === "scope") executingScopes.delete(task.signal);
   }
 }
 

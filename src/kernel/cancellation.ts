@@ -1,3 +1,8 @@
+// A scope can finish draining after its caller aborts with the very error
+// the child already recorded. Carry its lifecycle decision across that await.
+// Entries exist only while the scheduler executes the corresponding scope.
+export const executingScopes = new WeakMap<AbortSignal, "running" | "failed">();
+
 export class CancellationError extends Error {
   readonly reason: unknown;
 

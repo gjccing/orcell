@@ -282,3 +282,31 @@ test("conditional background calls race, cancel one loser and publish only the d
   assert.deepEqual({ ...owner.context.snapshot().nodes }, { driver: [["fast", "fast"], "other"], work: "default" });
   assert.equal(owner.tasks.list().length, 2);
 });
+
+test("cancelling with the same error during scope disposal preserves its confirmed failure", async () => {
+  const owner = createWorkflowInstance("scope-race.xml");
+  const error = new CancellationError("module failure");
+  const disposing = Promise.withResolvers();
+  const disposed = Promise.withResolvers();
+  step(owner, "driver", async () => {
+    runtime.unschedule("child");
+    const id = runtime.invoke("child", {}, { failure: "isolated" });
+    await disposing.promise;
+    const stopped = runtime.cancel(id, error);
+    disposed.resolve();
+    await stopped;
+    const outcome = await runtime.settle(id);
+    runtime.releaseTask(id);
+    assert.equal(outcome.status, "failed");
+    assert.equal(outcome.error, error);
+  });
+  owner.registry.register({ key: "child", id: "child", kind: "scope", execute(_, signal) {
+    const child = createScopeInstance(owner, "child");
+    step(child, "work", () => {
+      runtime.defer(() => { disposing.resolve(); return disposed.promise; });
+      throw error;
+    });
+    return child.lifecycle.run({ signal });
+  } });
+  await owner.lifecycle.run();
+});
