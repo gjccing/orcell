@@ -265,6 +265,11 @@ Relative modules, schema paths, expression imports and XML references use
 the declaring node's logical XML path. A supplied node keeps its caller
 path even though its data environment is in the child.
 
+Import and slot declarations check emptiness after transparent comment
+expansion. Comment metadata and its original location stay with the enclosing
+container when the compiler consumes the directive. Enabled content inside
+a comment must satisfy the same emptiness rule as direct content.
+
 ### Extension imports
 
 An empty `import` at the logical workflow root may appear before or after its

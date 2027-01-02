@@ -281,3 +281,33 @@ test("validate and build expand a trusted compiler module without loading workfl
   await validateWorkflow(source, { resources: true });
   await build();
 });
+
+test("directive comments retain metadata and locations while disabled content stays inert", async t => {
+  const { source, build } = await project(t, {
+    "main.xml": `<workflow>
+      <import src="./template.xml" as="custom"><comment text="load template"/></import>
+      <slot><comment text="insert logic"><comment text="off" disabled="true">
+        <import src="absent"/><slot/><bad/>
+      </comment></comment></slot>
+      <custom id="job"/><output>nodes.job</output>
+    </workflow>`,
+    "template.xml": '<workflow><output>42</output></workflow>',
+  });
+  const { readModel } = await import("../dist/compiler/steps/source.js");
+  const { workflow } = await readModel(source);
+  assert.deepEqual(workflow.metadata.map(m => [m.text, m.location.line]), [["load template", 2], ["insert logic", 3]]);
+  assert.equal(workflow.metadata[1].children[0].disabled, true);
+  assert.equal(await runWorkflow((await build()).entryPath), 42);
+});
+
+test("enabled directive comments cannot hide content or invalid metadata", async t => {
+  const { write, validate } = await project(t, { "main.xml": "<workflow/>" });
+  for (const [tag, open] of [["import", '<import src="./template.xml" as="custom">'], ["slot", "<slot>"]]) {
+    for (const content of ['<comment text="active"><scope/></comment>', '<comment text="active">text</comment>']) {
+      await write("main.xml", `<workflow>${open}${content}</${tag}></workflow>`);
+      await assert.rejects(validate(), /must be empty/);
+    }
+    await write("main.xml", `<workflow>${open}<comment/></${tag}></workflow>`);
+    await assert.rejects(validate(), error => error.issues.some(issue => issue.code === "missing-comment-text"));
+  }
+});

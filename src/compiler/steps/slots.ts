@@ -1,4 +1,4 @@
-import { isDisabledComment } from "../../language/metadata.js";
+import { expandCommentChildren, isDisabledComment } from "../../language/metadata.js";
 import { isWorkflowReference } from "../../language/model.js";
 import { getAttribute, isBlank } from "../../language/syntax.js";
 import type { XmlChild, XmlElement } from "../../language/xml.js";
@@ -39,10 +39,10 @@ export function composeSlots(
       if (node.type !== "element" || isDisabledComment(node)) return [node];
       if (node.name === "slot") {
         const name = slotName(path, node);
-        if (node.children.some(child => !trivia(child))) fail(path, node, "Slot declarations must be empty");
+        if (expandCommentChildren(node.children).some(child => !trivia(child))) fail(path, node, "Slot declarations must be empty");
         if (declared.has(name)) fail(path, node, `Duplicate declaration of ${label(name)}`);
         declared.add(name);
-        return fills?.get(name) ?? [];
+        return [...node.children, ...(fills?.get(name) ?? [])];
       }
       return [(node.name === "scope" && getAttribute(node, "src") === undefined) || node.name === "comment" ? substitute(node) : node];
     });

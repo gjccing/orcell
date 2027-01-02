@@ -6,7 +6,7 @@ import { pathToFileURL } from "node:url";
 import ts from "typescript";
 import { buildGraph, codeReferences, moduleOf, publicEntries, reachable, readRepository, root } from "./repository-map.mjs";
 
-export const baseline = "5aa064a2bfa7774875c345497d53cfa156521caf";
+export const baseline = "31585ed667d8cff7f7092adaf1ad14ebf511c1a7";
 
 function coreTags(text) {
   const source = ts.createSourceFile("syntax.ts", text ?? "", ts.ScriptTarget.Latest);

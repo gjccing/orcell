@@ -1,4 +1,4 @@
-import { isDisabledComment } from "../../language/metadata.js";
+import { expandCommentChildren, isDisabledComment } from "../../language/metadata.js";
 import { isWorkflowReference } from "../../language/model.js";
 import { ALLOWED_ATTRIBUTES, CORE_ELEMENTS, METADATA_ELEMENTS, getAttribute, isBlank } from "../../language/syntax.js";
 import type { AttributeTransformer, ExtensionChild, ExtensionModule, ExtensionNode, ExtensionSource, TagTransformer } from "../extension-api.js";
@@ -44,7 +44,7 @@ export async function expandExtensions(root: XmlElement, path: string, imports: 
     for (const { name } of node.attributes) {
       if (name !== "src" && name !== "as") fail(path, node, `import does not accept attribute ${name}`);
     }
-    if (node.children.some(child => child.type !== "comment" && !(child.type === "text" && isBlank(child.value)))) {
+    if (expandCommentChildren(node.children).some(child => child.type !== "comment" && !(child.type === "text" && isBlank(child.value)))) {
       fail(path, node, "import must be empty");
     }
     if (isWorkflowReference(src)) {
@@ -128,7 +128,7 @@ function expand(
 
   function visit(node: XmlChild): XmlChild[] {
     if (node.type !== "element" || node.name === "description" || isDisabledComment(node)) return [node];
-    if (imports.has(node)) return [];
+    if (imports.has(node)) return node.children;
     if (node.name === "import") fail(path, node, "import is only allowed at the workflow root");
     const modifiers = attributes.get(node.name);
     const attribute = modifiers && node.attributes.filter(a => modifiers.has(a.name)).sort(compareAttributes)[0];
