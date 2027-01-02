@@ -1,0 +1,13 @@
+<workflow>
+  <input name="mode"/>
+  <import src="./extension.mjs"/>
+  <exercise id="proof">
+    <step id="work" src="./policy.mjs" export="work">
+      <input name="mode">input.mode</input>
+      <input name="attempt">input.attempt</input>
+    </step>
+    <step id="background" src="./policy.mjs" export="background"><input name="attempt"/></step>
+    <output>nodes.work</output>
+  </exercise>
+  <output>nodes.proof</output>
+</workflow>
