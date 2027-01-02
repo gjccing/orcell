@@ -48,16 +48,16 @@ async function compileDocument(path: string, xml: string, fills?: SlotFills): Pr
     const args = pending.get(node);
     if (args) calls.set(step, args);
   });
-  return { workflow, calls, composed: fills !== undefined };
+  return { workflow, calls, composed: fills !== undefined || expanded !== document.root };
 }
 
 export async function loadModel({ path, xml }: { path: string; xml: string }) {
-  const { workflow, calls } = await compileDocument(path, xml);
-  return packModel(workflow, calls);
+  const definition = await compileDocument(path, xml);
+  return packModel(definition.workflow, definition);
 }
 
 // Only declaration order and contract labels are needed outside the graph.
-export function packModel(workflow: WorkflowNode, calls?: Map<StepNode, SlotFills>) {
+export function packModel(workflow: WorkflowNode, definition: Omit<LoadedDefinition, "workflow"> = {}) {
   const inputs = workflow.inputs.map(({ name, schema, location }) => ({ name, schema, location }));
-  return { inputs, encoded: serialize({ workflow, calls } satisfies LoadedDefinition) };
+  return { inputs, encoded: serialize({ ...definition, workflow } satisfies LoadedDefinition) };
 }

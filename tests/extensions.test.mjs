@@ -63,3 +63,49 @@ test("rejects reserved and conflicting aliases and keeps aliases document-scoped
     await assert.rejects(validate(), message);
   }
 });
+
+test("JavaScript tags compose with nested tags and XML aliases using immutable source nodes", async t => {
+  const { build, validate } = await project(t, {
+    "main.xml": `<workflow>
+      <import src="./extension.mjs"/>
+      <import src="./template.xml" as="template"/>
+      <template id="wrapped">
+        <group id="outer"><group id="inner"><answer/></group><output>nodes.inner</output></group>
+        <output>nodes.outer</output>
+      </template>
+      <output>nodes.wrapped</output>
+    </workflow>`,
+    "template.xml": '<workflow><slot/></workflow>',
+    "extension.mjs": `
+      export default { tags: {
+        group(node, source) {
+          if (!Object.isFrozen(node) || !Object.isFrozen(node.children)
+              || !Object.isFrozen(node.attributes[0]) || !source.sourcePath.endsWith("/main.xml")
+              || !source.location.line) throw Error("missing immutable source information");
+          return { ...node, name: "scope" };
+        },
+        answer(node) {
+          return { ...node, name: "output", children: [{ type: "text", value: "42" }] };
+        },
+      } };
+    `,
+  });
+  await validate();
+  assert.equal(await runWorkflow((await build()).entryPath, {}, { logPath: false }), 42);
+});
+
+test("rejects JS tag registration conflicts and does not leak names into a second document", async t => {
+  const { dir, write, validate } = await project(t, {
+    "main.xml": '<workflow><import src="./extension.mjs"/><sample/></workflow>',
+    "extension.mjs": 'export default { tags: { sample: () => [] } };',
+    "reserved.mjs": 'export default { tags: { comment: () => [] } };',
+    "isolated.xml": '<workflow><sample/></workflow>',
+  });
+  await validate();
+  await assert.rejects(validateWorkflow(join(dir, "isolated.xml")), error =>
+    error.issues.some(issue => issue.message === "Unknown element sample"));
+  await write("main.xml", '<workflow><import src="./reserved.mjs"/></workflow>');
+  await assert.rejects(validate(), /Invalid or reserved extension tag "comment"/);
+  await write("main.xml", '<workflow><import src="./extension.mjs"/><import src="./x.xml" as="sample"/></workflow>');
+  await assert.rejects(validate(), /Conflicting extension tag "sample"/);
+});

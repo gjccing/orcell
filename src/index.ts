@@ -18,3 +18,7 @@ export function startWorkflow(
 ): RunHandle {
   return startEntry(entryPath, supplied, options);
 }
+
+export type {
+  ExtensionAttribute, ExtensionChild, ExtensionModule, ExtensionNode, ExtensionSource, TagTransformer,
+} from "./compiler/extension-api.js";
