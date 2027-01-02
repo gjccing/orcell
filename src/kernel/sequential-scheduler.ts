@@ -14,9 +14,11 @@ import {
 import type { Task } from "./task.js";
 import type { TaskRegistry } from "./task-registry.js";
 
+export type InvokeOptions = { readonly failure?: "isolated" | "fail-fast" };
+
 export type SequentialScheduler = {
   run(): Promise<void>;
-  invoke(id: string, supplied: InputValues): string;
+  invoke(id: string, supplied: InputValues, options?: InvokeOptions): string;
   wait(taskId: string): Promise<unknown>;
   releaseTask(taskId: string): void;
   cancel(taskId: string, reason?: unknown): Promise<void>;
@@ -76,12 +78,13 @@ export function createSequentialScheduler(
         throw error;
       }
     },
-    invoke(id, supplied) {
+    invoke(id, supplied, { failure = "fail-fast" } = {}) {
+      if (failure !== "fail-fast" && failure !== "isolated") throw new Error("Unknown invocation failure policy");
       assertAdmissionOpen();
       const node = requireNamedNode(nodes, id);
       const isolatedSupplied = snapshotInputValues(supplied, node.inputLabels);
       assertAdmissionOpen();
-      const task = tasks.create(node.key, "explicit");
+      const task = tasks.create(node.key, "explicit", failure === "isolated");
       startManagedExecution(context, task, node, isolatedSupplied, getOwner);
       return task.taskId;
     },

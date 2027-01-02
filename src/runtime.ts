@@ -9,7 +9,9 @@ import {
   requireRuntimeContext,
 } from "./kernel/runtime-binding.js";
 
-export type { InputValues };
+import type { InvokeOptions } from "./kernel/sequential-scheduler.js";
+
+export type { InputValues, InvokeOptions };
 export type { ResourceCleanup, ResourceOutcome, ResourceRelease };
 
 function requireRunningBinding() {
@@ -41,9 +43,9 @@ function rejectCurrentTask(
   }
 }
 
-export function invoke(id: string, supplied: InputValues = {}): string {
+export function invoke(id: string, supplied: InputValues = {}, options?: InvokeOptions): string {
   const binding = requireRunningBinding();
-  return binding.scheduler.invoke(id, supplied);
+  return binding.scheduler.invoke(id, supplied, options);
 }
 
 export async function wait(taskId: string): Promise<unknown> {

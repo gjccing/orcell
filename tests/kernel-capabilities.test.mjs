@@ -52,3 +52,57 @@ test("retain keeps an idle owner open until explicit release", async () => {
   await run;
   assert.equal(cleaned, 1);
 });
+
+test("isolated failure leaves the owner open for recovery or explicit propagation", async () => {
+  for (const propagate of [false, true]) {
+    const owner = createWorkflowInstance("isolation.xml");
+    const error = Error("attempt");
+    const calls = [];
+    step(owner, "driver", async () => {
+      runtime.unschedule("work");
+      const id = runtime.invoke("work", {}, { failure: "isolated" });
+      try {
+        await runtime.wait(id);
+      } catch (reason) {
+        assert.equal(reason, error);
+        assert.equal(owner.lifecycle.getStatus(), "running");
+        if (propagate) throw reason;
+        return runtime.wait(runtime.invoke("work"));
+      } finally {
+        runtime.releaseTask(id);
+      }
+    });
+    step(owner, "work", () => {
+      calls.push(runtime.getSignal());
+      if (calls.length === 1) throw error;
+      return 42;
+    });
+    const result = owner.lifecycle.run({ resolveOutput: () => owner.context.snapshot().nodes.driver });
+    if (propagate) await assert.rejects(result, reason => reason === error);
+    else {
+      assert.equal(await result, 42);
+      assert.equal(new Set(calls).size, 2);
+    }
+  }
+});
+
+test("external shutdown cancels an isolated task and drains its owner", async () => {
+  const owner = createWorkflowInstance("cancel-isolated.xml");
+  const ready = Promise.withResolvers();
+  const controller = new AbortController();
+  step(owner, "driver", async () => {
+    runtime.unschedule("work");
+    const id = runtime.invoke("work", {}, { failure: "isolated" });
+    await assert.rejects(runtime.wait(id), error => error.reason === "stop");
+    runtime.releaseTask(id);
+  });
+  step(owner, "work", (_, signal) => new Promise(resolve => {
+    signal.addEventListener("abort", resolve, { once: true });
+    ready.resolve();
+  }));
+  const run = owner.lifecycle.run({ signal: controller.signal });
+  await ready.promise;
+  controller.abort("stop");
+  await assert.rejects(run, error => error.reason === "stop");
+  assert.equal(owner.lifecycle.getStatus(), "cancelled");
+});

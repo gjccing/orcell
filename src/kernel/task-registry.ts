@@ -3,7 +3,7 @@ import type { NodeRegistry } from "./node-registry.js";
 import { createTask, SettledTask, type Task, type TaskMode } from "./task.js";
 
 export type TaskRegistry = {
-  create(nodeKey: string, mode: TaskMode): Task;
+  create(nodeKey: string, mode: TaskMode, isolateFailure?: boolean): Task;
   get(taskId: string): Task | undefined;
   release(taskId: string): void;
   list(): readonly Task[];
@@ -38,7 +38,7 @@ export function createTaskRegistry(
   }
 
   return {
-    create(nodeKey, mode) {
+    create(nodeKey, mode, isolateFailure = false) {
       const node = nodes.getByKey(nodeKey);
       if (node === undefined) {
         throw new Error(`Unknown node key: ${nodeKey}`);
@@ -47,7 +47,7 @@ export function createTaskRegistry(
       const task = createTask(ownerInstanceId, node, mode, record => {
         active.delete(task);
         tasksById.set(task.taskId, record);
-        if (failure === undefined && task.getStatus() === "failed") {
+        if (!isolateFailure && failure === undefined && task.getStatus() === "failed") {
           const snapshot = task.snapshot();
           if (snapshot.status === "failed") failure = Object.freeze({ reason: snapshot.error });
         }
