@@ -183,7 +183,7 @@ A step may explicitly import the Orcell Runtime API to perform controlled schedu
 
 Workflow and scope are the only container boundaries. Direct executable children run sequentially by default. The runtime registers direct child definitions before running their default schedule. It may alter the pending schedule through the Runtime API and invoke registered children explicitly. Explicit invocations have separate task identity and result; they do not overwrite the default result referenced by `nodes.id`.
 
-Each scope or referenced workflow invocation creates a fresh instance and isolated context. Each step invocation creates a task in the calling container. Every task is managed even if the launching step does not wait for it. Failure is fail-fast; cancellation and resources are managed by the runtime. See the architecture for these semantics.
+Each scope or referenced workflow invocation creates a fresh instance and isolated context. Each step invocation creates a task in the calling container. Every task is managed even if the launching step does not wait for it. Default execution is fail-fast. A module can opt into failure isolation for an explicit invocation. The runtime manages cancellation, terminal outcomes and owner-scoped resources as specified in the [runtime contract](architecture.md#primitive-operations).
 
 ## Complete example (calculate.xml)
 

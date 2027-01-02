@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
@@ -90,6 +90,12 @@ test("a packed local install exposes the CLI and library in an existing project"
     const artifact = await buildWorkflow("workflow.xml", "out");
     console.log(await runWorkflow(artifact.entryPath));
   `), "host");
+
+  await t.test("installed runtime executes a workspace retry policy", async () => {
+    await cp(new URL("./fixtures/kernel-capabilities/", import.meta.url), join(cwd, "proof"), { recursive: true });
+    assert.deepEqual(JSON.parse(run("pnpm", "exec", "orcell", "exec", "proof/workflow.xml",
+      "--input", JSON.stringify({ mode: "fail-first" }))), { attempt: 2 });
+  });
 
   await t.test("installed CLI, global CLI, direct artifact and library agree", () => acceptance(cwd));
   await t.test("installed extensions preserve execution and replay without the compiler inputs", () => extensionAcceptance(cwd));

@@ -56,4 +56,13 @@ test("a workspace extension composes retry and timeout around a fresh scope", as
       assert.equal(new Set(scopes.slice(2).map(e => e.taskId)).size, attempts);
     });
   }
+  await t.test("concurrent runs of the same compiled policy", async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    policy.reset();
+    const modes = ["success", "fail-first", "fail-first", "success"];
+    const results = await Promise.all(modes.map(mode => startWorkflow(entryPath, { mode }, { logPath: false }).result));
+    assert.deepEqual(results.map(result => result.attempt), [1, 2, 2, 1]);
+    t.mock.timers.tick(10_000);
+    assert.ok(policy.history.every(event => !event.startsWith("timer ")));
+  });
 });

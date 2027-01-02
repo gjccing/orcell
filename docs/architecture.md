@@ -159,23 +159,26 @@ The entry workflow owns the root container. Every scope or referenced workflow i
 
 ## Primitive operations
 
-The following names illustrate the agreed capabilities, not a frozen package export or ABI.
+Module steps import these operations from `orcell/runtime`.
 
 | Operation | Semantics |
 | --- | --- |
-| invoke(target, arguments) | Start a managed task, return its unique transferable task ID without waiting. |
+| invoke(target, supplied?, options?) | Start a managed task and return its unique ID. The optional failure policy is `"fail-fast"` (default) or `"isolated"`. |
 | wait(taskId) | Wait for the task and return its result; failure is not silently ignored. |
+| settle(taskId) | Read the recorded terminal outcome. The three variants carry a copied result, the original failure or the cancellation reason. |
 | releaseTask(taskId) | Synchronously forget a terminal task in the current container. |
-| cancel(taskId) | Request cancellation and wait for termination/cleanup when awaited. |
+| cancel(taskId, reason?) | Request cancellation and wait for the task to terminate. A scope task also drains its child container. |
 | unschedule(target) | Remove a pending default execution without deleting the registered executable. |
-| retain(cleanup) | Explicitly record a resource that keeps its owner alive, with cleanup and a way to release it. |
+| retain(cleanup) | Register a resource that keeps its owner running until release or shutdown. |
+| defer(cleanup) | Register owner cleanup without keeping the owner running. Both registration functions return an idempotent asynchronous release handle. |
+| getSignal() | Read the current task's cooperative cancellation signal. |
+| bindCallback(fn) | Capture the current runtime binding for a host callback. |
 
-Task IDs are data; promises and runtime objects are not passed between step contexts as data. A task remains runtime-managed even if not awaited. Runtime APIs resolve the correct owning instance and check access; late or invalid calls cannot mutate another instance. Specific runtime signatures, cancellation signal access, release handles, and error types are not yet fixed.
+Task IDs are data; promises and runtime objects are not passed between step contexts as data. A task remains runtime-managed even if not awaited. Runtime APIs resolve the correct owning instance and check access; late or invalid calls cannot mutate another instance. Both wait and settle can be repeated during running or closing. Each successful read has its own result copy. The recorded status is authoritative even when a module throws a CancellationError. Cancellation after settlement leaves that outcome intact.
 
-Example of the intended composition:
+A step can start a managed handler with its own task ID.
 
 ```js
-// Inside a step, using illustrative API names.
 import { unschedule, invoke } from "orcell/runtime";
 export default function () {
   unschedule("handler");
@@ -189,7 +192,7 @@ A later step can receive that task ID as input and wait for or cancel it. HTTP l
 
 Only workflow and scope create container contexts. Step input/output and data passed into/out of scope invocations are isolated as described in the language specification. A step may access controlled Runtime API operations explicitly; it cannot directly change scheduler internals or another context. Runtime state and live resources are distinct from data transferred to functions.
 
-Resources created by steps belong to the enclosing container. Register cleanup immediately after acquiring a resource; a subsequent sequential cleanup step is not reliable on failures or cancellation. Resources with explicit retention keep the owner alive until released or closing is requested. Non-retaining cleanup registration (if introduced) must not itself extend liveness.
+Resources created by steps belong to the enclosing container. Register cleanup immediately after acquiring a resource; a subsequent sequential cleanup step is not reliable on failures or cancellation. Resources with explicit retention keep the owner alive until released or closing is requested. A deferred cleanup runs during final disposal, or earlier if its release handle is called. Both registrations use the same resource records, binding, concurrent disposal and once-only cleanup. The owner awaits disposal before publishing its terminal outcome. Release resolves to `{ status: "released" }` or `{ status: "failed", error }`. A cleanup failure participates in owner shutdown even when a caller observes the release outcome. Execution failure takes precedence over cleanup failure, which takes precedence over cancellation. Cleanup that requires ordering should perform those operations in one callback.
 
 A callback registered by a step may use a runtime capability bound to the originating instance after that step completes, provided its owner remains active. Requests to start work must be rejected once the owner is closing. The runtime must not rely on mutable process-global current-context state. Node-local async context propagation is a possible implementation, not a cross-worker communication protocol.
 
@@ -205,7 +208,9 @@ Normal completion requires the default schedule to finish, all managed foregroun
 
 On failure or external cancellation, stop accepting new work, stop pending default work, propagate cancellation to active child tasks/instances, start required resource shutdown, and wait for child completion and disposal before publishing the terminal state. Coordinate ingress shutdown, child cancellation, and disposal so resources waiting on child work cannot form a circular wait. Resource cleanup is attempted even if setup or work fails. An intentionally cancelled task is distinct from a task that failed.
 
-MVP failure policy is fail-fast. Any unhandled failure in a step, scope, input/output evaluator, or managed background task fails its owner, cancels other unfinished work, and propagates to the parent as a failed direct child. A background rejection cannot be lost merely because nobody called wait. No isolate mode, continue-on-error, fallback, or workflow-level retry/recovery in MVP. Future error-handling macros may require a further minimal primitive if existing semantics cannot express them.
+Default schedule and ordinary invocation failures immediately fail the owner, including unattended background failures. For an explicit invocation, `{ failure: "isolated" }` keeps a failed outcome local to that task. The caller can handle the original error, choose a fallback, or rethrow. External cancellation still reaches active tasks, and failure still closes the failing child container.
+
+A module step shares its owner's context and resource lifetime. To bound an attempt's work and cleanup, invoke a scope with isolation. Its task settles after the child has drained and disposed its resources. Each subsequent invocation creates a fresh instance. A timeout policy can cancel its scope with a distinct deadline reason, then distinguish that cancellation from ordinary failure or host shutdown using settle. The caller owns the timer, attempt limit, and release of the task ID.
 
 JavaScript cancellation is cooperative in one process. A runtime must not claim that an arbitrary promise or CPU-bound function is forcibly terminated merely by sending a cancellation signal. Worker/process termination, cross-process transport, exact cleanup timeout/failure precedence, and durable execution are not part of the Phase 1 interface decisions.
 
@@ -247,7 +252,8 @@ These are implementation constraints for development, not user-facing reference 
 - Event snapshots are isolated from execution and subscriptions start delivery in order outside the task binding. Subscriber promises do not block execution; `eventSink` writes, flush and close are awaited. Sinks must settle independently of the workflow. When JSONL signals backpressure or serial sink writes accumulate, producers can pause before starting managed tasks and after resource cleanup. Cancellation and draining wake paused producers. Delivery stays ordered and terminal flush waits for pending writes. This is cooperative flow control. Synchronous bursts, concurrent producers, individual large values and promises owned by subscribers have no fixed memory bound. A sink that never settles can prevent progress or final flush.
 - `context.node.committed` identifies successful publication of a named default task; explicit and anonymous results do not write `nodes`. `output.completed` is evaluation success, while `container.returned` is acceptance after cleanup. Track parent/child container IDs, resource disposal and first failure separately from later cancellations.
 - Live history defaults to 64 recent records per history category and preserves active records, aggregate counts, first failures and terminal outcome independently of eviction. `historyLimit: 0` retains no finished history. Replay defaults to full history, supports a selected run and optional limit, checks sequence order, tolerates an incomplete final line, and reports unknown for missing terminal events. Replay supports v2 and earlier unversioned rewrite events, not archived v1 engine events.
-- Released resources leave the active registry after cleanup. The registry strongly owns active tasks. On settlement it retains identity and outcome for repeated `wait(taskId)` and idempotent `cancel`, with weak references to the task and signal. This releases execution closures and listeners when other references disappear. While running or closing, the owner can call `releaseTask(taskId: string): void` on a terminal task other than the current task. Active and current tasks are rejected. The record is deleted without a tombstone. Subsequent wait, cancel and release report an unknown task, as for foreign IDs. Existing waits, returned copies, Context publications, recorded failures and events are unaffected. Unreleased outcomes grow with task count and result size independently of event history limits. Public task management ends at owner termination.
+- Both cleanup registrations emit the resource lifecycle events. A deferred registration records `keepsAlive: false` on `resource.retained`. Earlier logs and retaining registrations omit the flag.
+- Released resources leave the active registry after cleanup. The registry strongly owns active tasks. On settlement it retains identity and outcome for repeated `wait(taskId)` and idempotent `cancel`, with weak references to the task and signal. This releases execution closures and listeners when other references disappear. While running or closing, the owner can call `releaseTask(taskId: string): void` on a terminal task other than the current task. Active and current tasks are rejected. The record is deleted without a tombstone. Subsequent wait, settle, cancel and release report an unknown task, as for foreign IDs. Existing waits, returned copies, Context publications, recorded failures and events are unaffected. Unreleased outcomes grow with task count and result size independently of event history limits. Public task management ends at owner termination.
 
 ## Delivery phases
 

@@ -791,10 +791,12 @@ test("keeps the package public export boundary", async () => {
   assert.deepEqual(Object.keys(runtime).sort(), [
     "bindCallback",
     "cancel",
+    "defer",
     "getSignal",
     "invoke",
     "releaseTask",
     "retain",
+    "settle",
     "unschedule",
     "wait",
   ]);

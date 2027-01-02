@@ -15,6 +15,13 @@ The package exports `orcell` (`src/index.ts`), `orcell/runtime` (`src/runtime.ts
 and resolves the appropriate installation's compiled `src/cli.ts`.
 `src/generated-runtime.ts` is the generated program's interface to the kernel.
 
+For runtime capability changes, start with `tests/kernel-capabilities.test.mjs`
+for isolation, settlement, resource ownership and races. The workspace extension
+in `tests/fixtures/kernel-capabilities/` runs through compilation and module
+execution in `tests/kernel-policy.test.mjs`. Use `runtime-stability` for bounded
+registries and live/replay parity. After building, run
+`node --expose-gc tests/runtime-memory.mjs --verify` for the Phase 12 heap and reachability diagnostics.
+
 The compiler consumes Language and Kernel. Compiler steps in `extensions.ts` and
 `slots.ts` own expansion and composition. The public transformer types live in
 `src/compiler/extension-api.ts`. Language owns XML and has no

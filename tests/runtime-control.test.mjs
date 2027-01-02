@@ -718,10 +718,12 @@ test("public runtime API does not expose internal runtime state", async () => {
   assert.deepEqual(Object.keys(runtime).sort(), [
     "bindCallback",
     "cancel",
+    "defer",
     "getSignal",
     "invoke",
     "releaseTask",
     "retain",
+    "settle",
     "unschedule",
     "wait",
   ]);

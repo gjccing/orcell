@@ -1,39 +1,37 @@
 import { CancellationError } from "orcell";
-import { bindCallback, cancel, defer, getSignal, invoke, releaseTask, settle, unschedule } from "orcell/runtime";
+import { bindCallback, cancel, defer, getSignal, invoke, releaseTask, settle, unschedule, wait } from "orcell/runtime";
 
 export const history = [];
 export const failures = [];
 export let ready;
-let backgroundStarted;
 export function reset() {
   history.length = 0;
   failures.length = 0;
   ready = Promise.withResolvers();
 }
 
-export async function background({ attempt }) {
-  backgroundStarted.resolve();
-  await new Promise(resolve => setImmediate(resolve));
-  history.push("drained " + attempt);
+export async function work({ mode, attempt }) {
+  unschedule("background");
+  const id = invoke("background", { mode, attempt });
+  try {
+    // Outstanding caller-side work also drains before this scope can settle.
+    await new Promise(resolve => setImmediate(resolve));
+    history.push("drained " + attempt);
+    return await wait(id);
+  } finally {
+    releaseTask(id);
+  }
 }
 
-export async function work({ mode, attempt }) {
+export async function background({ mode, attempt }) {
   const signal = getSignal();
   history.push("start " + attempt);
-  unschedule("background");
-  backgroundStarted = Promise.withResolvers();
-  const id = invoke("background", { attempt });
-  defer(async () => {
-    await settle(id);
-    releaseTask(id);
-  });
   defer(async () => {
     await new Promise(resolve => setImmediate(resolve));
     history.push("cleanup " + attempt);
   });
-  await backgroundStarted.promise;
   if (mode === "cancel" || mode === "deadline" || (mode === "slow-first" && attempt === 1)) {
-    ready.resolve();
+    ready?.resolve();
     await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
     signal.throwIfAborted();
   }
